@@ -1,0 +1,83 @@
+
+        <h2>Where Kafka, Kubernetes and Docker fit</h2>
+        <h3>Kafka: the source of truth for clicks</h3>
+        <p>The commands below create the topic with 64 partitions and 3 copies, send one test click with key <code>ad-42</code>, and read it back with its partition number.</p>
+<pre class="terminal"><code>$ kafka-topics.sh --bootstrap-server localhost:9092 --create --topic ad-clicks \
+    --partitions 64 --replication-factor 3 \
+    --config min.insync.replicas=2 \
+    --config retention.ms=604800000
+Created topic ad-clicks.
+
+$ echo 'ad-42:{"click_id":"imp-991","ad_id":"ad-42","event_time":"2026-11-23T10:02:13.481Z"}' | \
+  kafka-console-producer.sh --bootstrap-server localhost:9092 --topic ad-clicks \
+    --reader-property parse.key=true --reader-property key.separator=:
+
+$ kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic ad-clicks \
+    --from-beginning --formatter-property print.key=true --formatter-property print.partition=true --max-messages 1
+Partition:17	ad-42	{"click_id":"imp-991","ad_id":"ad-42","event_time":"2026-11-23T10:02:13.481Z"}
+Processed a total of 1 messages</code></pre>
+        <ul>
+          <li><code>retention.ms=604800000</code> is 7 days: 7 x 86,400 seconds x 1,000 ms = 604,800,000 ms.</li>
+          <li>Kafka older than 4.2: use <code>--property</code> instead of <code>--reader-property</code> / <code>--formatter-property</code> (the old flag still works but is marked old since 4.2).</li>
+          <li>The partition number comes from a hash of the key (murmur2) and the partition count. The point is that every <code>ad-42</code> click lands on the same one.</li>
+        </ul>
+        <p>Producer settings for the click service (Java, using the <code>kafka-clients</code> library; this snippet was compiled against kafka-clients 3.8.1):</p>
+<pre><code class="language-java">Properties p = new Properties();
+p.put("bootstrap.servers", "kafka-0:9092,kafka-1:9092,kafka-2:9092");
+p.put("acks", "all");                    // wait for all in-sync copies (default since Kafka 3.0)
+p.put("enable.idempotence", "true");     // the broker drops repeated sends after a retry
+p.put("linger.ms", "10");                // wait up to 10 ms to fill a batch
+p.put("compression.type", "lz4");        // smaller batches on the network
+p.put("key.serializer", "org.apache.kafka.common.serialization.StringSerializer");
+p.put("value.serializer", "org.apache.kafka.common.serialization.StringSerializer");
+KafkaProducer&lt;String, String&gt; producer = new KafkaProducer&lt;&gt;(p);   // create once, reuse
+
+// Send without waiting. The HTTP handler returns the 302 at once.
+producer.send(new ProducerRecord&lt;&gt;("ad-clicks", adId, clickJson), (meta, err) -&gt; {
+    if (err != null) spillQueue.offer(clickJson);  // failed: keep it for a background writer
+});</code></pre>
+        <ul>
+          <li><code>linger.ms=10</code> trades a little delay (up to 10 ms) for bigger, cheaper batches.</li>
+          <li>The callback runs on the producer's own network thread, so it must not block. It only puts the event in a queue; a separate thread writes the spill file.</li>
+          <li>The producer is created once when the service starts and shared by all requests.</li>
+        </ul>
+        <p>Kafka is also the <b>replay button</b>: 7 days of retention means a bug fix can recount a whole week. Background reading: <a href="{{BASE}}devops/kafka-05">replication &amp; ISR</a>, <a href="{{BASE}}devops/kafka-07">storage internals</a>, <a href="{{BASE}}devops/kafka-11">operations</a>, and the hands-on <a href="{{BASE}}devops/pipeline-02">pipeline lab</a>, which runs Kafka and a stream processor on your laptop with Docker Compose.</p>
+
+        <h3>Kubernetes: stateless click service, stateful Flink</h3>
+        <p><b>Kubernetes</b> (K8s) runs containers on a group of machines and restarts them when they fail. A <b>container</b> is a packaged program with everything it needs to run.</p>
+        <ul>
+          <li><b>Click service:</b> a stateless <a href="{{BASE}}interview/glossary#deployment">Deployment</a> (Kubernetes keeps N identical copies running) behind a <a href="{{BASE}}interview/glossary#load-balancer">load balancer</a> (spreads requests over the copies). The <a href="{{BASE}}interview/glossary#hpa">HPA</a> (Horizontal Pod Autoscaler) adds or removes copies based on CPU or request rate. Copies are spread across zones (separate data-centre buildings). A <b>readiness probe</b> (a health check) takes a copy out of rotation if it cannot reach Kafka.</li>
+          <li><b>Flink:</b> run it with the Apache Flink Kubernetes <a href="{{BASE}}interview/glossary#operator">Operator</a> (a helper program that knows how to run Flink). It adds a <code>FlinkDeployment</code> <a href="{{BASE}}interview/glossary#crd">custom resource</a> (a new kind of Kubernetes object). Checkpoints go to object storage, so a restarted Flink pod gets its state back. Parallelism above the partition count does not help. (<a href="{{BASE}}devops/k8s-10">Operators &amp; CRDs</a>.)</li>
+          <li><b>Kafka:</b> either a managed cloud service or <a href="{{BASE}}interview/glossary#strimzi">Strimzi</a> (an operator that runs Kafka on Kubernetes) (<a href="{{BASE}}devops/kafka-11">Kafka on K8s</a>).</li>
+        </ul>
+<pre><code class="language-yaml">apiVersion: flink.apache.org/v1beta1
+kind: FlinkDeployment
+metadata:
+  name: click-aggregator
+  namespace: ads
+spec:
+  image: registry.example.internal/ads/click-agg:1.4.2   # your job jar baked into a Flink image
+  flinkVersion: v1_20                                     # match what your operator version supports
+  flinkConfiguration:
+    taskmanager.numberOfTaskSlots: "4"
+    execution.checkpointing.interval: "60s"
+    execution.checkpointing.mode: EXACTLY_ONCE
+    state.backend.type: rocksdb
+    state.checkpoints.dir: s3://ads-flink/checkpoints/click-aggregator
+  jobManager:
+    resource: { memory: "2048m", cpu: 1 }
+  taskManager:
+    replicas: 8
+    resource: { memory: "8192m", cpu: 4 }
+  job:
+    jarURI: local:///opt/flink/usrlib/click-agg.jar
+    parallelism: 32
+    upgradeMode: savepoint          # take a savepoint before upgrades, resume from it</code></pre>
+        <ul>
+          <li>The <b>JobManager</b> is Flink's coordinator; <b>TaskManagers</b> are the workers. 8 TaskManagers x 4 slots = 32 slots, which matches <code>parallelism: 32</code>.</li>
+          <li><code>execution.checkpointing.interval: "60s"</code> saves state every minute to the S3 folder in <code>state.checkpoints.dir</code>.</li>
+          <li><code>upgradeMode: savepoint</code> means an upgrade first saves state by hand, then the new version starts from it, so no clicks are lost or doubled.</li>
+        </ul>
+        <h3>Docker</h3>
+        <p><b>Docker</b> builds and runs containers. Every part ships as a container <b>image</b> (the packaged program): the click service, the Flink job (your job file added on top of the official Flink image), and the nightly Spark job. On your laptop, one <code>docker compose up</code> can start a single Kafka broker in KRaft mode (Kafka without the older ZooKeeper helper) plus a Flink JobManager and TaskManager. That is enough to test windows, dedup and late clicks: replay a file of clicks with shuffled timestamps and check the counts. See <a href="{{BASE}}devops/pipeline-02">Build it locally</a>.</p>
+      

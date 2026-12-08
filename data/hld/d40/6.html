@@ -1,0 +1,415 @@
+
+        <h2>Deep dives</h2>
+
+        <h3>1. The last-room race (double booking)</h3>
+        <p>Think of two friends in different rooms, both looking at the last cookie in a photo of the jar. Both say "I'll take it", walk to the kitchen, and both reach in. The photo was right when they looked, but wrong when they acted. That is a <a href="{{BASE}}interview/glossary#race-condition">race condition</a>.</p>
+        <p>One Deluxe room is left. Alice and Bob both read <code>total_reserved = 99</code> out of 100. Both add 1. Both write 100. Two people now hold one room. This is the classic <b>lost update</b>. The database's <strong>isolation level</strong> (how much one transaction is shielded from others) does not save you by default: READ COMMITTED, and even MySQL's REPEATABLE READ, let this happen if your code reads first and writes later.</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 260" role="img" aria-label="Two transactions read 99 and both write 100: double booking">
+            <rect class="box client" x="20" y="30" width="140" height="50"/>
+            <text class="label" x="90" y="60">Alice</text>
+            <rect class="box client" x="20" y="170" width="140" height="50"/>
+            <text class="label" x="90" y="200">Bob</text>
+            <rect class="box db" x="330" y="95" width="160" height="60"/>
+            <text class="label" x="410" y="120">reserved = 99</text>
+            <text class="label small" x="410" y="140">total = 100</text>
+            <path class="arrow" d="M160 55 L322 110"/>
+            <path class="arrow" d="M160 195 L322 140"/>
+            <text class="label small" x="240" y="70">read 99</text>
+            <text class="label small" x="240" y="190">read 99</text>
+            <rect class="box fail" x="580" y="95" width="200" height="60"/>
+            <text class="label bad" x="680" y="120">both write 100</text>
+            <text class="label small" x="680" y="140">2 guests, 1 room</text>
+            <path class="arrow bad" d="M490 125 L572 125"/>
+            <circle class="packet" r="6"><animateMotion dur="3s" repeatCount="indefinite" path="M160 55 L330 115 L490 125 L580 125"/></circle>
+            <circle class="packet bad" r="6"><animateMotion dur="3s" begin="0.2s" repeatCount="indefinite" path="M160 195 L330 135 L490 125 L580 125"/></circle>
+          </svg>
+          <figcaption>Alice and Bob both read 99 and both write 100, so two guests get the one last room.</figcaption>
+        </figure>
+        <p>There are four standard fixes. ByteByteGo compares the first three. The fourth is the one most real systems end up with.</p>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Option</th><th>How</th><th>Good when</th><th>Pain</th></tr></thead>
+            <tbody>
+              <tr><td><b><a href="{{BASE}}interview/glossary#pessimistic-locking">Pessimistic lock</a></b> (lock first)</td><td><code>SELECT ... FOR UPDATE</code> locks the N night rows; then update</td><td>Very busy rows, short transactions</td><td>Other bookers wait. A <a href="{{BASE}}interview/glossary#deadlock">deadlock</a> (two transactions each waiting for the other forever) can happen if two stays lock nights in different order, so always lock in date order. Never hold the lock during a payment call.</td></tr>
+              <tr><td><b><a href="{{BASE}}interview/glossary#optimistic-locking">Optimistic</a> (version)</b> (check at the end)</td><td>Read the version, then <code>UPDATE ... SET version=v+1 WHERE version=v</code>. If 0 rows changed, someone else won: retry.</td><td>Few clashes. Hotel booking is about 3 per second.</td><td>Many retries and a poor experience when everyone wants the same room. Use version numbers, not timestamps, because server clocks drift.</td></tr>
+              <tr><td><b>Database constraint</b></td><td><code>CHECK (total_reserved &lt;= total_inventory)</code> or a Postgres <code>EXCLUDE</code> range rule</td><td>Any load. This is the last line of defence.</td><td>Not every database supports it, and the rules live outside normal code review.</td></tr>
+              <tr><td><b>Conditional atomic update</b> (check and take in one step)</td><td>One statement: <code>UPDATE ... SET reserved = reserved + :n WHERE ... AND reserved + :n &lt;= cap</code>, then check the number of changed rows = number of nights</td><td>The default choice</td><td>For a stay of many nights you must check that <em>every</em> night succeeded, and roll back if not.</td></tr>
+            </tbody>
+          </table>
+        </div>
+<pre><code class="language-sql">BEGIN;
+-- (first expire old holds for these nights - see deep dive 2)
+UPDATE room_type_inventory
+   SET total_reserved = total_reserved + :rooms,
+       version        = version + 1
+ WHERE hotel_id = :h AND room_type_id = :rt
+   AND date &gt;= :checkin AND date &lt; :checkout
+   AND total_reserved + :rooms &lt;= FLOOR(total_inventory * 1.10);   -- 10% overbooking
+-- app: if affected_rows &lt;&gt; nights(:checkin, :checkout) then ROLLBACK (some night is full)
+INSERT INTO reservation (reservation_id, hotel_id, room_type_id, start_date, end_date, room_count, status, hold_expires_at)
+VALUES (:rid, :h, :rt, :checkin, :checkout, :rooms, 'HELD', now() + interval '10 minutes');
+COMMIT;</code></pre>
+        <ul>
+          <li><code>BEGIN</code> ... <code>COMMIT</code> wraps everything in one transaction: all of it happens, or none.</li>
+          <li>The <code>WHERE</code> picks every night of the stay (<code>date &gt;= checkin AND date &lt; checkout</code>), but only nights that still have room.</li>
+          <li><code>FLOOR(total_inventory * 1.10)</code> allows 10% overbooking: with 100 rooms, up to 110 can be sold.</li>
+          <li>While one transaction updates a row, the database makes the other wait for that row. So the second booker sees the new number, not the old one.</li>
+          <li>For a 3-night stay, 3 rows must change. If only 2 changed, one night was full: roll back the whole thing.</li>
+        </ul>
+        <p>Here is the same "check every night, then take every night" rule as a tiny program. It runs on one machine with a fake clock in minutes. It also shows holds expiring by themselves (deep dive 2) and a late payment being refused.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+
+public class Hotel {
+    static final int HOLD_MINUTES = 10;
+
+    static class Hold {
+        int id, from, to, rooms, expiresAt;          // nights from..to-1
+        String status = "HELD";                      // HELD, CONFIRMED or EXPIRED
+    }
+
+    private final int capacity;                      // rooms of this type
+    private final int[] reserved;                    // one counter per night
+    private final List&lt;Hold&gt; holds = new ArrayList&lt;&gt;();
+
+    Hotel(int capacity, int nights) { this.capacity = capacity; reserved = new int[nights]; }
+
+    // Lazy expiry: give back rooms of holds whose time is up.
+    private void expireOld(int now) {
+        for (Hold h : holds) {
+            if (h.status.equals("HELD") &amp;&amp; h.expiresAt &lt;= now) {
+                h.status = "EXPIRED";
+                for (int n = h.from; n &lt; h.to; n++) reserved[n] -= h.rooms;
+            }
+        }
+    }
+
+    // All or nothing: every night must have room, or nothing changes.
+    // Returns the hold id, or -1 when some night is full.
+    int hold(int from, int to, int rooms, int now) {
+        expireOld(now);
+        for (int n = from; n &lt; to; n++) {
+            if (reserved[n] + rooms &gt; capacity) return -1;   // one full night = refuse
+        }
+        for (int n = from; n &lt; to; n++) reserved[n] += rooms;
+        Hold h = new Hold();
+        h.id = holds.size() + 1; h.from = from; h.to = to; h.rooms = rooms;
+        h.expiresAt = now + HOLD_MINUTES;
+        holds.add(h);
+        return h.id;
+    }
+
+    // Payment arrived: confirm only if the hold is still HELD and not past its time.
+    boolean confirm(int id, int now) {
+        expireOld(now);
+        Hold h = holds.get(id - 1);
+        if (!h.status.equals("HELD")) return false;
+        h.status = "CONFIRMED";
+        return true;
+    }
+
+    public static void main(String[] args) {
+        Hotel hotel = new Hotel(1, 5);               // 1 room, nights 0..4
+        int a = hotel.hold(1, 3, 1, 0);
+        System.out.println("t=0  Alice holds nights 1-2: " + (a &gt; 0 ? "OK (hold " + a + ")" : "FULL"));
+        int b = hotel.hold(2, 4, 1, 1);
+        System.out.println("t=1  Bob holds nights 2-3: " + (b &gt; 0 ? "OK (hold " + b + ")" : "FULL"));
+        b = hotel.hold(2, 4, 1, 12);
+        System.out.println("t=12 Bob holds nights 2-3: " + (b &gt; 0 ? "OK (hold " + b + ")" : "FULL"));
+        System.out.println("t=13 Alice pays for hold " + a + ": " + (hotel.confirm(a, 13) ? "CONFIRMED" : "too late, refund"));
+        System.out.println("t=14 Bob pays for hold " + b + ": " + (hotel.confirm(b, 14) ? "CONFIRMED" : "too late, refund"));
+        StringBuilder sb = new StringBuilder("reserved per night:");
+        for (int r : hotel.reserved) sb.append(" ").append(r);
+        System.out.println(sb);
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import "fmt"
+
+const holdMinutes = 10
+
+// Hold is a pencil booking for nights From..To-1.
+type Hold struct {
+	ID, From, To, Rooms, ExpiresAt int
+	Status                         string // HELD, CONFIRMED or EXPIRED
+}
+
+// Hotel has one room type: a capacity and one counter per night.
+type Hotel struct {
+	capacity int
+	reserved []int
+	holds    []*Hold
+}
+
+func NewHotel(capacity, nights int) *Hotel {
+	return &amp;Hotel{capacity: capacity, reserved: make([]int, nights)}
+}
+
+// expireOld is lazy expiry: give back rooms of holds whose time is up.
+func (h *Hotel) expireOld(now int) {
+	for _, x := range h.holds {
+		if x.Status == "HELD" &amp;&amp; x.ExpiresAt &lt;= now {
+			x.Status = "EXPIRED"
+			for n := x.From; n &lt; x.To; n++ {
+				h.reserved[n] -= x.Rooms
+			}
+		}
+	}
+}
+
+// Hold is all or nothing: every night must have room, or nothing changes.
+// It returns the hold id, or -1 when some night is full.
+func (h *Hotel) Hold(from, to, rooms, now int) int {
+	h.expireOld(now)
+	for n := from; n &lt; to; n++ {
+		if h.reserved[n]+rooms &gt; h.capacity { // one full night = refuse
+			return -1
+		}
+	}
+	for n := from; n &lt; to; n++ {
+		h.reserved[n] += rooms
+	}
+	x := &amp;Hold{ID: len(h.holds) + 1, From: from, To: to, Rooms: rooms, ExpiresAt: now + holdMinutes, Status: "HELD"}
+	h.holds = append(h.holds, x)
+	return x.ID
+}
+
+// Confirm succeeds only if the hold is still HELD and not past its time.
+func (h *Hotel) Confirm(id, now int) bool {
+	h.expireOld(now)
+	x := h.holds[id-1]
+	if x.Status != "HELD" {
+		return false
+	}
+	x.Status = "CONFIRMED"
+	return true
+}
+
+func holdText(id int) string {
+	if id &gt; 0 {
+		return fmt.Sprintf("OK (hold %d)", id)
+	}
+	return "FULL"
+}
+
+func payText(ok bool) string {
+	if ok {
+		return "CONFIRMED"
+	}
+	return "too late, refund"
+}
+
+func main() {
+	hotel := NewHotel(1, 5) // 1 room, nights 0..4
+	a := hotel.Hold(1, 3, 1, 0)
+	fmt.Println("t=0  Alice holds nights 1-2: " + holdText(a))
+	b := hotel.Hold(2, 4, 1, 1)
+	fmt.Println("t=1  Bob holds nights 2-3: " + holdText(b))
+	b = hotel.Hold(2, 4, 1, 12)
+	fmt.Println("t=12 Bob holds nights 2-3: " + holdText(b))
+	fmt.Printf("t=13 Alice pays for hold %d: %s\n", a, payText(hotel.Confirm(a, 13)))
+	fmt.Printf("t=14 Bob pays for hold %d: %s\n", b, payText(hotel.Confirm(b, 14)))
+	fmt.Print("reserved per night:")
+	for _, r := range hotel.reserved {
+		fmt.Print(" ", r)
+	}
+	fmt.Println()
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;iostream&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+
+const int HOLD_MINUTES = 10;
+
+struct Hold {
+    int id, from, to, rooms, expiresAt;              // nights from..to-1
+    std::string status;                              // HELD, CONFIRMED or EXPIRED
+};
+
+class Hotel {
+public:
+    Hotel(int capacity, int nights) : reserved(nights, 0), capacity(capacity) {}
+
+    // All or nothing: every night must have room, or nothing changes.
+    // Returns the hold id, or -1 when some night is full.
+    int hold(int from, int to, int rooms, int now) {
+        expireOld(now);
+        for (int n = from; n &lt; to; n++) {
+            if (reserved[n] + rooms &gt; capacity) return -1;   // one full night = refuse
+        }
+        for (int n = from; n &lt; to; n++) reserved[n] += rooms;
+        Hold h = {(int)holds.size() + 1, from, to, rooms, now + HOLD_MINUTES, "HELD"};
+        holds.push_back(h);
+        return h.id;
+    }
+
+    // Payment arrived: confirm only if the hold is still HELD and not past its time.
+    bool confirm(int id, int now) {
+        expireOld(now);
+        Hold&amp; h = holds[id - 1];
+        if (h.status != "HELD") return false;
+        h.status = "CONFIRMED";
+        return true;
+    }
+
+    std::vector&lt;int&gt; reserved;                       // one counter per night
+private:
+    int capacity;                                    // rooms of this type
+    std::vector&lt;Hold&gt; holds;
+
+    // Lazy expiry: give back rooms of holds whose time is up.
+    void expireOld(int now) {
+        for (Hold&amp; h : holds) {
+            if (h.status == "HELD" &amp;&amp; h.expiresAt &lt;= now) {
+                h.status = "EXPIRED";
+                for (int n = h.from; n &lt; h.to; n++) reserved[n] -= h.rooms;
+            }
+        }
+    }
+};
+
+std::string holdText(int id) { return id &gt; 0 ? "OK (hold " + std::to_string(id) + ")" : "FULL"; }
+std::string payText(bool ok) { return ok ? "CONFIRMED" : "too late, refund"; }
+
+int main() {
+    Hotel hotel(1, 5);                               // 1 room, nights 0..4
+    int a = hotel.hold(1, 3, 1, 0);
+    std::cout &lt;&lt; "t=0  Alice holds nights 1-2: " &lt;&lt; holdText(a) &lt;&lt; "\n";
+    int b = hotel.hold(2, 4, 1, 1);
+    std::cout &lt;&lt; "t=1  Bob holds nights 2-3: " &lt;&lt; holdText(b) &lt;&lt; "\n";
+    b = hotel.hold(2, 4, 1, 12);
+    std::cout &lt;&lt; "t=12 Bob holds nights 2-3: " &lt;&lt; holdText(b) &lt;&lt; "\n";
+    std::cout &lt;&lt; "t=13 Alice pays for hold " &lt;&lt; a &lt;&lt; ": " &lt;&lt; payText(hotel.confirm(a, 13)) &lt;&lt; "\n";
+    std::cout &lt;&lt; "t=14 Bob pays for hold " &lt;&lt; b &lt;&lt; ": " &lt;&lt; payText(hotel.confirm(b, 14)) &lt;&lt; "\n";
+    std::cout &lt;&lt; "reserved per night:";
+    for (int r : hotel.reserved) std::cout &lt;&lt; " " &lt;&lt; r;
+    std::cout &lt;&lt; "\n";
+    return 0;
+}</code></pre>
+  </div>
+</div>
+        <p>Output (the same from all three):</p>
+<pre><code class="language-text">t=0  Alice holds nights 1-2: OK (hold 1)
+t=1  Bob holds nights 2-3: FULL
+t=12 Bob holds nights 2-3: OK (hold 2)
+t=13 Alice pays for hold 1: too late, refund
+t=14 Bob pays for hold 2: CONFIRMED
+reserved per night: 0 0 1 1 0</code></pre>
+        <ul>
+          <li>The hotel has 1 room and 5 nights (0 to 4). <code>reserved</code> is one counter per night, like the inventory table.</li>
+          <li><code>hold</code> first checks <em>every</em> night; if any is full it returns -1 and changes nothing. Only then does it add to every night. That is the all-or-nothing rule.</li>
+          <li>At t=1, Bob wants nights 2-3, but night 2 is in Alice's hold: FULL.</li>
+          <li>At t=12, Alice's hold (made at t=0, ends at t=10) has run out. <code>expireOld</code> gives her nights back first, so Bob gets them. No background job was needed.</li>
+          <li>At t=13, Alice's payment arrives too late. <code>confirm</code> only works on a HELD hold, so it fails and she gets a refund.</li>
+          <li>Go has no classes; a <code>struct</code> with methods does the same job. In a real system the database does the check-and-take inside one transaction, so many servers can call it safely.</li>
+        </ul>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>At a bakery, the last loaf sits on the counter. The safe way is "pick it up if it is still there": looking and taking are one motion, so two people cannot both get it. The unsafe way is to look from across the shop, walk over, and expect it to still be there. The optimistic version is like a shared online document that says "someone changed this since you opened it, please reload" when you try to save.</p>
+        </div>
+
+        <h3>2. Holds, expiry and the state machine</h3>
+        <p>Think of a restaurant table. If the restaurant keeps your table only after you have eaten and paid, two groups can sit at one table. If it keeps a "reserved" sign on forever when you never show up, the table sits empty all night. The usual rule: "we hold your table for 15 minutes".</p>
+        <p>Between "Reserve" and "paid" the guest needs a few minutes. If we take the room only after payment, two people can pay and one needs a refund, which is bad. If we take it at "Reserve" with no timeout, abandoned bookings lock rooms forever, which is also bad. The answer is a <b>hold with an expiry</b>. Hello Interview's Ticketmaster breakdown uses 10 minutes.</p>
+        <p>A <strong>state machine</strong> is a list of states (HELD, CONFIRMED, ...) and the only allowed moves between them.</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 230" role="img" aria-label="Reservation state machine HELD to CONFIRMED, EXPIRED, CANCELLED, REFUNDED">
+            <rect class="box svc" x="20" y="90" width="130" height="50"/>
+            <text class="label" x="85" y="120">HELD</text>
+            <rect class="box highlight" x="260" y="20" width="160" height="50"/>
+            <text class="label" x="340" y="50">CONFIRMED</text>
+            <rect class="box fail" x="260" y="160" width="160" height="50"/>
+            <text class="label" x="340" y="190">EXPIRED / FAILED</text>
+            <rect class="box queue" x="530" y="20" width="120" height="50"/>
+            <text class="label" x="590" y="50">CANCELLED</text>
+            <rect class="box db" x="670" y="110" width="120" height="50"/>
+            <text class="label" x="730" y="140">REFUNDED</text>
+            <path class="arrow ok" d="M150 105 L252 50"/>
+            <text class="label small" x="190" y="62">paid</text>
+            <path class="arrow bad" d="M150 125 L252 185"/>
+            <text class="label small" x="185" y="175">time up / declined</text>
+            <path class="arrow" d="M420 45 L522 45"/>
+            <text class="label small" x="470" y="38">guest</text>
+            <path class="arrow" d="M650 55 L715 102"/>
+            <path class="arrow dashed" d="M420 185 L560 185"/>
+            <text class="label small" x="600" y="190">rooms given back</text>
+            <circle class="packet" r="5"><animateMotion dur="4s" repeatCount="indefinite" path="M150 105 L260 45 L530 45 L650 55 L715 110"/></circle>
+          </svg>
+          <figcaption>A reservation's life: only HELD and CONFIRMED use up rooms, and each move is a conditional update, so a late payment cannot bring back an expired hold.</figcaption>
+        </figure>
+        <ul>
+          <li><b>Lazy expiry is the correctness rule. The sweeper is only housekeeping.</b> <strong>Lazy expiry</strong> means "check the clock when someone looks", not "a job wakes up to clean". A <strong>sweeper</strong> is a background job that cleans up old holds. Hello Interview stresses that correctness must not depend on the sweeper running on time. Lazy expiry has two halves:
+            <ul>
+              <li>On the <em>read</em> path, the availability query counts <code>status='HELD' AND hold_expires_at &lt; now()</code> as free, so guests see the room.</li>
+              <li>On the <em>write</em> path, the booking transaction expires those holds itself before it touches the counters (SQL below), so the conditional UPDATE sees the real free count.</li>
+            </ul>
+            A <strong>cron</strong> job (a job run on a timer) or a delayed-queue job only tidies up nights nobody is trying to book.</li>
+          <li><b>Redis lock variant.</b> <code>SET hold:{room}:{date} {user} NX EX 600</code> means "set this key only if it does not exist (<code>NX</code>), and delete it after 600 seconds (<code>EX</code>)". That is an atomic, self-expiring hold. But Redis is now a second source of truth. The database must still have a constraint, because Redis can <a href="{{BASE}}interview/glossary#failover">fail over</a> (switch to a backup copy) and lose a key.</li>
+          <li><b>The hold runs out during payment.</b> Extend the hold when payment starts, and make the CONFIRM move conditional (<code>WHERE status='HELD'</code>). If it loses, refund automatically. This rare case is cheaper than locking rooms for a long time.</li>
+        </ul>
+        <p>Here is the lazy expiry that runs at the top of the booking transaction from deep dive 1. It flips overlapping old holds to EXPIRED and gives their rooms back, all inside the same transaction:</p>
+<pre><code class="language-sql">BEGIN;
+-- 1. expire old holds that overlap the requested nights
+WITH expired AS (
+  UPDATE reservation SET status = 'EXPIRED'
+   WHERE hotel_id = :h AND room_type_id = :rt
+     AND status = 'HELD' AND hold_expires_at &lt; now()
+     AND start_date &lt; :checkout AND end_date &gt; :checkin      -- overlaps our dates
+  RETURNING start_date, end_date, room_count
+)
+-- 2. give their rooms back, night by night (sum, because holds can share a night)
+UPDATE room_type_inventory i
+   SET total_reserved = i.total_reserved - x.rooms
+  FROM (SELECT d::date AS night, SUM(e.room_count) AS rooms
+          FROM expired e,
+               generate_series(e.start_date, e.end_date - 1, interval '1 day') AS d
+         GROUP BY d::date) x
+ WHERE i.hotel_id = :h AND i.room_type_id = :rt AND i.date = x.night;
+-- 3. now the conditional UPDATE + INSERT from deep dive 1
+COMMIT;</code></pre>
+        <ul>
+          <li><code>WITH expired AS (...)</code> runs the first UPDATE and keeps the rows it changed (<code>RETURNING</code>) as a temporary list.</li>
+          <li><code>start_date &lt; :checkout AND end_date &gt; :checkin</code> is the standard "two date ranges overlap" test.</li>
+          <li><code>generate_series(...)</code> turns each expired hold into one row per night, and <code>SUM</code> adds up rooms when two holds share a night.</li>
+        </ul>
+        <p>The status flip is conditional (<code>WHERE status='HELD'</code>), so only one actor wins it: the booking transaction, the sweeper, or the payment webhook. The counters go down exactly once. For the Airbnb <code>EXCLUDE</code> model, the same first step is <code>UPDATE booking SET status='EXPIRED' WHERE listing_id=:l AND status='HELD' AND hold_expires_at &lt; now() AND stay &amp;&amp; :stay</code>, run just before the INSERT, so the constraint no longer sees the old hold.</p>
+        <div class="callout note"><p><b>Stop here for SDE-1.</b> (SDE-1 is an entry-level software engineer; SDE-2 is mid-level.) The per-night inventory row, the last-room race fixed by a conditional UPDATE inside one transaction, and holds with a TTL that the booking path expires itself are the core you need for an interview. Deep dives 3-5 (idempotency inside, search vs booking consistency, hot hotels and sharding) are what an SDE-2 answer adds. Read them when you have time.</p></div>
+
+        <h3>3. Idempotency: the double-click and the retry storm</h3>
+        <p>Think of a lift button. Pressing it five times still brings one lift. We want "Pay" to work like that: five taps, one charge.</p>
+        <p>Mobile networks drop replies. Users double-tap. Apps retry. The rule: <b>every write carries an idempotency key, and the server stores the result under that key</b>. A retry with the same key gets the stored result, not a second booking. Airbnb's payments team built a library called Orpheus for exactly this. An <strong>RPC</strong> (remote procedure call) is a call from one service to another over the network, here the call to the PSP. Their write-up gives practical rules:</p>
+        <ol class="steps">
+          <li><strong>Split each request into before-RPC, RPC and after-RPC.</strong> The database is written only before and after the outside call, never during it. No network calls run inside a database transaction (a slow call would keep rows locked).</li>
+          <li><strong>Take a <a href="{{BASE}}interview/glossary#lease">lease</a> on the key.</strong> A lease is a lock that ends by itself after a set time. Each request locks the row for its idempotency key. Make the lease longer than the RPC timeout, so a retry cannot start while the first try is still running.</li>
+          <li><strong>Sort errors into "retry" and "do not retry".</strong> HTTP status codes in the 5xx range (server problems) and network errors are worth retrying. 4xx codes (bad request, for example a wrong card number) are not. A wrong label either fails a request forever or causes a double payment.</li>
+          <li><strong>Read idempotency data from the primary, never a <a href="{{BASE}}interview/glossary#read-replica">replica</a>.</strong> A replica is a copy of the database that may be a few seconds behind (<strong>replica lag</strong>). A retry might not see the first success there, and could charge again. Airbnb shards this table by idempotency key, because there are many different keys and they spread evenly.</li>
+        </ol>
+        <div class="callout warn"><p><b>Common mistake:</b> "We disable the button in JavaScript." That helps the user, but a script, a retry or a second browser tab gets around it. The key checked on the server is the real fix.</p></div>
+
+        <h3>4. Search vs booking consistency (and the cache)</h3>
+        <p>Think of a train station's departure board. It is updated a few seconds after things change. If it says "platform 4" and the train just moved, the guard at the gate tells you. The board is search; the guard is the booking transaction.</p>
+        <p>Search must answer "which of 50,000 Goa listings are free for these 3 nights, under Rs 8,000, with a pool" in about 200 ms. You cannot run that against the sharded inventory database. Instead:</p>
+        <ul>
+          <li><b>Keep rough availability in the search index</b>, for example a bitmap of free nights per listing for the next 365 days. Feed it from CDC. Airbnb built SpinalTap for this: it reads MySQL binlogs, keeps changes to each row in order, delivers <a href="{{BASE}}interview/glossary#at-least-once">at least once</a> (never lost, but sometimes twice), and feeds search indexing among other uses.</li>
+          <li><b>Check again on the detail page</b> against Redis, which is also fed by CDC or written after each save.</li>
+          <li><b>Make the final decision only in the database transaction.</b> A stale cache causes a "sorry, just booked" message, never a double booking. ByteByteGo calls this acceptable because the database checks.</li>
+        </ul>
+        <div class="callout tip"><p><b>OTA twist (Agoda, Expedia):</b> an agency does not own the rooms. Prices and free rooms come from <strong>supplier</strong> APIs (the hotels' or wholesalers' systems), and suppliers allow only so many requests per second (a <strong>quota</strong>). Agoda's PriceAggregator caches supplier answers per <strong>itinerary</strong> (hotel, check-in, check-out, adults, children, rooms). It spends its spare quota fetching, ahead of time, the itineraries most likely to be booked, before their cached answers expire. Here the cache TTL and the quota become the design.</p></div>
+
+        <h3>5. Hot inventory and sharding</h3>
+        <p>Think of one popular food stall at a fair. The whole fair is calm, but one stall has a crowd. More stalls elsewhere do not help that crowd; a queue and a "come back at 7" ticket do.</p>
+        <ul>
+          <li><b>Shard by hotel_id (or listing_id).</b> All nights of one stay live on one shard, so the booking transaction stays on one database. There is no <a href="{{BASE}}interview/glossary#two-phase-commit">2PC</a> (two-phase commit: a slow protocol where several databases first vote "ready" and then all commit together).</li>
+          <li><b>A hot hotel</b> (New Year's Eve in Goa) means a hot shard. At 3 bookings per second per chain that is fine. For flash sales, put a <a href="{{BASE}}hld/p02">virtual waiting room</a> in front (a queue page that lets people in a few at a time), or line up requests per room type through a queue partition. See <a href="{{BASE}}hld/d09">flash sale</a>.</li>
+          <li><b>Calendar sync (iCal / channel manager).</b> Hosts list the same home on several sites. <strong>iCal</strong> is a standard calendar file format; a <strong>channel manager</strong> is a tool that pushes one calendar to many sites. External calendars are fetched every so often, so there is a window in which a double booking <em>across</em> sites can happen. Real systems accept it and handle it with policy and support.</li>
+          <li><b>Reservations and inventory in one service.</b> ByteByteGo keeps them in the same service and database on purpose, so one ACID transaction covers both. Splitting them into <a href="{{BASE}}interview/glossary#microservice">microservices</a> (small separate services, each with its own database) would force a <a href="{{BASE}}hld/p03">saga</a> with undo steps, for little benefit.</li>
+        </ul>
+      

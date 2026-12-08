@@ -1,0 +1,264 @@
+
+  <h2>Core flows</h2>
+  <h3>TTL: lazy reads and the expiry heap (step through it)</h3>
+  <p>A <b>min-heap</b> is a structure that always keeps its smallest item on top. Adding or removing an item is fast (O(log n): it grows very slowly as n grows). Removing an item from the middle is slow, which is why we skip old items instead.</p>
+  <div class="stepper" data-stepper>
+    <svg viewBox="0 0 820 300" role="img" aria-label="Expiry heap with a stale item that is skipped">
+      <text class="label left" x="20" y="30">Entries</text>
+      <rect class="box db" x="120" y="12" width="210" height="32"/><text class="label small mono" x="225" y="28">otp:42 ends 30s v5</text>
+      <rect class="box db" x="340" y="12" width="210" height="32"/><text class="label small mono" x="445" y="28">session:9 ends 5s v6</text>
+      <text class="label left" x="20" y="100">Heap</text>
+      <rect class="box queue" x="120" y="82" width="210" height="32"/><text class="label small mono" x="225" y="98">(5s, session:9, v6)</text>
+      <rect class="box queue" x="340" y="82" width="210" height="32"/><text class="label small mono" x="445" y="98">(30s, otp:42, v5)</text>
+      <g data-step="2">
+        <rect class="box db" x="560" y="12" width="240" height="32"/><text class="label small mono" x="680" y="28">session:9 ends 60s v7 (rewrite)</text>
+        <rect class="box queue" x="560" y="82" width="240" height="32"/><text class="label small mono" x="680" y="98">(60s, session:9, v7)</text>
+        <path class="line bad" d="M340 28 H550" style="stroke-width:3"/>
+      </g>
+      <g data-step="3">
+        <text class="label small" x="410" y="160">clock = 10 s: the sweep pops (5s, session:9, v6)</text>
+        <text class="label small bad" x="410" y="184">session:9 is now v7, not v6: old item, skip it. The key stays.</text>
+        <path class="line bad" d="M120 98 H330" style="stroke-width:3"/>
+      </g>
+      <g data-step="4">
+        <text class="label small" x="410" y="220">clock = 30 s: get(otp:42) sees now &gt;= end time and returns nil (no sweep needed)</text>
+      </g>
+      <g data-step="5">
+        <rect class="box ok" x="120" y="244" width="680" height="40"/>
+        <text class="label small" x="460" y="264">next sweep pops (30s, otp:42, v5): versions match, remove it, then tell the listener after unlocking</text>
+      </g>
+    </svg>
+    <ol class="stepper-captions">
+      <li>Two keys with a TTL. Each entry stores its end time. The heap holds one (end time, key, version) item per TTL write, soonest first.</li>
+      <li>session:9 is written again with a 60 s TTL. We add a new heap item and leave the old one where it is. Finding the old one would mean searching the whole heap.</li>
+      <li>At 10 s the sweep pops the 5 s item. The key's version is now 7, not 6, so the item is old: skip it. Without this version check, a rewritten key would be deleted too early.</li>
+      <li>At 30 s, reading otp:42 already misses. Lazy expiry makes reads correct at the exact end time, even if the sweep is late.</li>
+      <li>The sweep really removes it and tells the listeners once. Every write sweeps up to 16 due items, and a timer can also call <code>purgeExpired</code>.</li>
+    </ol>
+  </div>
+  <h3>A tiny example first: a shopping list in pencil</h3>
+  <p>Before nested transactions, here is the layer idea alone. A shopping list is written in ink. You can lay pencil sheets on top to try changes, then keep them or throw them away.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+// A shopping list. You can try changes "in pencil" on a sheet laid on top, then keep them or throw them away.
+public class DraftList {
+    static Map&lt;String, String&gt; list = new HashMap&lt;&gt;();           // the real list, written in ink
+    static List&lt;Map&lt;String, String&gt;&gt; sheets = new ArrayList&lt;&gt;(); // pencil sheets; the last one is on top
+
+    static void begin() { sheets.add(new HashMap&lt;&gt;()); }
+
+    static void set(String item, String qty) {
+        if (sheets.isEmpty()) list.put(item, qty);               // no sheet: write in ink
+        else sheets.get(sheets.size() - 1).put(item, qty);       // else: write on the top sheet
+    }
+
+    static String get(String item) {
+        for (int i = sheets.size() - 1; i &gt;= 0; i--)             // look at the top sheet first
+            if (sheets.get(i).containsKey(item)) return sheets.get(i).get(item);
+        return list.getOrDefault(item, "-");
+    }
+
+    static void rollback() { sheets.remove(sheets.size() - 1); } // throw the top sheet away
+
+    static void commit() {
+        Map&lt;String, String&gt; top = sheets.remove(sheets.size() - 1);
+        if (sheets.isEmpty()) list.putAll(top);                  // last sheet: copy it into ink
+        else sheets.get(sheets.size() - 1).putAll(top);          // else: copy it onto the sheet below
+    }
+
+    public static void main(String[] args) {
+        set("milk", "1");
+        begin();
+        set("milk", "2");
+        begin();
+        set("eggs", "12");
+        System.out.println("two sheets:     milk " + get("milk") + ", eggs " + get("eggs") + " | in ink: milk " + list.get("milk"));
+        rollback();
+        System.out.println("after rollback: milk " + get("milk") + ", eggs " + get("eggs"));
+        commit();
+        System.out.println("after commit:   in ink: milk " + list.get("milk"));
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import "fmt"
+
+// A shopping list. You can try changes "in pencil" on a sheet laid on top, then keep them or throw them away.
+var list = map[string]string{} // the real list, written in ink
+var sheets []map[string]string // pencil sheets; the last one is on top
+
+func begin() { sheets = append(sheets, map[string]string{}) }
+
+func set(item, qty string) {
+	if len(sheets) == 0 {
+		list[item] = qty // no sheet: write in ink
+	} else {
+		sheets[len(sheets)-1][item] = qty // else: write on the top sheet
+	}
+}
+
+func get(item string) string {
+	for i := len(sheets) - 1; i &gt;= 0; i-- { // look at the top sheet first
+		if v, ok := sheets[i][item]; ok {
+			return v
+		}
+	}
+	if v, ok := list[item]; ok {
+		return v
+	}
+	return "-"
+}
+
+func rollback() { sheets = sheets[:len(sheets)-1] } // throw the top sheet away
+
+func commit() {
+	top := sheets[len(sheets)-1]
+	sheets = sheets[:len(sheets)-1]
+	dest := list // last sheet: copy it into ink
+	if len(sheets) &gt; 0 {
+		dest = sheets[len(sheets)-1] // else: copy it onto the sheet below
+	}
+	for k, v := range top {
+		dest[k] = v
+	}
+}
+
+func main() {
+	set("milk", "1")
+	begin()
+	set("milk", "2")
+	begin()
+	set("eggs", "12")
+	fmt.Printf("two sheets:     milk %s, eggs %s | in ink: milk %s\n", get("milk"), get("eggs"), list["milk"])
+	rollback()
+	fmt.Printf("after rollback: milk %s, eggs %s\n", get("milk"), get("eggs"))
+	commit()
+	fmt.Printf("after commit:   in ink: milk %s\n", list["milk"])
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+using namespace std;
+
+// A shopping list. You can try changes "in pencil" on a sheet laid on top, then keep them or throw them away.
+map&lt;string, string&gt; list;                         // the real list, written in ink
+vector&lt;map&lt;string, string&gt;&gt; sheets;               // pencil sheets; the last one is on top
+
+void begin() { sheets.emplace_back(); }
+
+void set(const string&amp; item, const string&amp; qty) {
+    if (sheets.empty()) list[item] = qty;         // no sheet: write in ink
+    else sheets.back()[item] = qty;               // else: write on the top sheet
+}
+
+string get(const string&amp; item) {
+    for (int i = (int)sheets.size() - 1; i &gt;= 0; i--) {   // look at the top sheet first
+        auto it = sheets[i].find(item);
+        if (it != sheets[i].end()) return it-&gt;second;
+    }
+    auto it = list.find(item);
+    return it != list.end() ? it-&gt;second : "-";
+}
+
+void rollback() { sheets.pop_back(); }           // throw the top sheet away
+
+void commit() {
+    map&lt;string, string&gt; top = sheets.back();
+    sheets.pop_back();
+    map&lt;string, string&gt;&amp; dest = sheets.empty() ? list : sheets.back();   // ink, or the sheet below
+    for (auto&amp; kv : top) dest[kv.first] = kv.second;
+}
+
+int main() {
+    set("milk", "1");
+    begin();
+    set("milk", "2");
+    begin();
+    set("eggs", "12");
+    cout &lt;&lt; "two sheets:     milk " &lt;&lt; get("milk") &lt;&lt; ", eggs " &lt;&lt; get("eggs") &lt;&lt; " | in ink: milk " &lt;&lt; list["milk"] &lt;&lt; "\n";
+    rollback();
+    cout &lt;&lt; "after rollback: milk " &lt;&lt; get("milk") &lt;&lt; ", eggs " &lt;&lt; get("eggs") &lt;&lt; "\n";
+    commit();
+    cout &lt;&lt; "after commit:   in ink: milk " &lt;&lt; list["milk"] &lt;&lt; "\n";
+}</code></pre>
+    </div>
+  </div>
+<pre class="terminal"><code>two sheets:     milk 2, eggs 12 | in ink: milk 1
+after rollback: milk 2, eggs -
+after commit:   in ink: milk 2</code></pre>
+  <p>What this code does:</p>
+  <ul>
+    <li><code>begin</code> lays a new empty sheet on top. <code>set</code> writes on the top sheet, or in ink if there is no sheet.</li>
+    <li><code>get</code> looks from the top sheet down, then at the ink list. The newest pencil note wins.</li>
+    <li><code>rollback</code> throws away only the top sheet: eggs are gone, but milk 2 (on the lower sheet) stays.</li>
+    <li><code>commit</code> copies the top sheet onto the sheet below, or into ink when it is the last sheet.</li>
+    <li>Missing here: deleting an item inside a sheet. The full store writes a <b>tombstone</b> ("deleted") on the sheet, so the ink value below stays hidden.</li>
+  </ul>
+  <h3>Nested transactions (step through it)</h3>
+  <div class="stepper" data-stepper>
+    <svg viewBox="0 0 820 300" role="img" aria-label="Nested transaction layers being rolled back and committed">
+      <rect class="box db" x="20" y="230" width="780" height="44"/><text class="label small mono" x="410" y="256">store: a=10  b=20</text>
+      <g data-step="1">
+        <rect class="box cache" x="20" y="170" width="780" height="44"/><text class="label small mono" x="410" y="196">T1: a=11</text>
+      </g>
+      <g data-step="2">
+        <rect class="box cache" x="20" y="110" width="780" height="44"/><text class="label small mono" x="410" y="136">T2: a=12  b=(tombstone)  c=30</text>
+        <text class="label small" x="410" y="90">tx.get(a)=12, tx.get(b)=nil; another client still sees a=10</text>
+      </g>
+      <g data-step-only="3">
+        <path class="line bad" d="M20 132 H800" style="stroke-width:3"/>
+        <text class="label small" x="410" y="90">rollback pops T2: tx.get(a)=11, b=20, c=nil again</text>
+      </g>
+      <g data-step-only="4">
+        <rect class="box cache" x="20" y="110" width="780" height="44"/><text class="label small mono" x="410" y="136">T3: d=40</text>
+        <text class="label small" x="410" y="90">inner commit: T3 merges into T1, store unchanged</text>
+      </g>
+      <g data-step="5">
+        <rect class="box ok" x="20" y="20" width="780" height="44"/><text class="label small" x="410" y="46">outer commit: check read versions, then write a=11, d=40 under the write lock, in one step</text>
+      </g>
+    </svg>
+    <ol class="stepper-captions">
+      <li><code>begin()</code> pushes T1. <code>set(a, 11)</code> writes into T1 only.</li>
+      <li>A second <code>begin()</code> pushes T2 on top. Reads look at T2, then T1, then the store. The tombstone for b hides the store's b.</li>
+      <li><code>rollback()</code> pops only T2. Everything T1 did is still there.</li>
+      <li>A new T3 is committed. An inner commit only merges its map into T1. Nothing reaches the store yet.</li>
+      <li>The outermost <code>commit()</code> checks the keys it read from the store, then writes the whole change set in one step. Other clients see all of it or none of it.</li>
+    </ol>
+  </div>
+  <h3>The outer commit</h3>
+  <p>This <a href="{{BASE}}lld/lld-uml-sequence">sequence diagram</a> shows who calls whom, from top to bottom in time order:</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 900 340" role="img" aria-label="Sequence diagram of an optimistic outer commit">
+      <rect class="box client" x="20" y="10" width="120" height="40"/><text class="label small" x="80" y="30">Client</text>
+      <rect class="box cache" x="220" y="10" width="140" height="40"/><text class="label small" x="290" y="30">Session</text>
+      <rect class="box svc" x="440" y="10" width="160" height="40"/><text class="label small" x="520" y="30">InMemoryStore</text>
+      <rect class="box kafka" x="700" y="10" width="160" height="40"/><text class="label small" x="780" y="30">ExpiryListener</text>
+      <path class="line" d="M80 50 V330" style="stroke-dasharray:4 4"/>
+      <path class="line" d="M290 50 V330" style="stroke-dasharray:4 4"/>
+      <path class="line" d="M520 50 V330" style="stroke-dasharray:4 4"/>
+      <path class="line" d="M780 50 V330" style="stroke-dasharray:4 4"/>
+      <path class="arrow" d="M80 80 L284 80"/><text class="label mono" x="182" y="70">get(balance)</text>
+      <path class="arrow" d="M290 106 L514 106"/><text class="label mono" x="405" y="96">read: v=12 (read lock)</text>
+      <text class="label small" x="405" y="126">readVersions[balance] = 12</text>
+      <path class="arrow" d="M80 156 L284 156"/><text class="label mono" x="182" y="146">set(balance, 110)</text>
+      <text class="label small" x="405" y="166">top layer only, no lock</text>
+      <path class="arrow" d="M80 196 L284 196"/><text class="label mono" x="182" y="186">commit()</text>
+      <path class="arrow" d="M290 222 L514 222"/><text class="label mono" x="405" y="212">commit(reads, writes)</text>
+      <rect class="box ghost" x="530" y="230" width="160" height="62"/>
+      <text class="label small left" x="538" y="248">write lock</text>
+      <text class="label small left" x="538" y="266">balance still v12? apply</text>
+      <text class="label small left" x="538" y="284">else ConflictException</text>
+      <path class="arrow" d="M520 312 L774 312"/><text class="label mono" x="650" y="304">onExpired(...) if a sweep ran</text>
+    </svg>
+    <figcaption>Only the commit takes the write lock, and only for as long as it takes to compare a few versions and write a few entries. While the client is thinking, no lock is held.</figcaption>
+  </figure>

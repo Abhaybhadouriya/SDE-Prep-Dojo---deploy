@@ -1,0 +1,393 @@
+
+        <h2>Deep dives</h2>
+
+        <h3>1. Continuous batching: keeping the GPU full</h3>
+        <p>Everyday example first. A tour bus waits until <i>every</i> passenger is back before it leaves, even if most came back an hour ago. A taxi stand is different: the moment one taxi leaves, the next person in line gets the next taxi. Static batching is the tour bus. Continuous batching is the taxi stand.</p>
+        <p>Making one token means reading <i>all</i> model weights from GPU memory once. Doing that for one answer wastes the GPU's maths power. Doing it for 64 answers at once costs almost the same memory traffic. That is why Anyscale calls LLM inference (running a trained model) "memory-IO bound, not compute bound", and why batching is the main lever. (<b>IO</b> = input/output, here reading and writing memory.)</p>
+        <p><b>Static batching</b> waits until every answer in the batch is done. A 20-token answer sits finished while a 900-token answer keeps the batch alive, and new requests wait. <b>Continuous batching</b> (the Orca paper calls it "iteration-level scheduling", OSDI 2022) re-forms the batch at every step: finished answers leave, and waiting ones join at once.</p>
+
+        <div class="stepper" data-stepper>
+          <svg viewBox="0 0 800 300" role="img" aria-label="Static versus continuous batching over time">
+            <text class="label small left" x="20" y="24">time (decode steps) &#8594;</text>
+            <text class="label left" x="20" y="60">Static</text>
+            <rect class="box svc" x="110" y="45" width="120" height="28"/>
+            <text class="label small" x="170" y="59">A (short)</text>
+            <rect class="box ghost" x="230" y="45" width="420" height="28"/>
+            <text class="label small" x="440" y="59">slot empty: A is done</text>
+            <rect class="box svc" x="110" y="80" width="540" height="28"/>
+            <text class="label small" x="380" y="94">B (long)</text>
+            <rect class="box client" x="650" y="45" width="130" height="63"/>
+            <text class="label small" x="715" y="76">C finally starts</text>
+
+            <g data-step="2">
+              <text class="label left" x="20" y="170">Continuous</text>
+              <rect class="box svc" x="110" y="155" width="120" height="28"/>
+              <text class="label small" x="170" y="169">A</text>
+              <rect class="box svc" x="110" y="190" width="540" height="28"/>
+              <text class="label small" x="380" y="204">B</text>
+            </g>
+            <g data-step="3">
+              <rect class="box kafka" x="232" y="155" width="250" height="28"/>
+              <text class="label small" x="357" y="169">C joins at once</text>
+              <rect class="box queue" x="484" y="155" width="166" height="28"/>
+              <text class="label small" x="567" y="169">D joins</text>
+            </g>
+            <g data-step-only="4">
+              <rect class="box highlight" x="110" y="235" width="670" height="40"/>
+              <text class="label ok" x="445" y="255">No empty slots: same GPU, more answers finished per second</text>
+            </g>
+          </svg>
+          <ol class="stepper-captions">
+            <li><b>Static batching:</b> A finishes early, but its slot stays empty until B ends, and C waits outside the whole time.</li>
+            <li><b>Continuous batching:</b> same A and B, but the scheduler re-forms the batch at every step.</li>
+            <li><b>Refill:</b> the moment A finishes, C takes its slot, and when C finishes, D takes it.</li>
+            <li><b>Result:</b> Orca reported 36.9x the throughput of FasterTransformer on GPT-3 175B at the same latency, and Anyscale measured up to 23x over simple static batching with vLLM.</li>
+          </ol>
+        </div>
+        <p>Here is the same idea as a tiny program. Six requests (A to F) need 3, 10, 2, 8, 4 and 6 tokens. The GPU has 2 batch slots. One decode step gives 1 token to every answer in the batch. The program counts the step at which each answer finishes.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+
+// Static vs continuous batching on one GPU with 2 slots.
+// Each request needs some number of output tokens.
+// One decode step = every sequence in the batch gets 1 new token.
+public class BatchingDemo {
+    static String[] names = {"A", "B", "C", "D", "E", "F"};
+    static int[] tokens = {3, 10, 2, 8, 4, 6};
+    static final int SLOTS = 2;
+
+    // Static: a batch runs until its LONGEST answer is done.
+    static int[] staticBatching() {
+        int[] done = new int[tokens.length];
+        int step = 0;
+        for (int start = 0; start &lt; tokens.length; start += SLOTS) {
+            int longest = 0;
+            for (int i = start; i &lt; start + SLOTS &amp;&amp; i &lt; tokens.length; i++) {
+                done[i] = step + tokens[i];        // its last token
+                longest = Math.max(longest, tokens[i]);
+            }
+            step += longest;                       // next batch waits for the longest
+        }
+        return done;
+    }
+
+    // Continuous: refill a free slot before every step.
+    static int[] continuousBatching() {
+        int[] done = new int[tokens.length];
+        int[] left = tokens.clone();
+        List&lt;Integer&gt; batch = new ArrayList&lt;&gt;();
+        int next = 0, step = 0;
+        while (next &lt; tokens.length || !batch.isEmpty()) {
+            while (batch.size() &lt; SLOTS &amp;&amp; next &lt; tokens.length) {
+                batch.add(next);                   // a waiting request joins
+                next++;
+            }
+            step++;                                // one decode step
+            List&lt;Integer&gt; still = new ArrayList&lt;&gt;();
+            for (int i : batch) {
+                left[i]--;
+                if (left[i] == 0) done[i] = step;  // finished: slot is free
+                else still.add(i);
+            }
+            batch = still;
+        }
+        return done;
+    }
+
+    static void report(String title, int[] done) {
+        int last = 0, sum = 0;
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i &lt; done.length; i++) {
+            sb.append(names[i]).append("=").append(done[i]).append(" ");
+            last = Math.max(last, done[i]);
+            sum += done[i];
+        }
+        System.out.println(title + ": " + sb.toString().trim());
+        System.out.println("  all done after " + last + " steps, sum of finish steps " + sum);
+    }
+
+    public static void main(String[] args) {
+        report("Static    ", staticBatching());
+        report("Continuous", continuousBatching());
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+// Static vs continuous batching on one GPU with 2 slots.
+// Each request needs some number of output tokens.
+// One decode step = every sequence in the batch gets 1 new token.
+var names = []string{"A", "B", "C", "D", "E", "F"}
+var tokens = []int{3, 10, 2, 8, 4, 6}
+
+const slots = 2
+
+// Static: a batch runs until its LONGEST answer is done.
+func staticBatching() []int {
+	done := make([]int, len(tokens))
+	step := 0
+	for start := 0; start &lt; len(tokens); start += slots {
+		longest := 0
+		for i := start; i &lt; start+slots &amp;&amp; i &lt; len(tokens); i++ {
+			done[i] = step + tokens[i] // its last token
+			if tokens[i] &gt; longest {
+				longest = tokens[i]
+			}
+		}
+		step += longest // next batch waits for the longest
+	}
+	return done
+}
+
+// Continuous: refill a free slot before every step.
+func continuousBatching() []int {
+	done := make([]int, len(tokens))
+	left := append([]int(nil), tokens...)
+	batch := []int{}
+	next, step := 0, 0
+	for next &lt; len(tokens) || len(batch) &gt; 0 {
+		for len(batch) &lt; slots &amp;&amp; next &lt; len(tokens) {
+			batch = append(batch, next) // a waiting request joins
+			next++
+		}
+		step++ // one decode step
+		still := []int{}
+		for _, i := range batch {
+			left[i]--
+			if left[i] == 0 {
+				done[i] = step // finished: slot is free
+			} else {
+				still = append(still, i)
+			}
+		}
+		batch = still
+	}
+	return done
+}
+
+func report(title string, done []int) {
+	last, sum := 0, 0
+	parts := []string{}
+	for i, d := range done {
+		parts = append(parts, fmt.Sprintf("%s=%d", names[i], d))
+		if d &gt; last {
+			last = d
+		}
+		sum += d
+	}
+	fmt.Printf("%s: %s\n", title, strings.Join(parts, " "))
+	fmt.Printf("  all done after %d steps, sum of finish steps %d\n", last, sum)
+}
+
+func main() {
+	report("Static    ", staticBatching())
+	report("Continuous", continuousBatching())
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;algorithm&gt;
+#include &lt;iostream&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+using namespace std;
+
+// Static vs continuous batching on one GPU with 2 slots.
+// Each request needs some number of output tokens.
+// One decode step = every sequence in the batch gets 1 new token.
+const vector&lt;string&gt; names = {"A", "B", "C", "D", "E", "F"};
+const vector&lt;int&gt; tokens = {3, 10, 2, 8, 4, 6};
+const int SLOTS = 2;
+
+// Static: a batch runs until its LONGEST answer is done.
+vector&lt;int&gt; staticBatching() {
+    vector&lt;int&gt; done(tokens.size());
+    int step = 0;
+    for (size_t start = 0; start &lt; tokens.size(); start += SLOTS) {
+        int longest = 0;
+        for (size_t i = start; i &lt; start + SLOTS &amp;&amp; i &lt; tokens.size(); i++) {
+            done[i] = step + tokens[i];          // its last token
+            longest = max(longest, tokens[i]);
+        }
+        step += longest;                         // next batch waits for the longest
+    }
+    return done;
+}
+
+// Continuous: refill a free slot before every step.
+vector&lt;int&gt; continuousBatching() {
+    vector&lt;int&gt; done(tokens.size());
+    vector&lt;int&gt; left = tokens;
+    vector&lt;int&gt; batch;
+    size_t next = 0;
+    int step = 0;
+    while (next &lt; tokens.size() || !batch.empty()) {
+        while ((int)batch.size() &lt; SLOTS &amp;&amp; next &lt; tokens.size()) {
+            batch.push_back(next);               // a waiting request joins
+            next++;
+        }
+        step++;                                  // one decode step
+        vector&lt;int&gt; still;
+        for (int i : batch) {
+            left[i]--;
+            if (left[i] == 0) done[i] = step;    // finished: slot is free
+            else still.push_back(i);
+        }
+        batch = still;
+    }
+    return done;
+}
+
+void report(const string&amp; title, const vector&lt;int&gt;&amp; done) {
+    int last = 0, sum = 0;
+    string line;
+    for (size_t i = 0; i &lt; done.size(); i++) {
+        if (i &gt; 0) line += " ";
+        line += names[i] + "=" + to_string(done[i]);
+        last = max(last, done[i]);
+        sum += done[i];
+    }
+    cout &lt;&lt; title &lt;&lt; ": " &lt;&lt; line &lt;&lt; "\n";
+    cout &lt;&lt; "  all done after " &lt;&lt; last &lt;&lt; " steps, sum of finish steps " &lt;&lt; sum &lt;&lt; "\n";
+}
+
+int main() {
+    report("Static    ", staticBatching());
+    report("Continuous", continuousBatching());
+    return 0;
+}</code></pre>
+  </div>
+</div>
+        <p>Output (the same in all three languages):</p>
+<pre><code class="language-text">Static    : A=3 B=10 C=12 D=18 E=22 F=24
+  all done after 24 steps, sum of finish steps 89
+Continuous: A=3 B=10 C=5 D=13 E=14 F=19
+  all done after 19 steps, sum of finish steps 64</code></pre>
+        <ul>
+          <li><code>staticBatching</code> takes requests 2 at a time, and the next pair starts only after the <b>longest</b> of the pair ends (<code>step += longest</code>).</li>
+          <li><code>continuousBatching</code> fills any free slot <b>before every step</b> (the inner <code>while</code> loop).</li>
+          <li>After each step, an answer whose tokens hit 0 leaves the batch, so its slot is free for the next step.</li>
+          <li>Result: C finishes at step 5 instead of 12, and all six are done after 19 steps instead of 24. The sum of finish steps (a stand-in for average wait) drops from 89 to 64, so the average finish step goes from 89 / 6 = 14.8 to 64 / 6 = 10.7.</li>
+          <li>The total work is the same: 3 + 10 + 2 + 8 + 4 + 6 = 33 tokens. Static used 24 steps x 2 slots = 48 slot-steps, so 33 / 48 = 69% of slots were busy. Continuous used 19 x 2 = 38, so 33 / 38 = 87% were busy.</li>
+        </ul>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>A restaurant with 10 tables. The bad way: seat 10 groups, and seat nobody new until the slowest group leaves, even if 9 tables sit empty. The good way: the moment one table is cleared, the next group in line sits down. Same kitchen, same tables, many more meals served per evening.</p>
+        </div>
+
+        <h3>2. The KV cache and PagedAttention</h3>
+        <p>Everyday example first. You write a long essay in a bound notebook. To be safe, the teacher makes you reserve 100 pages, even if your essay ends up 3 pages long. The other 97 pages are wasted, and nobody else can use them. A ring binder fixes this: you take one loose page at a time, only when you need it, and an index card lists which pages are yours.</p>
+        <p>While decoding, the model needs the Keys and Values of every earlier token. Working them out again at every step would take more and more time as the answer grows, so they are kept in GPU memory: the <b>KV cache</b>. It grows by one entry per token, and you do not know in advance how long an answer will be.</p>
+        <p>Older servers reserved one <b>contiguous</b> chunk (one unbroken piece of memory) per request, sized for the longest possible answer. That is the bound notebook. The vLLM team measured that those systems waste <b>60-80%</b> of KV cache memory to <b>fragmentation</b> (free memory broken into small gaps nobody can use) and over-reservation (memory booked but never used).</p>
+        <p><b>PagedAttention</b> (vLLM, SOSP 2023) borrows an idea from how operating systems manage memory, called <b>paging</b>. In paging, the computer's memory is cut into equal small pieces called <b>pages</b>, and each program has a <b>page table</b>: a list that says where each of its pages really sits. A program's memory can be scattered, but it does not notice. PagedAttention does the same for the KV cache:</p>
+        <ul>
+          <li>The KV cache is split into fixed-size <b>blocks</b> (for example 16 tokens each).</li>
+          <li>Each answer has a <b>block table</b> that lists which real block in GPU memory holds its block 0, block 1, block 2 and so on.</li>
+          <li>A block is handed out only when the answer actually needs it.</li>
+        </ul>
+        <p>So the only waste is the last, partly filled block of each answer: under 4% in vLLM's measurements. More answers fit, so batches get bigger. The paper reports 2-4x throughput over FasterTransformer and Orca at the same latency. The vLLM blog reports up to 24x over Hugging Face Transformers and up to 3.5x over TGI.</p>
+
+        <figure class="diagram">
+          <svg viewBox="0 0 800 300" role="img" aria-label="PagedAttention block tables pointing to scattered blocks in GPU memory">
+            <text class="label left" x="20" y="28">Block tables (each answer's list)</text>
+            <rect class="box svc" x="20" y="50" width="70" height="34"/><text class="label small" x="55" y="67">A:0</text>
+            <rect class="box svc" x="95" y="50" width="70" height="34"/><text class="label small" x="130" y="67">A:1</text>
+            <rect class="box svc" x="170" y="50" width="70" height="34"/><text class="label small" x="205" y="67">A:2</text>
+            <rect class="box kafka" x="20" y="120" width="70" height="34"/><text class="label small" x="55" y="137">B:0</text>
+            <rect class="box kafka" x="95" y="120" width="70" height="34"/><text class="label small" x="130" y="137">B:1</text>
+            <rect class="box queue" x="20" y="190" width="70" height="34"/><text class="label small" x="55" y="207">C:0</text>
+
+            <rect class="zone" x="420" y="20" width="360" height="260"/>
+            <text class="zone-label" x="436" y="42">GPU memory: real blocks</text>
+            <rect class="box kafka" x="440" y="60" width="70" height="40"/><text class="label small" x="475" y="80">#0 B</text>
+            <rect class="box svc" x="520" y="60" width="70" height="40"/><text class="label small" x="555" y="80">#1 A</text>
+            <rect class="box plain" x="600" y="60" width="70" height="40"/><text class="label small" x="635" y="80">free</text>
+            <rect class="box svc" x="680" y="60" width="70" height="40"/><text class="label small" x="715" y="80">#3 A</text>
+            <rect class="box svc" x="440" y="120" width="70" height="40"/><text class="label small" x="475" y="140">#4 A</text>
+            <rect class="box plain" x="520" y="120" width="70" height="40"/><text class="label small" x="555" y="140">free</text>
+            <rect class="box kafka" x="600" y="120" width="70" height="40"/><text class="label small" x="635" y="140">#6 B</text>
+            <rect class="box queue" x="680" y="120" width="70" height="40"/><text class="label small" x="715" y="140">#7 C</text>
+            <rect class="box plain" x="440" y="182" width="310" height="48"/><text class="label small" x="595" y="202">free blocks: any new token</text><text class="label small" x="595" y="220">can use any of them</text>
+
+            <path class="arrow" d="M55 84 C200 110 400 100 518 84"/>
+            <path class="arrow" d="M130 84 C260 140 380 140 440 140"/>
+            <path class="arrow" d="M205 84 C350 30 600 20 712 58"/>
+            <path class="arrow" d="M55 154 C200 120 350 90 440 80"/>
+            <path class="arrow" d="M130 154 C300 170 520 170 600 150"/>
+            <path class="arrow" d="M55 224 C300 270 650 240 712 166"/>
+            <text class="label small left" x="20" y="262">Only the last block of each answer is partly empty, so waste is tiny.</text>
+          </svg>
+          <figcaption>Each answer's KV cache is a list of small blocks scattered through GPU memory, found through that answer's block table.</figcaption>
+        </figure>
+        <p>Two more tricks come from the same idea:</p>
+        <ul>
+          <li><b>Sharing.</b> Sometimes one prompt gets several answers at once (<b>parallel sampling</b>, or <b>beam search</b>: keeping the few best partial answers). All of them start with the same prompt, so vLLM lets them share the prompt's blocks and keeps a count of how many answers use each block. A block is copied only when one answer wants to change it. This is called <b>copy-on-write</b>. The vLLM blog says this sharing cuts memory by up to 55% for these cases.</li>
+          <li><b>Running out of memory.</b> vLLM can <b>preempt</b> an answer (pause it to make room) and either move its blocks to normal CPU memory (<b>swapping</b>) or throw them away and work them out again later (<b>recompute</b>).</li>
+        </ul>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>A big car park. The old way: every car that arrives books 10 spaces in a row, "in case it grows into a bus". Most cars use one space, and the car park looks full while being mostly empty. The new way: every car gets any one free space, and if it needs more later, it gets another free space anywhere, with a ticket that lists all its spaces. Same car park, far more cars inside.</p>
+        </div>
+
+        <h3>3. Scheduling and routing across GPU workers</h3>
+        <p>Everyday example first. At a hospital, the front desk does not send a patient to the room with the fewest people; it sends them to a room with a free bed, and preferably to the doctor who saw them last week and already knows their history. Routing LLM requests works the same way.</p>
+        <ul>
+          <li><b>Admission by memory, not by count.</b> (<b>Admission</b> = letting a request start.) A worker accepts a new answer only if it has enough free KV blocks for the prompt plus some room to grow. Otherwise the request waits in the scheduler queue. TGI exposes this as a max-concurrent-requests limit and returns an <code>overloaded</code> error so clients can wait and retry. This is <b>back-pressure</b>: a busy part tells the parts before it to slow down.</li>
+          <li><b>Prefix-cache-aware routing.</b> In a multi-turn chat, turn 7's prompt starts with turns 1-6. vLLM's automatic prefix caching gives each full block a <b>hash</b> (a short fingerprint computed from data) made from the block together with everything before it. So a block is reused only if the whole start of the prompt matches. Unused blocks are thrown out <b>LRU</b> (least recently used first). To benefit, send a conversation's next turn to the worker that served the last one. Do this with <b>consistent hashing</b> on the conversation ID (a way to map each key to a worker so that adding or removing a worker moves only a few keys), and fall back to another worker when that one is full. The shared system prompt is a prefix every request has.</li>
+          <li><b>Prefill vs decode.</b> Prefill is one big maths-heavy pass over the whole prompt. Decode is many small memory-bound steps. Mixing them on one GPU makes ongoing streams stutter whenever a long prompt is prefilled. Two fixes:
+            <ul>
+              <li><b>Chunked prefill</b>: split a long prefill into slices and mix them between decode steps.</li>
+              <li><b>Disaggregation</b>: run prefill and decode on separate GPU pools and copy the KV cache between them. DistServe (OSDI 2024) reports up to 7.4x more requests served within their latency targets (<b>SLOs</b>, service level objectives: the speed goals you promise yourself) this way.</li>
+            </ul></li>
+          <li><b>Priority and preemption.</b> Separate queues per tier. <b>Weighted fair queuing</b> between users (each user gets turns in proportion to a weight, so one heavy user cannot take everything). Under pressure, pause free-tier answers before paid ones.</li>
+          <li><b>Cancellation.</b> When the user clicks Stop or the SSE connection closes, the gateway sends a cancel to the worker. The worker drops that answer from the next step and frees its blocks. Without this, abandoned answers keep burning GPU time.</li>
+        </ul>
+
+        <h3>4. Rate limits counted in tokens</h3>
+        <p>Everyday example first. A phone data plan does not count how many apps you open; it counts megabytes, because a video costs far more than a text. An LLM API is the same. A request for a 5-word answer and a request with a 100,000-token document are not the same cost.</p>
+        <p>So limits are set in <b>tokens per minute (TPM)</b> as well as <b>requests per minute (RPM)</b>, and whichever runs out first applies, as in OpenAI's API. Each user has a <b>token bucket</b>: a counter that refills at a steady rate up to a maximum, and each request takes tokens out of it.</p>
+        <ol class="steps">
+          <li><strong>Reserve.</strong> When a request starts, take input tokens + <code>max_tokens</code> out of the user's bucket in Redis. Do it in one atomic step (a small <b>Lua</b> script that Redis runs all at once, so two requests cannot both spend the same tokens).</li>
+          <li><strong>Settle up.</strong> When the answer ends, put back the unused part: <code>max_tokens</code> - actual output tokens.</li>
+          <li><strong>Tier.</strong> Bucket size and refill rate depend on the plan. Paid tiers also get a higher scheduler priority.</li>
+          <li><strong>Signal.</strong> Return <code>429</code> with <code>Retry-After</code> and remaining-token headers. Clients must wait and retry with <b>jitter</b> (a small random extra wait, so thousands of clients do not all retry at the same instant). OpenAI's docs point out that failed requests still count, so instant retries make things worse.</li>
+        </ol>
+        <p>A worked example. Bucket: 10,000 tokens. A request has 1,000 input tokens and <code>max_tokens</code> 2,000. Reserve 1,000 + 2,000 = 3,000, leaving 10,000 - 3,000 = 7,000. The answer uses only 500 output tokens, so give back 2,000 - 500 = 1,500. The bucket ends at 7,000 + 1,500 = 8,500. The request really cost 1,000 + 500 = 1,500 tokens, and 10,000 - 1,500 = 8,500. It adds up.</p>
+        <p>More on the algorithms in <a href="{{BASE}}hld/d02">Distributed Rate Limiter</a>.</p>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>At some petrol pumps you tap your card and the station first blocks a round amount, say 100, because it does not know how much you will fill. When you finish at 40, it charges 40 and releases the other 60. Reserve-then-refund works the same way: block the most the answer could cost, then give back what was not used.</p>
+        </div>
+
+        <h3>5. Long conversations: cost without forgetting</h3>
+        <p>Everyday example first. If a friend had to re-read your whole chat history out loud before every reply, chat 30 would take ages. That is what happens here: every turn re-sends the whole history as the prompt, so turn 30 costs far more prefill than turn 1. And the context window has a hard limit. Options, cheapest first:</p>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Technique</th><th>Saves</th><th>Costs</th></tr></thead>
+            <tbody>
+              <tr><td>Prefix caching + sticky routing (same worker each turn)</td><td>Prefill for repeated history (often most of it)</td><td>Only helps while the cache is still on that worker</td></tr>
+              <tr><td>Sliding window (keep only the last N turns)</td><td>Prompt size stays bounded</td><td>Forgets early facts</td></tr>
+              <tr><td>Rolling summary of old turns</td><td>Keeps the main points in few tokens</td><td>An extra (small) model call; the summary can lose detail</td></tr>
+              <tr><td>Retrieve relevant old turns using <b>embeddings</b> (lists of numbers that capture meaning, so similar text has similar numbers)</td><td>Recalls specific facts when needed</td><td>A <b>vector index</b> (a search index over embeddings) per user; more moving parts</td></tr>
+              <tr><td>Tiered KV cache (GPU, then CPU RAM, then SSD)</td><td>Avoids redoing prefill for idle chats</td><td>Copy time; capacity planning</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>6. Streams that survive reconnects and deploys</h3>
+        <p>Everyday example first. If your parcel is held at the depot when you are not home, you can pick it up later; the shop does not throw it away. Our tokens should wait in a "depot" too.</p>
+        <p>Phones switch networks, and edge servers get replaced mid-answer during a <b>deploy</b> (rolling out new code). So do not tie the stream to one <b>TCP</b> connection (TCP is the basic internet connection that HTTP runs on).</p>
+        <ul>
+          <li>The worker writes tokens to a per-message buffer: a Redis stream with a TTL, or a <b>pub/sub</b> topic (publish/subscribe: writers publish to a named topic, and every subscriber gets a copy).</li>
+          <li>The edge server reads the buffer and writes SSE events, each with an <code>id:</code>.</li>
+          <li>On reconnect, the browser's built-in SSE client (<b>EventSource</b>) sends <code>Last-Event-ID</code> automatically (MDN documents this). Any edge server reads the buffer from that id and continues.</li>
+          <li>Generation on the GPU never stopped.</li>
+        </ul>
+      

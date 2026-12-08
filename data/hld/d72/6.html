@@ -1,0 +1,338 @@
+
+        <h2>Deep dives</h2>
+
+        <h3>1. Accepting bids correctly when many arrive at once</h3>
+        <p>Everyday example: two friends edit the same shopping list on paper copies. One adds milk, the other adds bread, and the second copy saved wins. Milk is lost. That is a <b>lost update</b>.</p>
+        <p>The bug to avoid: two servers both read "current price 110". Both accept their bid (120 and 125) as "higher than 110". The lower bid then overwrites the higher one, or both bidders are told they lead. The options, from weakest to strongest:</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 270" role="img" aria-label="Left: read-then-write loses the 125 bid. Right: conditional update lets only one bid win">
+            <text class="label" x="200" y="22">Read, then write: an update is lost</text>
+            <rect class="box svc" x="40" y="40" width="110" height="36"/>
+            <text class="label small" x="95" y="63">server 1</text>
+            <rect class="box svc" x="250" y="40" width="110" height="36"/>
+            <text class="label small" x="305" y="63">server 2</text>
+            <text class="label small" x="95" y="100">read 110</text>
+            <text class="label small" x="305" y="100">read 110</text>
+            <text class="label small" x="95" y="130">write 125</text>
+            <text class="label small" x="305" y="160">write 120</text>
+            <rect class="box kafka" x="110" y="190" width="180" height="40"/>
+            <text class="label small" x="200" y="215">row = 120 (125 lost!)</text>
+            <text class="label" x="600" y="22">Conditional update: one wins</text>
+            <rect class="box svc" x="460" y="40" width="110" height="36"/>
+            <text class="label small" x="515" y="63">server 1</text>
+            <rect class="box svc" x="640" y="40" width="110" height="36"/>
+            <text class="label small" x="695" y="63">server 2</text>
+            <text class="label small" x="515" y="100">SET 125 WHERE</text>
+            <text class="label small" x="515" y="118">price+inc &lt;= 125</text>
+            <text class="label small" x="695" y="100">SET 120 WHERE</text>
+            <text class="label small" x="695" y="118">price+inc &lt;= 120</text>
+            <text class="label small" x="515" y="150">1 row: OK</text>
+            <text class="label small" x="695" y="150">0 rows: TOO_LOW</text>
+            <rect class="box db" x="510" y="190" width="180" height="40"/>
+            <text class="label small" x="600" y="215">row = 125, version + 1</text>
+          </svg>
+          <figcaption>The database checks the condition at the moment of writing, on the newest row, so no other bid can slip in between the check and the write.</figcaption>
+        </figure>
+        <ol class="steps">
+          <li><strong>Pessimistic lock</strong> <b><a href="{{BASE}}interview/glossary#pessimistic-locking">Pessimistic locking</a></b> means "lock first, then work". <code>SELECT ... FOR UPDATE</code> locks the auction row; then check, write the bid, update the row, commit. It is correct, but it holds the lock for the whole transaction, so bids on a hot auction wait in line. Fine up to hundreds of bids a second per auction if the transaction is short.</li>
+          <li><strong>Conditional update (optimistic, one statement)</strong> The usual best answer:
+            <pre><code class="language-sql">UPDATE auction
+   SET current_price = :amount, leader_id = :bidder, bid_count = bid_count + 1, version = version + 1
+ WHERE auction_id = :id AND status = 'LIVE' AND now() &lt; ends_at
+   AND :amount &gt;= CASE WHEN bid_count = 0 THEN start_price
+                    ELSE current_price + increment_for(current_price) END
+RETURNING version;            -- 0 rows: reject with the fresh price</code></pre>
+            Then insert the bid with <code>seq = version</code> in the same transaction. The <code>WHERE</code> part is the check; the <code>SET</code> part is the write; the database does both together. <code>:amount</code> and <code>:bidder</code> are the values of this bid. <code>RETURNING version</code> hands back the new version (0 rows means "you lost"). DynamoDB does the same with a <code>ConditionExpression</code>: a failed condition raises <code>ConditionalCheckFailedException</code>, and the write is idempotent if the condition is on the attribute being changed (AWS docs).</li>
+          <li><strong>One queue per auction</strong> The bid API puts each bid on Kafka, keyed by <code>auction_id</code>. A Kafka <b><a href="{{BASE}}interview/glossary#topic">topic</a></b> is a named message stream, split into <b><a href="{{BASE}}interview/glossary#partition">partitions</a></b> (ordered slices); the same key always goes to the same partition, and one reader handles each partition. So one auction's bids are processed strictly in order, with the current price kept in memory (backed by the database). No fight over the row, and a natural order. The cost: the answer is <b>asynchronous</b> (the app waits for a result event, typically tens of milliseconds), and there are more moving parts.</li>
+          <li><strong>Redis Lua script</strong> Keep the hot auction's state in Redis and run check-and-set in a small <b>Lua script</b> (Redis runs one script at a time per shard, so the script is atomic). Very fast. But you must still save the result durably (<b>write-behind</b>: copy it to the database or Kafka just after) and handle a Redis machine failing over carefully.</li>
+        </ol>
+        <p>A good interview path: start with the conditional update (simple, correct, answers at once). Then say "if one auction gets thousands of bids a second, I move that auction's bids onto a Kafka partition with a single reader". This is exactly the "conflict resolution between simultaneous bids" follow-up from the Razorpay round. See also <a href="{{BASE}}hld/p02">Dealing with Contention</a>.</p>
+        <div class="callout warn"><p>Do not make a <b><a href="{{BASE}}interview/glossary#distributed-lock">distributed lock</a></b> (a lock shared by many servers, such as Redis SETNX) around a read-then-write your main answer. Such locks expire on their own. During a <b><a href="{{BASE}}interview/glossary#gc-pause">GC pause</a></b> (the program freezes while it cleans up memory) or a network stall, the lock can expire, and then two writers go ahead. A conditional write inside the store that owns the data is simpler and safer. If you must lock, add a <b><a href="{{BASE}}interview/glossary#fencing">fencing token</a></b> (a number that grows with each lock, so the store can refuse a writer holding an old one).</p></div>
+
+        <h3>2. Proxy bidding and ties</h3>
+        <p>Everyday example: you cannot attend an auction, so you tell a friend "bid for me, but stop at Rs 300". Your friend raises only when someone outbids you, one step at a time, and never past Rs 300.</p>
+        <p>eBay's automatic bidding works like that friend. You enter the most you will pay; eBay bids for you in increments, only enough to keep you ahead, never above your maximum. The increment depends on the price (eBay's table runs from $0.05 for prices under $1 to $100 for prices of $5,000 and up).</p>
+        <ul>
+          <li>Store the leader's secret maximum on the auction row (<code>leader_max</code>). It is never shown to others.</li>
+          <li>A new bid with maximum M from a different bidder: if <code>M &gt; leader_max</code>, the new bidder leads at <code>min(M, leader_max + increment)</code>. Otherwise the old leader stays and the price rises to <code>min(leader_max, M + increment)</code>, recorded as an automatic bid. Both outcomes are one conditional update on the row.</li>
+          <li><b>Ties</b>: the earlier bid wins. With one fixed order (<code>seq</code>) there is no doubt: whoever reached the row first holds the lead. Never use the phone's or browser's clock.</li>
+          <li>Proxy bidding also takes the sting out of sniping: a sniper must beat your maximum, not your last visible bid.</li>
+        </ul>
+        <p>Here is one auction row as a small program: proxy bids, a tie that goes to the earlier bidder, a too-low bid, and a soft close. Times are in seconds from the start; prices are whole rupees; the increment is 10 below 1,000 and 50 above (a tiny version of eBay's table). The auction starts at 100, ends at 600, and a bid in the last 120 seconds pushes the end to "now + 120".</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// One auction row: proxy (maximum) bids, ties to the earlier bid, soft close.
+// In the real system this check-and-write is ONE conditional UPDATE on the row.
+public class Auction {
+    int startPrice;
+    int price;          // current visible price
+    String leader;      // null until the first bid
+    int leaderMax;      // the leader's secret maximum
+    int endsAt;         // end time in seconds
+    int softClose;      // a bid in the last softClose seconds extends the end
+    int version;        // goes up by 1 on every accepted bid
+
+    Auction(int startPrice, int endsAt, int softClose) {
+        this.startPrice = startPrice;
+        this.endsAt = endsAt;
+        this.softClose = softClose;
+    }
+
+    // Minimum step above a price (a tiny version of eBay's increment table).
+    static int inc(int p) {
+        return p &lt; 1000 ? 10 : 50;
+    }
+
+    String bid(String bidder, int max, int now) {
+        String head = "t=" + now + " " + bidder + " max " + max + " -&gt; ";
+        if (now &gt;= endsAt) return head + "CLOSED";
+        if (leader == null) {
+            if (max &lt; startPrice) return head + "TOO_LOW, min next " + startPrice;
+            leader = bidder;
+            leaderMax = max;
+            price = startPrice;
+        } else if (bidder.equals(leader)) {
+            leaderMax = Math.max(leaderMax, max);   // leader raises their own maximum
+        } else {
+            int minNext = price + inc(price);
+            if (max &lt; minNext) return head + "TOO_LOW, min next " + minNext;
+            if (max &gt; leaderMax) {                  // new bidder takes the lead
+                price = Math.min(max, leaderMax + inc(leaderMax));
+                leader = bidder;
+                leaderMax = max;
+            } else {                                // old leader stays (a tie goes to the earlier bid)
+                price = Math.min(leaderMax, max + inc(max));
+            }
+        }
+        version++;
+        if (endsAt - now &lt; softClose) endsAt = now + softClose;   // soft close
+        return head + "leader " + leader + ", price " + price + ", ends " + endsAt + ", v" + version;
+    }
+
+    public static void main(String[] args) {
+        Auction a = new Auction(100, 600, 120);
+        System.out.println(a.bid("Riya", 300, 10));
+        System.out.println(a.bid("Arjun", 200, 20));
+        System.out.println(a.bid("Meera", 150, 30));
+        System.out.println(a.bid("Meera", 500, 550));
+        System.out.println(a.bid("Arjun", 500, 640));
+        System.out.println(a.bid("Riya", 900, 800));
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import "fmt"
+
+// Auction is one auction row: proxy (maximum) bids, ties to the earlier bid, soft close.
+// In the real system this check-and-write is ONE conditional UPDATE on the row.
+type Auction struct {
+	StartPrice int
+	Price      int    // current visible price
+	Leader     string // "" until the first bid
+	LeaderMax  int    // the leader's secret maximum
+	EndsAt     int    // end time in seconds
+	SoftClose  int    // a bid in the last SoftClose seconds extends the end
+	Version    int    // goes up by 1 on every accepted bid
+}
+
+// inc is the minimum step above a price (a tiny version of eBay's increment table).
+func inc(p int) int {
+	if p &lt; 1000 {
+		return 10
+	}
+	return 50
+}
+
+func (a *Auction) Bid(bidder string, max, now int) string {
+	head := fmt.Sprintf("t=%d %s max %d -&gt; ", now, bidder, max)
+	if now &gt;= a.EndsAt {
+		return head + "CLOSED"
+	}
+	if a.Leader == "" {
+		if max &lt; a.StartPrice {
+			return head + fmt.Sprintf("TOO_LOW, min next %d", a.StartPrice)
+		}
+		a.Leader = bidder
+		a.LeaderMax = max
+		a.Price = a.StartPrice
+	} else if bidder == a.Leader {
+		a.LeaderMax = maxInt(a.LeaderMax, max) // leader raises their own maximum
+	} else {
+		minNext := a.Price + inc(a.Price)
+		if max &lt; minNext {
+			return head + fmt.Sprintf("TOO_LOW, min next %d", minNext)
+		}
+		if max &gt; a.LeaderMax { // new bidder takes the lead
+			a.Price = minInt(max, a.LeaderMax+inc(a.LeaderMax))
+			a.Leader = bidder
+			a.LeaderMax = max
+		} else { // old leader stays (a tie goes to the earlier bid)
+			a.Price = minInt(a.LeaderMax, max+inc(max))
+		}
+	}
+	a.Version++
+	if a.EndsAt-now &lt; a.SoftClose { // soft close
+		a.EndsAt = now + a.SoftClose
+	}
+	return head + fmt.Sprintf("leader %s, price %d, ends %d, v%d", a.Leader, a.Price, a.EndsAt, a.Version)
+}
+
+func minInt(x, y int) int {
+	if x &lt; y {
+		return x
+	}
+	return y
+}
+
+func maxInt(x, y int) int {
+	if x &gt; y {
+		return x
+	}
+	return y
+}
+
+func main() {
+	a := &amp;Auction{StartPrice: 100, EndsAt: 600, SoftClose: 120}
+	fmt.Println(a.Bid("Riya", 300, 10))
+	fmt.Println(a.Bid("Arjun", 200, 20))
+	fmt.Println(a.Bid("Meera", 150, 30))
+	fmt.Println(a.Bid("Meera", 500, 550))
+	fmt.Println(a.Bid("Arjun", 500, 640))
+	fmt.Println(a.Bid("Riya", 900, 800))
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;algorithm&gt;
+#include &lt;iostream&gt;
+#include &lt;string&gt;
+using namespace std;
+
+// One auction row: proxy (maximum) bids, ties to the earlier bid, soft close.
+// In the real system this check-and-write is ONE conditional UPDATE on the row.
+struct Auction {
+    int startPrice;
+    int price = 0;      // current visible price
+    string leader;      // "" until the first bid
+    int leaderMax = 0;  // the leader's secret maximum
+    int endsAt;         // end time in seconds
+    int softClose;      // a bid in the last softClose seconds extends the end
+    int version = 0;    // goes up by 1 on every accepted bid
+
+    Auction(int start, int ends, int soft) : startPrice(start), endsAt(ends), softClose(soft) {}
+
+    // Minimum step above a price (a tiny version of eBay's increment table).
+    static int inc(int p) {
+        return p &lt; 1000 ? 10 : 50;
+    }
+
+    string bid(const string&amp; bidder, int max, int now) {
+        string head = "t=" + to_string(now) + " " + bidder + " max " + to_string(max) + " -&gt; ";
+        if (now &gt;= endsAt) return head + "CLOSED";
+        if (leader.empty()) {
+            if (max &lt; startPrice) return head + "TOO_LOW, min next " + to_string(startPrice);
+            leader = bidder;
+            leaderMax = max;
+            price = startPrice;
+        } else if (bidder == leader) {
+            leaderMax = std::max(leaderMax, max);   // leader raises their own maximum
+        } else {
+            int minNext = price + inc(price);
+            if (max &lt; minNext) return head + "TOO_LOW, min next " + to_string(minNext);
+            if (max &gt; leaderMax) {                  // new bidder takes the lead
+                price = std::min(max, leaderMax + inc(leaderMax));
+                leader = bidder;
+                leaderMax = max;
+            } else {                                // old leader stays (a tie goes to the earlier bid)
+                price = std::min(leaderMax, max + inc(max));
+            }
+        }
+        version++;
+        if (endsAt - now &lt; softClose) endsAt = now + softClose;   // soft close
+        return head + "leader " + leader + ", price " + to_string(price) +
+               ", ends " + to_string(endsAt) + ", v" + to_string(version);
+    }
+};
+
+int main() {
+    Auction a(100, 600, 120);
+    cout &lt;&lt; a.bid("Riya", 300, 10) &lt;&lt; "\n";
+    cout &lt;&lt; a.bid("Arjun", 200, 20) &lt;&lt; "\n";
+    cout &lt;&lt; a.bid("Meera", 150, 30) &lt;&lt; "\n";
+    cout &lt;&lt; a.bid("Meera", 500, 550) &lt;&lt; "\n";
+    cout &lt;&lt; a.bid("Arjun", 500, 640) &lt;&lt; "\n";
+    cout &lt;&lt; a.bid("Riya", 900, 800) &lt;&lt; "\n";
+    return 0;
+}</code></pre>
+  </div>
+</div>
+        <p>Output (identical for Java, Go and C++):</p>
+        <pre><code class="language-text">t=10 Riya max 300 -&gt; leader Riya, price 100, ends 600, v1
+t=20 Arjun max 200 -&gt; leader Riya, price 210, ends 600, v2
+t=30 Meera max 150 -&gt; TOO_LOW, min next 220
+t=550 Meera max 500 -&gt; leader Meera, price 310, ends 670, v3
+t=640 Arjun max 500 -&gt; leader Meera, price 500, ends 760, v4
+t=800 Riya max 900 -&gt; CLOSED</code></pre>
+        <p>How to read the output:</p>
+        <ul>
+          <li>t=10: Riya is the first bidder, so she leads at the start price 100, even though her secret maximum is 300.</li>
+          <li>t=20: Arjun's maximum 200 is below Riya's 300, so Riya stays on top and the price rises to 200 + 10 = 210.</li>
+          <li>t=30: Meera offers 150, below the minimum next bid 210 + 10 = 220, so it is rejected and nothing changes.</li>
+          <li>t=550: Meera's 500 beats Riya's 300, so Meera leads at 300 + 10 = 310. Only 50 seconds were left, so the end moves to 550 + 120 = 670.</li>
+          <li>t=640: Arjun also offers 500: a tie. Meera bid 500 first, so she keeps the lead, at 500. The end moves to 760.</li>
+          <li>t=800: the auction ended at 760, so Riya's bid is refused. The check is inside the bid itself, not left to the closer.</li>
+        </ul>
+
+        <h3>3. Closing exactly at the end time, and anti-sniping</h3>
+        <p>Everyday example: a quiz-show buzzer. The host does not have to say "stop" at the right moment; the buzzers simply stop working when the clock hits zero.</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 220" role="img" aria-label="Timeline: a bid at 09:59:30, inside the last two minutes, moves the end from 10:00:00 to 10:01:30">
+            <path class="arrow" d="M30 120 L780 120"/>
+            <text class="label small" x="60" y="145">listing</text>
+            <rect class="box db" x="420" y="100" width="6" height="40"/>
+            <text class="label small" x="423" y="160">original end 10:00:00</text>
+            <rect class="box kafka" x="380" y="70" width="10" height="30"/>
+            <text class="label small" x="330" y="60">bid at 09:59:30</text>
+            <rect class="zone" x="300" y="95" width="126" height="50"/>
+            <text class="label small" x="363" y="185">last 2 minutes</text>
+            <rect class="box cache" x="560" y="100" width="6" height="40"/>
+            <text class="label small" x="600" y="160">new end 10:01:30</text>
+            <path class="arrow dashed" d="M426 90 C 470 50 520 50 560 96"/>
+            <text class="label small" x="495" y="40">ends_at = bid time + 120 s</text>
+            <circle class="packet" r="6"><animateMotion dur="3s" repeatCount="indefinite" path="M300 120 L426 120 L563 120"/></circle>
+          </svg>
+          <figcaption>A bid in the final two minutes pushes the end time out, in the same update that accepts the bid.</figcaption>
+        </figure>
+        <ul>
+          <li><b>The bid check enforces the end, not the closer.</b> Put <code>now() &lt; ends_at</code> in the conditional update, using the database's clock. That is one clock for everyone, so there is no <b>clock skew</b> (different servers' clocks disagreeing by a little). A bid at 10:00:00.001 is rejected even if the closer has not run yet.</li>
+          <li><b>Closer</b>: poll the <code>auction_ending</code> index every second (<code>ends_at &lt;= now() AND status='LIVE'</code>, with <code>SKIP LOCKED</code> so several copies take different rows). Or schedule one delayed message per auction at <code>ends_at</code> (a <b>Redis sorted set</b>, a list kept sorted by end time, or a delay queue). When it fires, read the row again: if <code>ends_at</code> moved (soft close), schedule again; else run <code>UPDATE ... SET status='CLOSED' WHERE status='LIVE' AND ends_at &lt;= now()</code>. It is conditional, so running it twice is harmless.</li>
+          <li><b>10M auctions</b> spread their end times, but sellers like round times (Sunday 20:00). Split the closer by auction id and size it for the busiest minute. Say 50,000 auctions end at 20:00 and we want them closed in 5 seconds: 50,000 / 5 s = 10,000 conditional updates a second, spread over the shards. With 10 shards that is 1,000 a second per shard, which is fine.</li>
+          <li><b>Anti-sniping options</b>: soft close (extend by N seconds when a bid lands in the last N seconds; many auction sites do this), proxy bidding (eBay keeps a fixed end time and relies on automatic bids), or a sealed final phase (last bids are hidden). The extension is part of the bid's conditional update: <code>ends_at = GREATEST(ends_at, now() + soft_close)</code>. Cap the total extensions if the business wants a hard stop.</li>
+          <li><b>Announce</b> the new <code>endsAt</code> in every price event, so all apps count down to the server's time, not their own guess.</li>
+        </ul>
+
+        <h3>4. Real-time updates to watchers</h3>
+        <p>Everyday example: a radio station does not phone each listener. It broadcasts once, and everyone tuned in hears it. If your radio was off for a minute, you missed it, so you check the news website.</p>
+        <p>An accepted bid produces one event; a hot auction may have 100,000 watchers. The pattern, step by step:</p>
+        <ul>
+          <li>Apps open SSE (one-way is enough, because bids go by normal POST) or a WebSocket to a <b>gateway</b> (a server that holds many open connections).</li>
+          <li>A gateway listens to the Redis channel <code>auction:{id}</code> while it has at least one watcher for that auction.</li>
+          <li>The publisher sends <code>{version, price, bidCount, endsAt}</code>.</li>
+          <li>Redis pub/sub is <b><a href="{{BASE}}interview/glossary#at-most-once">at-most-once</a></b> (a message is delivered once or not at all; if a listener is away, it is lost). So every message carries the version, and apps fetch <code>GET /auctions/{id}</code> again when they see a gap or reconnect.</li>
+          <li>For a hot auction, <b>coalesce</b> (merge many updates into one): send at most a few updates a second per auction, with the latest state winning. Watchers need only the current price, not every bid in between.</li>
+          <li><b><a href="{{BASE}}interview/glossary#poll">Polling</a></b> (the app asks every 2 to 5 seconds) is a valid fallback and an honest SDE-1 answer.</li>
+        </ul>
+        <p>The full treatment is in <a href="{{BASE}}hld/p01">Real-time Updates</a> and <a href="{{BASE}}hld/d44">Live Comments</a>.</p>
+
+        <h3>5. Settlement: winner, reserve, payment, second chance</h3>
+        <p>Everyday example: at the fair, the teddy bear's owner said "not below 20 coins". If the top bid is 18, the bear goes home with its owner. If it is 25, the winner pays; if they run away, the runner-up gets the offer.</p>
+        <ol class="steps">
+          <li><strong>Reserve check</strong> If the final price is below the hidden reserve, the auction closes with no sale. The seller and the top bidder are told.</li>
+          <li><strong>Create the order</strong> Settlement creates an order and a payment request for the winner with the idempotency key <code>auction_id</code> and a deadline (for example 48 hours). If the bidder has a saved payment method and agreed to auto-pay, charge at once.</li>
+          <li><strong>Notify</strong> The winner, the seller, and all other bidders ("auction ended").</li>
+          <li><strong>Non-payment</strong> After the deadline, mark it EXPIRED. Optionally offer the item to the second-highest bidder at their bid (second chance), and record a strike against the bidder who did not pay.</li>
+          <li><strong>Saga</strong> Payment succeeds, then the order is confirmed, then the seller is paid after delivery. A <b><a href="{{BASE}}interview/glossary#saga">saga</a></b> is a chain of steps where each step has an "undo" (a <b><a href="{{BASE}}interview/glossary#compensating-transaction">compensating action</a></b>: refund, relist). See <a href="{{BASE}}hld/d10">Payment System</a> and <a href="{{BASE}}hld/p03">Multi-step Processes</a>.</li>
+        </ol>
+        <div class="callout note"><p><b>Consistency vs availability</b> (a follow-up the Razorpay interviewer pushed): bids are CP. Each shard has one <b><a href="{{BASE}}interview/glossary#leader">leader</a></b> (the main copy that takes writes) and <b><a href="{{BASE}}interview/glossary#read-replica">replicas</a></b> (read-only copies). If the auction's shard leader cannot be reached, reject bids for that auction ("try again") rather than accept them on a replica that might disagree. Browsing, search and the live price feed are AP: show slightly old data rather than an error. Saying exactly where you draw that line is the answer.</p></div>
+      

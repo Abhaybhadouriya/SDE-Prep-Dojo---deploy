@@ -1,0 +1,1436 @@
+
+  <h2>Full code (runs as is)</h2>
+  <p>One file per language, with the same classes and the same output: three policies, TTL, read-through, write-through and write-back, two levels, edge cases and a test with 8 threads. The files live in <code>lld-code/lld-case-lru-cache/</code> in this repo. Each was compiled and run, and the output below is the real output.</p>
+  <div class="callout tip"><p><b>Read in this order</b> (the files are long; this is the 10-minute path):</p><ol><li><code>main</code>: the a, b, c, get a, put d example for each policy.</li><li><code>LruPolicy</code>: sentinel nodes, <code>unlink</code>, <code>pushFront</code>, <code>evict</code>. About 30 lines, and the heart of the answer.</li><li><code>Cache.get</code> and <code>put</code>: TTL, read-through and the write policies.</li><li><code>LfuPolicy</code>: count buckets and <code>minFreq</code>; then <code>FifoPolicy</code>.</li><li>Skip on a first read: <code>Clock</code>, <code>ManualClock</code>, <code>FakeDb</code>.</li></ol></div>
+  <details class="callout note">
+    <summary><b>Language words in this code</b> (open if a line looks strange)</summary>
+    <div class="table-wrap"><table class="table">
+      <thead><tr><th>Idea</th><th>Java</th><th>Go</th><th>C++</th></tr></thead>
+      <tbody>
+        <tr><td>"Implements the interface"</td><td><code>implements EvictionPolicy</code></td><td>nothing to write: having the methods is enough</td><td><code>: public EvictionPolicy</code> and <code>override</code></td></tr>
+        <tr><td>Only one thread at a time (a <a href="{{BASE}}interview/glossary#mutex">lock</a>)</td><td><code>lock.lock()</code>, then <code>unlock()</code> in <code>finally</code> (runs even if an error is thrown)</td><td><code>c.mu.Lock()</code>, then <code>defer c.mu.Unlock()</code> (<code>defer</code> runs the unlock when the function returns)</td><td><code>LockGuard g(mu_)</code>: locks now, unlocks at the end of the block</td></tr>
+        <tr><td>"Not found"</td><td>return <code>null</code></td><td>a second result <code>ok bool</code></td><td>return <code>bool</code>, fill an output parameter</td></tr>
+        <tr><td>A set that remembers arrival order</td><td><code>LinkedHashSet</code></td><td>our small <code>keyList</code>: <code>container/list</code> + a map</td><td>our small <code>KeyList</code>: <code>std::list</code> + a map</td></tr>
+        <tr><td>Who frees memory</td><td>the garbage collector (frees objects nothing points to)</td><td>the garbage collector</td><td><code>unique_ptr</code> frees what it owns; plain pointers (<code>store_</code>, <code>clock_</code>) are borrowed</td></tr>
+        <tr><td>A small unnamed function (a <a href="{{BASE}}interview/glossary#lambda">lambda</a>)</td><td><code>() -&gt; { ... }</code> given to the thread pool</td><td><code>go func(w int) { ... }(t)</code> starts a goroutine (a light thread)</td><td><code>[&amp;](int w) { ... }</code></td></tr>
+      </tbody>
+    </table></div>
+  </details>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+import java.util.concurrent.locks.*;
+
+// ---------- 1. The eviction rule (Strategy pattern) ----------
+// The cache tells the policy what happened. The policy keeps only the ORDER of keys, never values.
+interface EvictionPolicy {
+    void onPut(String key);      // a new key came in
+    void onAccess(String key);   // a key was read or overwritten
+    void onRemove(String key);   // a key left for another reason (remove, expiry)
+    String evict();              // pick the victim, forget it, return it
+}
+
+// LRU: map (key -&gt; node) + doubly linked list. Front = most recent, back = the victim.
+final class LruPolicy implements EvictionPolicy {
+    private static final class Node {
+        String key;
+        Node prev, next;
+        Node(String key) { this.key = key; }
+    }
+    private final Map&lt;String, Node&gt; nodes = new HashMap&lt;&gt;();
+    private final Node head = new Node(null);   // two dummy nodes: the list is never truly empty,
+    private final Node tail = new Node(null);   // so unlink and pushFront never check for null
+    LruPolicy() { head.next = tail; tail.prev = head; }
+
+    private void unlink(Node n) { n.prev.next = n.next; n.next.prev = n.prev; }
+    private void pushFront(Node n) {
+        n.next = head.next; n.prev = head;
+        head.next.prev = n; head.next = n;
+    }
+
+    public void onPut(String key) { Node n = new Node(key); nodes.put(key, n); pushFront(n); }
+    public void onAccess(String key) {
+        Node n = nodes.get(key);
+        if (n != null) { unlink(n); pushFront(n); }
+    }
+    public void onRemove(String key) {
+        Node n = nodes.remove(key);
+        if (n != null) unlink(n);
+    }
+    public String evict() {
+        Node n = tail.prev;                      // the least recently used key
+        if (n == head) throw new IllegalStateException("nothing to evict");
+        unlink(n);
+        nodes.remove(n.key);
+        return n.key;
+    }
+}
+
+// LFU: count the uses of each key. Keys with the same count share a bucket, oldest first.
+final class LfuPolicy implements EvictionPolicy {
+    private final Map&lt;String, Integer&gt; freq = new HashMap&lt;&gt;();                  // key -&gt; uses
+    private final Map&lt;Integer, LinkedHashSet&lt;String&gt;&gt; buckets = new HashMap&lt;&gt;(); // uses -&gt; keys, oldest first
+    private int minFreq = 0;                                                     // smallest count in use
+
+    private void addTo(int f, String key) {
+        LinkedHashSet&lt;String&gt; b = buckets.get(f);
+        if (b == null) { b = new LinkedHashSet&lt;&gt;(); buckets.put(f, b); }
+        b.add(key);
+    }
+    private void dropFrom(int f, String key) {
+        LinkedHashSet&lt;String&gt; b = buckets.get(f);
+        b.remove(key);
+        if (b.isEmpty()) buckets.remove(f);
+    }
+
+    public void onPut(String key) { freq.put(key, 1); addTo(1, key); minFreq = 1; }
+    public void onAccess(String key) {
+        Integer f = freq.get(key);
+        if (f == null) return;
+        dropFrom(f, key);
+        if (f == minFreq &amp;&amp; !buckets.containsKey(f)) minFreq = f + 1;
+        freq.put(key, f + 1);
+        addTo(f + 1, key);
+    }
+    public void onRemove(String key) {
+        Integer f = freq.remove(key);
+        if (f != null) dropFrom(f, key);        // minFreq may be out of date now; evict() fixes it
+    }
+    public String evict() {
+        if (freq.isEmpty()) throw new IllegalStateException("nothing to evict");
+        if (!buckets.containsKey(minFreq)) minFreq = Collections.min(buckets.keySet());   // rare, after onRemove
+        String victim = buckets.get(minFreq).iterator().next();   // oldest key with the fewest uses
+        dropFrom(minFreq, victim);
+        freq.remove(victim);
+        return victim;
+    }
+}
+
+// FIFO: the first key in is the first key out. Reads do not matter.
+final class FifoPolicy implements EvictionPolicy {
+    private final LinkedHashSet&lt;String&gt; order = new LinkedHashSet&lt;&gt;();   // keeps arrival order
+    public void onPut(String key) { order.add(key); }
+    public void onAccess(String key) { }
+    public void onRemove(String key) { order.remove(key); }
+    public String evict() {
+        if (order.isEmpty()) throw new IllegalStateException("nothing to evict");
+        String first = order.iterator().next();
+        order.remove(first);
+        return first;
+    }
+}
+
+// ---------- 2. Helpers the cache is given (so tests can swap them) ----------
+interface Clock { long nowMillis(); }
+
+final class SystemClock implements Clock {
+    public long nowMillis() { return System.currentTimeMillis(); }
+}
+
+final class ManualClock implements Clock {   // tests move time by hand: no sleeping
+    private final AtomicLong now = new AtomicLong();
+    public long nowMillis() { return now.get(); }
+    void advance(long ms) { now.addAndGet(ms); }
+}
+
+// The slow place the real data lives (a database). load returns null when the key is not there.
+interface DataStore {
+    String load(String key);
+    void save(String key, String value);
+    void delete(String key);
+}
+
+final class FakeDb implements DataStore {   // an in-memory "database" that counts its calls
+    final Map&lt;String, String&gt; rows = new TreeMap&lt;&gt;();
+    int loads = 0, saves = 0;
+    public String load(String key) { loads++; return rows.get(key); }
+    public void save(String key, String value) { saves++; rows.put(key, value); }
+    public void delete(String key) { rows.remove(key); }
+}
+
+enum WritePolicy { WRITE_THROUGH, WRITE_BACK }
+
+// ---------- 3. The cache ----------
+// A Cache is also a DataStore. So one cache can sit in front of another: that gives two levels.
+final class Cache implements DataStore {
+    private static final class Entry {
+        String value;
+        long expiresAt;   // time (ms) when this entry dies
+        boolean dirty;    // write-back: changed here, not yet saved to the store
+        Entry(String value, long expiresAt) { this.value = value; this.expiresAt = expiresAt; }
+    }
+    private final int capacity;
+    private final EvictionPolicy policy;
+    private final DataStore store;        // may be null: a pure in-memory cache
+    private final WritePolicy writePolicy;
+    private final long ttlMillis;         // 0 = never expire
+    private final Clock clock;
+    private final Map&lt;String, Entry&gt; map = new HashMap&lt;&gt;();
+    private final ReentrantLock lock = new ReentrantLock();   // get changes the order too, so one lock for all
+    private long hits, misses, evictions;
+
+    Cache(int capacity, EvictionPolicy policy, DataStore store, WritePolicy writePolicy, long ttlMillis, Clock clock) {
+        if (capacity &lt;= 0) throw new IllegalArgumentException("capacity must be &gt; 0");
+        this.capacity = capacity; this.policy = policy; this.store = store;
+        this.writePolicy = writePolicy; this.ttlMillis = ttlMillis; this.clock = clock;
+    }
+    static Cache inMemory(int capacity, EvictionPolicy policy) {
+        return new Cache(capacity, policy, null, WritePolicy.WRITE_THROUGH, 0, new SystemClock());
+    }
+
+    public String get(String key) {
+        lock.lock();
+        try {
+            Entry e = live(key);
+            if (e != null) { hits++; policy.onAccess(key); return e.value; }
+            misses++;
+            if (store == null) return null;
+        } finally { lock.unlock(); }
+        String loaded = store.load(key);      // slow call: done WITHOUT the lock
+        if (loaded == null) return null;
+        lock.lock();
+        try {
+            Entry e = live(key);
+            if (e != null) return e.value;    // another thread loaded it meanwhile: keep theirs
+            insert(key, loaded, false);
+            return loaded;
+        } finally { lock.unlock(); }
+    }
+
+    public void put(String key, String value) {
+        lock.lock();
+        try {
+            boolean writeBack = writePolicy == WritePolicy.WRITE_BACK &amp;&amp; store != null;
+            Entry e = live(key);
+            if (e != null) {                  // overwrite: counts as a use
+                e.value = value;
+                e.expiresAt = expiry();
+                if (writeBack) e.dirty = true;
+                policy.onAccess(key);
+            } else {
+                insert(key, value, writeBack);
+            }
+            if (!writeBack &amp;&amp; store != null) store.save(key, value);   // write-through: save now
+        } finally { lock.unlock(); }
+    }
+
+    public boolean remove(String key) {
+        lock.lock();
+        try {
+            Entry e = map.remove(key);
+            if (e == null) return false;
+            policy.onRemove(key);
+            if (store != null) store.delete(key);
+            return true;
+        } finally { lock.unlock(); }
+    }
+
+    // DataStore methods: let this cache be the "store" of a smaller cache in front of it.
+    public String load(String key) { return get(key); }
+    public void save(String key, String value) { put(key, value); }
+    public void delete(String key) { remove(key); }
+
+    // Write-back: save every dirty entry. Call it on shutdown or from a timer.
+    public void flush() {
+        lock.lock();
+        try {
+            for (Map.Entry&lt;String, Entry&gt; me : map.entrySet()) {
+                Entry e = me.getValue();
+                if (e.dirty) { store.save(me.getKey(), e.value); e.dirty = false; }
+            }
+        } finally { lock.unlock(); }
+    }
+
+    // Remove every expired entry now (a background timer can call this). get also expires lazily.
+    public int purgeExpired() {
+        lock.lock();
+        try {
+            List&lt;String&gt; dead = new ArrayList&lt;&gt;();
+            for (Map.Entry&lt;String, Entry&gt; me : map.entrySet())
+                if (expired(me.getValue())) dead.add(me.getKey());
+            for (String key : dead) drop(key);
+            return dead.size();
+        } finally { lock.unlock(); }
+    }
+
+    public int size() { lock.lock(); try { return map.size(); } finally { lock.unlock(); } }
+    public long hits() { lock.lock(); try { return hits; } finally { lock.unlock(); } }
+    public long misses() { lock.lock(); try { return misses; } finally { lock.unlock(); } }
+
+    // ----- private helpers: the caller already holds the lock -----
+    private long expiry() { return ttlMillis == 0 ? Long.MAX_VALUE : clock.nowMillis() + ttlMillis; }
+    private boolean expired(Entry e) { return clock.nowMillis() &gt;= e.expiresAt; }
+    private Entry live(String key) {           // the entry, or null if missing or expired
+        Entry e = map.get(key);
+        if (e != null &amp;&amp; expired(e)) { drop(key); return null; }   // lazy expiry
+        return e;
+    }
+    private void drop(String key) {
+        Entry e = map.remove(key);
+        policy.onRemove(key);
+        if (e.dirty) store.save(key, e.value);    // never lose a write-back value
+    }
+    private void insert(String key, String value, boolean dirty) {
+        if (map.size() &gt;= capacity) {
+            String victim = policy.evict();
+            Entry old = map.remove(victim);
+            if (old.dirty) store.save(victim, old.value);
+            evictions++;
+        }
+        Entry e = new Entry(value, expiry());
+        e.dirty = dirty;
+        map.put(key, e);
+        policy.onPut(key);
+    }
+}
+
+// ---------- 4. Driver: every feature, with checks ----------
+public class Main {
+    static int passed = 0;
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError("FAILED: " + what);
+        passed++;
+    }
+
+    public static void main(String[] args) throws Exception {
+        Cache lru = Cache.inMemory(3, new LruPolicy());
+        lru.put("a", "1"); lru.put("b", "2"); lru.put("c", "3");
+        lru.get("a");                          // a is now the most recent; b is the least recent
+        lru.put("d", "4");                     // full: b is evicted
+        boolean bGone = lru.get("b") == null;
+        System.out.println("LRU: put a,b,c, get a, put d -&gt; b evicted: " + bGone);
+        check(bGone &amp;&amp; "1".equals(lru.get("a")), "LRU evicts b");
+
+        Cache lfu = Cache.inMemory(3, new LfuPolicy());
+        lfu.put("a", "1"); lfu.put("b", "2"); lfu.put("c", "3");
+        lfu.get("a"); lfu.get("a"); lfu.get("b");   // uses: a=3, b=2, c=1
+        lfu.put("d", "4");                           // evicts c (fewest uses)
+        lfu.put("e", "5");                           // evicts d (the only key with 1 use)
+        boolean lfuOk = lfu.get("c") == null &amp;&amp; lfu.get("d") == null &amp;&amp; "1".equals(lfu.get("a"));
+        System.out.println("LFU: c then d evicted, a kept: " + lfuOk);
+        check(lfuOk, "LFU evicts c then d");
+
+        Cache fifo = Cache.inMemory(3, new FifoPolicy());
+        fifo.put("a", "1"); fifo.put("b", "2"); fifo.put("c", "3");
+        fifo.get("a"); fifo.put("d", "4");
+        boolean aGone = fifo.get("a") == null;
+        System.out.println("FIFO: a evicted even though it was read: " + aGone);
+        check(aGone, "FIFO evicts a");
+
+        ManualClock clock = new ManualClock();
+        Cache ttl = new Cache(10, new LruPolicy(), null, WritePolicy.WRITE_THROUGH, 1000, clock);
+        ttl.put("otp", "4711"); ttl.put("session", "s-42");
+        clock.advance(999);
+        boolean alive = "4711".equals(ttl.get("otp"));
+        clock.advance(1);
+        boolean gone = ttl.get("otp") == null;         // lazy expiry removes otp
+        int swept = ttl.purgeExpired();                // the sweep removes session
+        System.out.println("TTL: alive at 999 ms: " + alive + ", gone at 1000 ms: " + gone + ", sweep removed " + swept);
+        check(alive &amp;&amp; gone &amp;&amp; swept == 1 &amp;&amp; ttl.size() == 0, "TTL boundary and sweep");
+
+        FakeDb db = new FakeDb();
+        db.rows.put("user:1", "Asha");
+        Cache readThrough = new Cache(2, new LruPolicy(), db, WritePolicy.WRITE_THROUGH, 0, clock);
+        readThrough.get("user:1"); readThrough.get("user:1");
+        System.out.println("READ-THROUGH: 2 gets, db loads = " + db.loads);
+        check(db.loads == 1, "second get is a hit");
+        readThrough.put("user:2", "Ben");
+        System.out.println("WRITE-THROUGH: db has user:2 = " + db.rows.get("user:2"));
+        check("Ben".equals(db.rows.get("user:2")), "write-through saves at once");
+
+        FakeDb db2 = new FakeDb();
+        Cache back = new Cache(2, new LruPolicy(), db2, WritePolicy.WRITE_BACK, 0, clock);
+        back.put("k1", "v1"); back.put("k2", "v2");
+        check(db2.rows.isEmpty(), "write-back waits");
+        back.put("k3", "v3");                          // evicts k1, which is dirty, so it is saved now
+        System.out.println("WRITE-BACK: db after 3 puts = " + db2.rows);
+        check(db2.rows.size() == 1 &amp;&amp; "v1".equals(db2.rows.get("k1")), "dirty victim saved on eviction");
+        back.flush();
+        System.out.println("WRITE-BACK: db after flush = " + db2.rows);
+        check(db2.rows.size() == 3, "flush saves the rest");
+
+        FakeDb db3 = new FakeDb();
+        for (int i = 0; i &lt; 10; i++) db3.rows.put("p" + i, "page" + i);
+        Cache l2 = new Cache(4, new LfuPolicy(), db3, WritePolicy.WRITE_THROUGH, 0, clock);
+        Cache l1 = new Cache(2, new LruPolicy(), l2, WritePolicy.WRITE_THROUGH, 0, clock);
+        l1.get("p1"); l1.get("p2"); l1.get("p3");      // p1 falls out of L1 but stays in L2
+        int before = db3.loads;
+        l1.get("p1");
+        System.out.println("MULTI-LEVEL: p1 came from L2, no db load: " + (db3.loads == before));
+        check(db3.loads == before, "L2 hit");
+
+        Cache one = Cache.inMemory(1, new LruPolicy());
+        one.put("x", "1"); one.put("y", "2");
+        check(one.get("x") == null &amp;&amp; "2".equals(one.get("y")), "capacity 1");
+        Cache over = Cache.inMemory(2, new LruPolicy());
+        over.put("a", "1"); over.put("b", "2"); over.put("a", "A2"); over.put("c", "3");
+        check(over.get("b") == null &amp;&amp; "A2".equals(over.get("a")), "overwrite counts as a use");
+        Cache tie = Cache.inMemory(2, new LfuPolicy());
+        tie.put("a", "1"); tie.put("b", "2"); tie.put("c", "3");
+        check(tie.get("a") == null &amp;&amp; "2".equals(tie.get("b")), "LFU tie: oldest goes");
+        Cache rm = Cache.inMemory(3, new LfuPolicy());
+        rm.put("a", "1"); rm.put("b", "2"); rm.put("c", "3"); rm.get("a"); rm.remove("a");
+        rm.put("d", "4"); rm.put("e", "5");             // evicts b, the oldest key with 1 use
+        check(rm.size() == 3 &amp;&amp; rm.get("b") == null, "LFU after remove");
+        boolean rejected = false;
+        try { Cache.inMemory(0, new LruPolicy()); } catch (IllegalArgumentException ex) { rejected = true; }
+        check(rejected, "capacity 0 rejected");
+        System.out.println("EDGE: capacity 1, overwrite, LFU tie, LFU after remove, capacity 0: all ok");
+
+        Cache shared = Cache.inMemory(100, new LruPolicy());
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        List&lt;Future&lt;Long&gt;&gt; results = new ArrayList&lt;&gt;();
+        for (int t = 0; t &lt; 8; t++) {
+            final int seed = t;
+            results.add(pool.submit(() -&gt; {    // each worker counts its own gets
+                Random r = new Random(seed);
+                long gets = 0;
+                for (int i = 0; i &lt; 20000; i++) {
+                    String k = "k" + r.nextInt(300);
+                    if (r.nextBoolean()) shared.put(k, k);
+                    else { shared.get(k); gets++; }
+                }
+                return gets;
+            }));
+        }
+        long gets = 0;
+        for (Future&lt;Long&gt; f : results) gets += f.get();
+        pool.shutdown();
+        boolean sizeOk = shared.size() &lt;= 100;
+        boolean statsOk = shared.hits() + shared.misses() == gets;
+        System.out.println("CONCURRENT: 8 workers x 20000 ops, size &lt;= 100: " + sizeOk + ", hits + misses == gets: " + statsOk);
+        check(sizeOk &amp;&amp; statsOk, "thread safety");
+
+        System.out.println("All " + passed + " checks passed");
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// Cache with pluggable eviction (LRU, LFU, FIFO), TTL, read-through, write-through / write-back,
+// two levels and a lock. Go has no classes: structs + methods + interfaces do the same job.
+package main
+
+import (
+	"container/list"
+	"errors"
+	"fmt"
+	"math"
+	"math/rand"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ---------- 1. The eviction rule (Strategy pattern) ----------
+// The cache tells the policy what happened. The policy keeps only the ORDER of keys, never values.
+type EvictionPolicy interface {
+	OnPut(key string)    // a new key came in
+	OnAccess(key string) // a key was read or overwritten
+	OnRemove(key string) // a key left for another reason (remove, expiry)
+	Evict() string       // pick the victim, forget it, return it
+}
+
+// LRU: map (key -&gt; node) + doubly linked list. Front = most recent, back = the victim.
+type node struct {
+	key        string
+	prev, next *node
+}
+
+type LruPolicy struct {
+	nodes      map[string]*node
+	head, tail *node // two dummy nodes: the list is never truly empty, so no nil checks
+}
+
+func NewLruPolicy() *LruPolicy {
+	p := &amp;LruPolicy{nodes: map[string]*node{}, head: &amp;node{}, tail: &amp;node{}}
+	p.head.next = p.tail
+	p.tail.prev = p.head
+	return p
+}
+
+func (p *LruPolicy) unlink(n *node) { n.prev.next = n.next; n.next.prev = n.prev }
+func (p *LruPolicy) pushFront(n *node) {
+	n.next = p.head.next
+	n.prev = p.head
+	p.head.next.prev = n
+	p.head.next = n
+}
+
+func (p *LruPolicy) OnPut(key string) { n := &amp;node{key: key}; p.nodes[key] = n; p.pushFront(n) }
+func (p *LruPolicy) OnAccess(key string) {
+	if n, ok := p.nodes[key]; ok {
+		p.unlink(n)
+		p.pushFront(n)
+	}
+}
+func (p *LruPolicy) OnRemove(key string) {
+	if n, ok := p.nodes[key]; ok {
+		delete(p.nodes, key)
+		p.unlink(n)
+	}
+}
+func (p *LruPolicy) Evict() string {
+	n := p.tail.prev // the least recently used key
+	if n == p.head {
+		panic("nothing to evict")
+	}
+	p.unlink(n)
+	delete(p.nodes, n.key)
+	return n.key
+}
+
+// keyList: keys in arrival order, with O(1) add and remove (Java's LinkedHashSet).
+type keyList struct {
+	order *list.List
+	where map[string]*list.Element
+}
+
+func newKeyList() *keyList        { return &amp;keyList{order: list.New(), where: map[string]*list.Element{}} }
+func (s *keyList) Add(key string) { s.where[key] = s.order.PushBack(key) }
+func (s *keyList) Remove(key string) {
+	if e, ok := s.where[key]; ok {
+		s.order.Remove(e)
+		delete(s.where, key)
+	}
+}
+func (s *keyList) Oldest() string { return s.order.Front().Value.(string) }
+func (s *keyList) Len() int       { return s.order.Len() }
+
+// LFU: count the uses of each key. Keys with the same count share a bucket, oldest first.
+type LfuPolicy struct {
+	freq    map[string]int   // key -&gt; uses
+	buckets map[int]*keyList // uses -&gt; keys, oldest first
+	minFreq int              // smallest count in use
+}
+
+func NewLfuPolicy() *LfuPolicy {
+	return &amp;LfuPolicy{freq: map[string]int{}, buckets: map[int]*keyList{}}
+}
+
+func (p *LfuPolicy) addTo(f int, key string) {
+	b, ok := p.buckets[f]
+	if !ok {
+		b = newKeyList()
+		p.buckets[f] = b
+	}
+	b.Add(key)
+}
+func (p *LfuPolicy) dropFrom(f int, key string) {
+	b := p.buckets[f]
+	b.Remove(key)
+	if b.Len() == 0 {
+		delete(p.buckets, f)
+	}
+}
+
+func (p *LfuPolicy) OnPut(key string) { p.freq[key] = 1; p.addTo(1, key); p.minFreq = 1 }
+func (p *LfuPolicy) OnAccess(key string) {
+	f, ok := p.freq[key]
+	if !ok {
+		return
+	}
+	p.dropFrom(f, key)
+	if _, still := p.buckets[f]; f == p.minFreq &amp;&amp; !still {
+		p.minFreq = f + 1
+	}
+	p.freq[key] = f + 1
+	p.addTo(f+1, key)
+}
+func (p *LfuPolicy) OnRemove(key string) {
+	if f, ok := p.freq[key]; ok {
+		delete(p.freq, key)
+		p.dropFrom(f, key) // minFreq may be out of date now; Evict fixes it
+	}
+}
+func (p *LfuPolicy) Evict() string {
+	if len(p.freq) == 0 {
+		panic("nothing to evict")
+	}
+	if _, ok := p.buckets[p.minFreq]; !ok { // rare, after OnRemove: find the smallest count
+		p.minFreq = math.MaxInt
+		for f := range p.buckets {
+			if f &lt; p.minFreq {
+				p.minFreq = f
+			}
+		}
+	}
+	victim := p.buckets[p.minFreq].Oldest() // oldest key with the fewest uses
+	p.dropFrom(p.minFreq, victim)
+	delete(p.freq, victim)
+	return victim
+}
+
+// FIFO: the first key in is the first key out. Reads do not matter.
+type FifoPolicy struct{ order *keyList }
+
+func NewFifoPolicy() *FifoPolicy          { return &amp;FifoPolicy{order: newKeyList()} }
+func (p *FifoPolicy) OnPut(key string)    { p.order.Add(key) }
+func (p *FifoPolicy) OnAccess(string)     {}
+func (p *FifoPolicy) OnRemove(key string) { p.order.Remove(key) }
+func (p *FifoPolicy) Evict() string {
+	if p.order.Len() == 0 {
+		panic("nothing to evict")
+	}
+	first := p.order.Oldest()
+	p.order.Remove(first)
+	return first
+}
+
+// ---------- 2. Helpers the cache is given (so tests can swap them) ----------
+type Clock interface{ NowMillis() int64 }
+
+type SystemClock struct{}
+
+func (SystemClock) NowMillis() int64 { return time.Now().UnixMilli() }
+
+type ManualClock struct { // tests move time by hand: no sleeping
+	mu  sync.Mutex
+	now int64
+}
+
+func (c *ManualClock) NowMillis() int64 { c.mu.Lock(); defer c.mu.Unlock(); return c.now }
+func (c *ManualClock) Advance(ms int64) { c.mu.Lock(); defer c.mu.Unlock(); c.now += ms }
+
+// The slow place the real data lives (a database). ok is false when the key is not there.
+type DataStore interface {
+	Load(key string) (value string, ok bool)
+	Save(key, value string)
+	Delete(key string)
+}
+
+type FakeDb struct { // an in-memory "database" that counts its calls
+	rows         map[string]string
+	loads, saves int
+}
+
+func NewFakeDb() *FakeDb { return &amp;FakeDb{rows: map[string]string{}} }
+func (d *FakeDb) Load(key string) (string, bool) {
+	d.loads++
+	v, ok := d.rows[key]
+	return v, ok
+}
+func (d *FakeDb) Save(key, value string) { d.saves++; d.rows[key] = value }
+func (d *FakeDb) Delete(key string)      { delete(d.rows, key) }
+
+// String prints the rows sorted by key, like Java's TreeMap: {k1=v1, k2=v2}.
+func (d *FakeDb) String() string {
+	keys := make([]string, 0, len(d.rows))
+	for k := range d.rows {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, len(keys))
+	for i, k := range keys {
+		parts[i] = k + "=" + d.rows[k]
+	}
+	return "{" + strings.Join(parts, ", ") + "}"
+}
+
+type WritePolicy int
+
+const (
+	WriteThrough WritePolicy = iota
+	WriteBack
+)
+
+// ---------- 3. The cache ----------
+// A *Cache is also a DataStore. So one cache can sit in front of another: that gives two levels.
+type entry struct {
+	value     string
+	expiresAt int64 // time (ms) when this entry dies
+	dirty     bool  // write-back: changed here, not yet saved to the store
+}
+
+type Cache struct {
+	capacity    int
+	policy      EvictionPolicy
+	store       DataStore // may be nil: a pure in-memory cache
+	writePolicy WritePolicy
+	ttlMillis   int64 // 0 = never expire
+	clock       Clock
+	m           map[string]*entry
+	mu          sync.Mutex // get changes the order too, so one lock for all
+	hits        int64
+	misses      int64
+	evictions   int64
+}
+
+func NewCache(capacity int, policy EvictionPolicy, store DataStore, wp WritePolicy, ttlMillis int64, clock Clock) (*Cache, error) {
+	if capacity &lt;= 0 {
+		return nil, errors.New("capacity must be &gt; 0")
+	}
+	return &amp;Cache{capacity: capacity, policy: policy, store: store, writePolicy: wp,
+		ttlMillis: ttlMillis, clock: clock, m: map[string]*entry{}}, nil
+}
+
+func InMemory(capacity int, policy EvictionPolicy) (*Cache, error) {
+	return NewCache(capacity, policy, nil, WriteThrough, 0, SystemClock{})
+}
+
+func (c *Cache) Get(key string) (string, bool) {
+	c.mu.Lock()
+	if e := c.live(key); e != nil {
+		c.hits++
+		c.policy.OnAccess(key)
+		v := e.value
+		c.mu.Unlock()
+		return v, true
+	}
+	c.misses++
+	if c.store == nil {
+		c.mu.Unlock()
+		return "", false
+	}
+	c.mu.Unlock()
+	loaded, ok := c.store.Load(key) // slow call: done WITHOUT the lock
+	if !ok {
+		return "", false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e := c.live(key); e != nil {
+		return e.value, true // another goroutine loaded it meanwhile: keep theirs
+	}
+	c.insert(key, loaded, false)
+	return loaded, true
+}
+
+func (c *Cache) Put(key, value string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	writeBack := c.writePolicy == WriteBack &amp;&amp; c.store != nil
+	if e := c.live(key); e != nil { // overwrite: counts as a use
+		e.value = value
+		e.expiresAt = c.expiry()
+		if writeBack {
+			e.dirty = true
+		}
+		c.policy.OnAccess(key)
+	} else {
+		c.insert(key, value, writeBack)
+	}
+	if !writeBack &amp;&amp; c.store != nil {
+		c.store.Save(key, value) // write-through: save now
+	}
+}
+
+func (c *Cache) Remove(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.m[key]; !ok {
+		return false
+	}
+	delete(c.m, key)
+	c.policy.OnRemove(key)
+	if c.store != nil {
+		c.store.Delete(key)
+	}
+	return true
+}
+
+// DataStore methods: let this cache be the "store" of a smaller cache in front of it.
+func (c *Cache) Load(key string) (string, bool) { return c.Get(key) }
+func (c *Cache) Save(key, value string)         { c.Put(key, value) }
+func (c *Cache) Delete(key string)              { c.Remove(key) }
+
+// Flush (write-back): save every dirty entry. Call it on shutdown or from a timer.
+func (c *Cache) Flush() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, e := range c.m {
+		if e.dirty {
+			c.store.Save(k, e.value)
+			e.dirty = false
+		}
+	}
+}
+
+// PurgeExpired removes every expired entry now (a background timer can call it). Get also expires lazily.
+func (c *Cache) PurgeExpired() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var dead []string
+	for k, e := range c.m {
+		if c.expired(e) {
+			dead = append(dead, k)
+		}
+	}
+	for _, k := range dead {
+		c.drop(k)
+	}
+	return len(dead)
+}
+
+func (c *Cache) Size() int     { c.mu.Lock(); defer c.mu.Unlock(); return len(c.m) }
+func (c *Cache) Hits() int64   { c.mu.Lock(); defer c.mu.Unlock(); return c.hits }
+func (c *Cache) Misses() int64 { c.mu.Lock(); defer c.mu.Unlock(); return c.misses }
+
+// ----- private helpers: the caller already holds the lock -----
+func (c *Cache) expiry() int64 {
+	if c.ttlMillis == 0 {
+		return math.MaxInt64
+	}
+	return c.clock.NowMillis() + c.ttlMillis
+}
+func (c *Cache) expired(e *entry) bool { return c.clock.NowMillis() &gt;= e.expiresAt }
+func (c *Cache) live(key string) *entry { // the entry, or nil if missing or expired
+	e, ok := c.m[key]
+	if !ok {
+		return nil
+	}
+	if c.expired(e) { // lazy expiry
+		c.drop(key)
+		return nil
+	}
+	return e
+}
+func (c *Cache) drop(key string) {
+	e := c.m[key]
+	delete(c.m, key)
+	c.policy.OnRemove(key)
+	if e.dirty {
+		c.store.Save(key, e.value) // never lose a write-back value
+	}
+}
+func (c *Cache) insert(key, value string, dirty bool) {
+	if len(c.m) &gt;= c.capacity {
+		victim := c.policy.Evict()
+		old := c.m[victim]
+		delete(c.m, victim)
+		if old.dirty {
+			c.store.Save(victim, old.value)
+		}
+		c.evictions++
+	}
+	c.m[key] = &amp;entry{value: value, expiresAt: c.expiry(), dirty: dirty}
+	c.policy.OnPut(key)
+}
+
+// ---------- 4. Driver: every feature, with checks ----------
+var passed = 0
+
+func check(ok bool, what string) {
+	if !ok {
+		panic("FAILED: " + what)
+	}
+	passed++
+}
+
+func must(c *Cache, err error) *Cache {
+	if err != nil {
+		panic(err)
+	}
+	return c
+}
+
+func isMissing(c *Cache, key string) bool { _, ok := c.Get(key); return !ok }
+func has(c *Cache, key, want string) bool { v, ok := c.Get(key); return ok &amp;&amp; v == want }
+
+func main() {
+	lru := must(InMemory(3, NewLruPolicy()))
+	lru.Put("a", "1")
+	lru.Put("b", "2")
+	lru.Put("c", "3")
+	lru.Get("a")      // a is now the most recent; b is the least recent
+	lru.Put("d", "4") // full: b is evicted
+	bGone := isMissing(lru, "b")
+	fmt.Println("LRU: put a,b,c, get a, put d -&gt; b evicted:", bGone)
+	check(bGone &amp;&amp; has(lru, "a", "1"), "LRU evicts b")
+
+	lfu := must(InMemory(3, NewLfuPolicy()))
+	lfu.Put("a", "1")
+	lfu.Put("b", "2")
+	lfu.Put("c", "3")
+	lfu.Get("a")
+	lfu.Get("a")
+	lfu.Get("b")      // uses: a=3, b=2, c=1
+	lfu.Put("d", "4") // evicts c (fewest uses)
+	lfu.Put("e", "5") // evicts d (the only key with 1 use)
+	lfuOk := isMissing(lfu, "c") &amp;&amp; isMissing(lfu, "d") &amp;&amp; has(lfu, "a", "1")
+	fmt.Println("LFU: c then d evicted, a kept:", lfuOk)
+	check(lfuOk, "LFU evicts c then d")
+
+	fifo := must(InMemory(3, NewFifoPolicy()))
+	fifo.Put("a", "1")
+	fifo.Put("b", "2")
+	fifo.Put("c", "3")
+	fifo.Get("a")
+	fifo.Put("d", "4")
+	aGone := isMissing(fifo, "a")
+	fmt.Println("FIFO: a evicted even though it was read:", aGone)
+	check(aGone, "FIFO evicts a")
+
+	clock := &amp;ManualClock{}
+	ttl := must(NewCache(10, NewLruPolicy(), nil, WriteThrough, 1000, clock))
+	ttl.Put("otp", "4711")
+	ttl.Put("session", "s-42")
+	clock.Advance(999)
+	alive := has(ttl, "otp", "4711")
+	clock.Advance(1)
+	gone := isMissing(ttl, "otp") // lazy expiry removes otp
+	swept := ttl.PurgeExpired()   // the sweep removes session
+	fmt.Printf("TTL: alive at 999 ms: %v, gone at 1000 ms: %v, sweep removed %d\n", alive, gone, swept)
+	check(alive &amp;&amp; gone &amp;&amp; swept == 1 &amp;&amp; ttl.Size() == 0, "TTL boundary and sweep")
+
+	db := NewFakeDb()
+	db.rows["user:1"] = "Asha"
+	readThrough := must(NewCache(2, NewLruPolicy(), db, WriteThrough, 0, clock))
+	readThrough.Get("user:1")
+	readThrough.Get("user:1")
+	fmt.Println("READ-THROUGH: 2 gets, db loads =", db.loads)
+	check(db.loads == 1, "second get is a hit")
+	readThrough.Put("user:2", "Ben")
+	fmt.Println("WRITE-THROUGH: db has user:2 =", db.rows["user:2"])
+	check(db.rows["user:2"] == "Ben", "write-through saves at once")
+
+	db2 := NewFakeDb()
+	back := must(NewCache(2, NewLruPolicy(), db2, WriteBack, 0, clock))
+	back.Put("k1", "v1")
+	back.Put("k2", "v2")
+	check(len(db2.rows) == 0, "write-back waits")
+	back.Put("k3", "v3") // evicts k1, which is dirty, so it is saved now
+	fmt.Println("WRITE-BACK: db after 3 puts =", db2)
+	check(len(db2.rows) == 1 &amp;&amp; db2.rows["k1"] == "v1", "dirty victim saved on eviction")
+	back.Flush()
+	fmt.Println("WRITE-BACK: db after flush =", db2)
+	check(len(db2.rows) == 3, "flush saves the rest")
+
+	db3 := NewFakeDb()
+	for i := 0; i &lt; 10; i++ {
+		db3.rows[fmt.Sprintf("p%d", i)] = fmt.Sprintf("page%d", i)
+	}
+	l2 := must(NewCache(4, NewLfuPolicy(), db3, WriteThrough, 0, clock))
+	l1 := must(NewCache(2, NewLruPolicy(), l2, WriteThrough, 0, clock))
+	l1.Get("p1")
+	l1.Get("p2")
+	l1.Get("p3") // p1 falls out of L1 but stays in L2
+	before := db3.loads
+	l1.Get("p1")
+	fmt.Println("MULTI-LEVEL: p1 came from L2, no db load:", db3.loads == before)
+	check(db3.loads == before, "L2 hit")
+
+	one := must(InMemory(1, NewLruPolicy()))
+	one.Put("x", "1")
+	one.Put("y", "2")
+	check(isMissing(one, "x") &amp;&amp; has(one, "y", "2"), "capacity 1")
+	over := must(InMemory(2, NewLruPolicy()))
+	over.Put("a", "1")
+	over.Put("b", "2")
+	over.Put("a", "A2")
+	over.Put("c", "3")
+	check(isMissing(over, "b") &amp;&amp; has(over, "a", "A2"), "overwrite counts as a use")
+	tie := must(InMemory(2, NewLfuPolicy()))
+	tie.Put("a", "1")
+	tie.Put("b", "2")
+	tie.Put("c", "3")
+	check(isMissing(tie, "a") &amp;&amp; has(tie, "b", "2"), "LFU tie: oldest goes")
+	rm := must(InMemory(3, NewLfuPolicy()))
+	rm.Put("a", "1")
+	rm.Put("b", "2")
+	rm.Put("c", "3")
+	rm.Get("a")
+	rm.Remove("a")
+	rm.Put("d", "4")
+	rm.Put("e", "5") // evicts b, the oldest key with 1 use
+	check(rm.Size() == 3 &amp;&amp; isMissing(rm, "b"), "LFU after remove")
+	_, err := InMemory(0, NewLruPolicy())
+	check(err != nil, "capacity 0 rejected")
+	fmt.Println("EDGE: capacity 1, overwrite, LFU tie, LFU after remove, capacity 0: all ok")
+
+	shared := must(InMemory(100, NewLruPolicy()))
+	getsPerWorker := make([]int64, 8) // each worker counts its own gets
+	var wg sync.WaitGroup
+	for t := 0; t &lt; 8; t++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			r := rand.New(rand.NewSource(int64(w)))
+			for i := 0; i &lt; 20000; i++ {
+				k := fmt.Sprintf("k%d", r.Intn(300))
+				if r.Intn(2) == 0 {
+					shared.Put(k, k)
+				} else {
+					shared.Get(k)
+					getsPerWorker[w]++
+				}
+			}
+		}(t)
+	}
+	wg.Wait()
+	var gets int64
+	for _, g := range getsPerWorker {
+		gets += g
+	}
+	sizeOk := shared.Size() &lt;= 100
+	statsOk := shared.Hits()+shared.Misses() == gets
+	fmt.Printf("CONCURRENT: 8 workers x 20000 ops, size &lt;= 100: %v, hits + misses == gets: %v\n", sizeOk, statsOk)
+	check(sizeOk &amp;&amp; statsOk, "thread safety")
+
+	fmt.Printf("All %d checks passed\n", passed)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Cache with pluggable eviction (LRU, LFU, FIFO), TTL, read-through, write-through / write-back,
+// two levels and a lock. C++14.
+// Windows (MinGW g++ 6.3): g++ -std=c++14 -Wall -Wextra main.cpp -o main
+// Linux (real lock + threads): g++ -std=c++14 -Wall -Wextra -pthread -DHAVE_STD_MUTEX main.cpp -o main
+// MinGW g++ 6.3 has no std::mutex or std::thread, so there the lock does nothing and the
+// concurrency test runs its 8 workers one after another instead of on 8 threads.
+#include &lt;chrono&gt;
+#include &lt;climits&gt;
+#include &lt;cstdlib&gt;
+#include &lt;iostream&gt;
+#include &lt;list&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;random&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;unordered_map&gt;
+#include &lt;vector&gt;
+
+#ifdef HAVE_STD_MUTEX
+#include &lt;mutex&gt;
+#include &lt;thread&gt;
+using Mutex = std::mutex;
+using LockGuard = std::lock_guard&lt;std::mutex&gt;;   // locks now, unlocks at the end of the block
+#else
+struct Mutex { void lock() {} void unlock() {} };  // no-op stand-in with the same calls
+struct LockGuard { explicit LockGuard(Mutex&amp;) {} };
+#endif
+
+using std::string;
+
+// ---------- 1. The eviction rule (Strategy pattern) ----------
+// The cache tells the policy what happened. The policy keeps only the ORDER of keys, never values.
+struct EvictionPolicy {
+    virtual ~EvictionPolicy() {}
+    virtual void onPut(const string&amp; key) = 0;      // a new key came in
+    virtual void onAccess(const string&amp; key) = 0;   // a key was read or overwritten
+    virtual void onRemove(const string&amp; key) = 0;   // a key left for another reason (remove, expiry)
+    virtual string evict() = 0;                     // pick the victim, forget it, return it
+};
+
+// LRU: map (key -&gt; node) + doubly linked list. Front = most recent, back = the victim.
+class LruPolicy : public EvictionPolicy {
+    struct Node {
+        string key;
+        Node* prev = nullptr;
+        Node* next = nullptr;
+    };
+    std::unordered_map&lt;string, std::unique_ptr&lt;Node&gt;&gt; nodes_;   // owns the nodes
+    Node head_, tail_;   // two dummy nodes: the list is never truly empty, so no null checks
+
+    void unlink(Node* n) { n-&gt;prev-&gt;next = n-&gt;next; n-&gt;next-&gt;prev = n-&gt;prev; }
+    void pushFront(Node* n) {
+        n-&gt;next = head_.next; n-&gt;prev = &amp;head_;
+        head_.next-&gt;prev = n; head_.next = n;
+    }
+public:
+    LruPolicy() { head_.next = &amp;tail_; tail_.prev = &amp;head_; }
+    void onPut(const string&amp; key) override {
+        std::unique_ptr&lt;Node&gt; n(new Node());
+        n-&gt;key = key;
+        pushFront(n.get());
+        nodes_[key] = std::move(n);
+    }
+    void onAccess(const string&amp; key) override {
+        auto it = nodes_.find(key);
+        if (it != nodes_.end()) { unlink(it-&gt;second.get()); pushFront(it-&gt;second.get()); }
+    }
+    void onRemove(const string&amp; key) override {
+        auto it = nodes_.find(key);
+        if (it != nodes_.end()) { unlink(it-&gt;second.get()); nodes_.erase(it); }
+    }
+    string evict() override {
+        Node* n = tail_.prev;                        // the least recently used key
+        if (n == &amp;head_) throw std::logic_error("nothing to evict");
+        unlink(n);
+        string key = n-&gt;key;
+        nodes_.erase(key);                           // frees the node
+        return key;
+    }
+};
+
+// KeyList: keys in arrival order, with O(1) add and remove (Java's LinkedHashSet).
+class KeyList {
+    std::list&lt;string&gt; order_;
+    std::unordered_map&lt;string, std::list&lt;string&gt;::iterator&gt; where_;
+public:
+    void add(const string&amp; key) { order_.push_back(key); where_[key] = std::prev(order_.end()); }
+    void remove(const string&amp; key) {
+        auto it = where_.find(key);
+        if (it != where_.end()) { order_.erase(it-&gt;second); where_.erase(it); }
+    }
+    string oldest() const { return order_.front(); }
+    bool empty() const { return order_.empty(); }
+};
+
+// LFU: count the uses of each key. Keys with the same count share a bucket, oldest first.
+class LfuPolicy : public EvictionPolicy {
+    std::unordered_map&lt;string, int&gt; freq_;   // key -&gt; uses
+    std::map&lt;int, KeyList&gt; buckets_;         // uses -&gt; keys, oldest first (sorted by uses)
+    int minFreq_ = 0;                        // smallest count in use
+
+    void dropFrom(int f, const string&amp; key) {
+        buckets_[f].remove(key);
+        if (buckets_[f].empty()) buckets_.erase(f);
+    }
+public:
+    void onPut(const string&amp; key) override { freq_[key] = 1; buckets_[1].add(key); minFreq_ = 1; }
+    void onAccess(const string&amp; key) override {
+        auto it = freq_.find(key);
+        if (it == freq_.end()) return;
+        int f = it-&gt;second;
+        dropFrom(f, key);
+        if (f == minFreq_ &amp;&amp; buckets_.count(f) == 0) minFreq_ = f + 1;
+        it-&gt;second = f + 1;
+        buckets_[f + 1].add(key);
+    }
+    void onRemove(const string&amp; key) override {
+        auto it = freq_.find(key);
+        if (it == freq_.end()) return;
+        dropFrom(it-&gt;second, key);           // minFreq may be out of date now; evict() fixes it
+        freq_.erase(it);
+    }
+    string evict() override {
+        if (freq_.empty()) throw std::logic_error("nothing to evict");
+        if (buckets_.count(minFreq_) == 0) minFreq_ = buckets_.begin()-&gt;first;   // rare, after onRemove
+        string victim = buckets_[minFreq_].oldest();   // oldest key with the fewest uses
+        dropFrom(minFreq_, victim);
+        freq_.erase(victim);
+        return victim;
+    }
+};
+
+// FIFO: the first key in is the first key out. Reads do not matter.
+class FifoPolicy : public EvictionPolicy {
+    KeyList order_;
+public:
+    void onPut(const string&amp; key) override { order_.add(key); }
+    void onAccess(const string&amp;) override {}
+    void onRemove(const string&amp; key) override { order_.remove(key); }
+    string evict() override {
+        if (order_.empty()) throw std::logic_error("nothing to evict");
+        string first = order_.oldest();
+        order_.remove(first);
+        return first;
+    }
+};
+
+// ---------- 2. Helpers the cache is given (so tests can swap them) ----------
+struct Clock {
+    virtual ~Clock() {}
+    virtual long long nowMillis() = 0;
+};
+
+struct SystemClock : Clock {
+    long long nowMillis() override {
+        using namespace std::chrono;
+        return duration_cast&lt;milliseconds&gt;(system_clock::now().time_since_epoch()).count();
+    }
+};
+
+struct ManualClock : Clock {   // tests move time by hand: no sleeping
+    long long now = 0;
+    long long nowMillis() override { return now; }
+    void advance(long long ms) { now += ms; }
+};
+
+// The slow place the real data lives (a database). load returns false when the key is not there.
+struct DataStore {
+    virtual ~DataStore() {}
+    virtual bool load(const string&amp; key, string&amp; out) = 0;
+    virtual void save(const string&amp; key, const string&amp; value) = 0;
+    virtual void remove(const string&amp; key) = 0;
+};
+
+struct FakeDb : DataStore {   // an in-memory "database" that counts its calls
+    std::map&lt;string, string&gt; rows;   // sorted by key, so it prints in order
+    int loads = 0, saves = 0;
+    bool load(const string&amp; key, string&amp; out) override {
+        ++loads;
+        auto it = rows.find(key);
+        if (it == rows.end()) return false;
+        out = it-&gt;second;
+        return true;
+    }
+    void save(const string&amp; key, const string&amp; value) override { ++saves; rows[key] = value; }
+    void remove(const string&amp; key) override { rows.erase(key); }
+    string str() const {   // {k1=v1, k2=v2}
+        string s = "{";
+        for (auto it = rows.begin(); it != rows.end(); ++it) {
+            if (it != rows.begin()) s += ", ";
+            s += it-&gt;first + "=" + it-&gt;second;
+        }
+        return s + "}";
+    }
+};
+
+enum class WritePolicy { WRITE_THROUGH, WRITE_BACK };
+
+// ---------- 3. The cache ----------
+// A Cache is also a DataStore. So one cache can sit in front of another: that gives two levels.
+class Cache : public DataStore {
+    struct Entry {
+        string value;
+        long long expiresAt;   // time (ms) when this entry dies
+        bool dirty;            // write-back: changed here, not yet saved to the store
+    };
+    size_t capacity_;
+    std::unique_ptr&lt;EvictionPolicy&gt; policy_;
+    DataStore* store_;          // may be null: a pure in-memory cache (not owned)
+    WritePolicy writePolicy_;
+    long long ttlMillis_;       // 0 = never expire
+    Clock* clock_;              // not owned
+    std::unordered_map&lt;string, Entry&gt; map_;
+    Mutex mu_;                  // get changes the order too, so one lock for all
+    long hits_ = 0, misses_ = 0, evictions_ = 0;
+
+public:
+    Cache(int capacity, std::unique_ptr&lt;EvictionPolicy&gt; policy, DataStore* store, WritePolicy wp,
+          long long ttlMillis, Clock* clock)
+        : capacity_(capacity), policy_(std::move(policy)), store_(store), writePolicy_(wp),
+          ttlMillis_(ttlMillis), clock_(clock) {
+        if (capacity &lt;= 0) throw std::invalid_argument("capacity must be &gt; 0");
+    }
+
+    bool get(const string&amp; key, string&amp; out) {
+        {
+            LockGuard g(mu_);
+            Entry* e = live(key);
+            if (e != nullptr) { ++hits_; policy_-&gt;onAccess(key); out = e-&gt;value; return true; }
+            ++misses_;
+            if (store_ == nullptr) return false;
+        }
+        string loaded;
+        if (!store_-&gt;load(key, loaded)) return false;   // slow call: done WITHOUT the lock
+        LockGuard g(mu_);
+        Entry* e = live(key);
+        if (e != nullptr) { out = e-&gt;value; return true; }   // another thread loaded it meanwhile
+        insert(key, loaded, false);
+        out = loaded;
+        return true;
+    }
+
+    void put(const string&amp; key, const string&amp; value) {
+        LockGuard g(mu_);
+        bool writeBack = writePolicy_ == WritePolicy::WRITE_BACK &amp;&amp; store_ != nullptr;
+        Entry* e = live(key);
+        if (e != nullptr) {                // overwrite: counts as a use
+            e-&gt;value = value;
+            e-&gt;expiresAt = expiry();
+            if (writeBack) e-&gt;dirty = true;
+            policy_-&gt;onAccess(key);
+        } else {
+            insert(key, value, writeBack);
+        }
+        if (!writeBack &amp;&amp; store_ != nullptr) store_-&gt;save(key, value);   // write-through: save now
+    }
+
+    bool erase(const string&amp; key) {
+        LockGuard g(mu_);
+        if (map_.erase(key) == 0) return false;
+        policy_-&gt;onRemove(key);
+        if (store_ != nullptr) store_-&gt;remove(key);
+        return true;
+    }
+
+    // DataStore methods: let this cache be the "store" of a smaller cache in front of it.
+    bool load(const string&amp; key, string&amp; out) override { return get(key, out); }
+    void save(const string&amp; key, const string&amp; value) override { put(key, value); }
+    void remove(const string&amp; key) override { erase(key); }
+
+    // Write-back: save every dirty entry. Call it on shutdown or from a timer.
+    void flush() {
+        LockGuard g(mu_);
+        for (auto&amp; kv : map_)
+            if (kv.second.dirty) { store_-&gt;save(kv.first, kv.second.value); kv.second.dirty = false; }
+    }
+
+    // Remove every expired entry now (a background timer can call this). get also expires lazily.
+    int purgeExpired() {
+        LockGuard g(mu_);
+        std::vector&lt;string&gt; dead;
+        for (auto&amp; kv : map_)
+            if (expired(kv.second)) dead.push_back(kv.first);
+        for (auto&amp; key : dead) drop(key);
+        return (int)dead.size();
+    }
+
+    size_t size() { LockGuard g(mu_); return map_.size(); }
+    long hits() { LockGuard g(mu_); return hits_; }
+    long misses() { LockGuard g(mu_); return misses_; }
+
+private:
+    // ----- helpers: the caller already holds the lock -----
+    long long expiry() { return ttlMillis_ == 0 ? LLONG_MAX : clock_-&gt;nowMillis() + ttlMillis_; }
+    bool expired(const Entry&amp; e) { return clock_-&gt;nowMillis() &gt;= e.expiresAt; }
+    Entry* live(const string&amp; key) {   // the entry, or null if missing or expired
+        auto it = map_.find(key);
+        if (it == map_.end()) return nullptr;
+        if (expired(it-&gt;second)) { drop(key); return nullptr; }   // lazy expiry
+        return &amp;it-&gt;second;
+    }
+    void drop(const string&amp; key) {
+        Entry e = map_[key];
+        map_.erase(key);
+        policy_-&gt;onRemove(key);
+        if (e.dirty) store_-&gt;save(key, e.value);   // never lose a write-back value
+    }
+    void insert(const string&amp; key, const string&amp; value, bool dirty) {
+        if (map_.size() &gt;= capacity_) {
+            string victim = policy_-&gt;evict();
+            Entry old = map_[victim];
+            map_.erase(victim);
+            if (old.dirty) store_-&gt;save(victim, old.value);
+            ++evictions_;
+        }
+        map_[key] = Entry{value, expiry(), dirty};
+        policy_-&gt;onPut(key);
+    }
+};
+
+// ---------- 4. Driver: every feature, with checks ----------
+static int passed = 0;
+static void check(bool ok, const char* what) {
+    if (!ok) { std::cerr &lt;&lt; "FAILED: " &lt;&lt; what &lt;&lt; "\n"; std::exit(1); }
+    ++passed;
+}
+
+static SystemClock systemClock;
+static std::unique_ptr&lt;Cache&gt; inMemory(int capacity, EvictionPolicy* policy) {
+    return std::unique_ptr&lt;Cache&gt;(new Cache(capacity, std::unique_ptr&lt;EvictionPolicy&gt;(policy), nullptr,
+                                            WritePolicy::WRITE_THROUGH, 0, &amp;systemClock));
+}
+static bool isMissing(Cache&amp; c, const string&amp; key) { string v; return !c.get(key, v); }
+static bool has(Cache&amp; c, const string&amp; key, const string&amp; want) { string v; return c.get(key, v) &amp;&amp; v == want; }
+
+int main() {
+    std::cout &lt;&lt; std::boolalpha;
+    string v;
+    auto lru = inMemory(3, new LruPolicy());
+    lru-&gt;put("a", "1"); lru-&gt;put("b", "2"); lru-&gt;put("c", "3");
+    lru-&gt;get("a", v);                       // a is now the most recent; b is the least recent
+    lru-&gt;put("d", "4");                     // full: b is evicted
+    bool bGone = isMissing(*lru, "b");
+    std::cout &lt;&lt; "LRU: put a,b,c, get a, put d -&gt; b evicted: " &lt;&lt; bGone &lt;&lt; "\n";
+    check(bGone &amp;&amp; has(*lru, "a", "1"), "LRU evicts b");
+
+    auto lfu = inMemory(3, new LfuPolicy());
+    lfu-&gt;put("a", "1"); lfu-&gt;put("b", "2"); lfu-&gt;put("c", "3");
+    lfu-&gt;get("a", v); lfu-&gt;get("a", v); lfu-&gt;get("b", v);   // uses: a=3, b=2, c=1
+    lfu-&gt;put("d", "4");                                      // evicts c (fewest uses)
+    lfu-&gt;put("e", "5");                                      // evicts d (the only key with 1 use)
+    bool lfuOk = isMissing(*lfu, "c") &amp;&amp; isMissing(*lfu, "d") &amp;&amp; has(*lfu, "a", "1");
+    std::cout &lt;&lt; "LFU: c then d evicted, a kept: " &lt;&lt; lfuOk &lt;&lt; "\n";
+    check(lfuOk, "LFU evicts c then d");
+
+    auto fifo = inMemory(3, new FifoPolicy());
+    fifo-&gt;put("a", "1"); fifo-&gt;put("b", "2"); fifo-&gt;put("c", "3");
+    fifo-&gt;get("a", v); fifo-&gt;put("d", "4");
+    bool aGone = isMissing(*fifo, "a");
+    std::cout &lt;&lt; "FIFO: a evicted even though it was read: " &lt;&lt; aGone &lt;&lt; "\n";
+    check(aGone, "FIFO evicts a");
+
+    ManualClock clock;
+    Cache ttl(10, std::unique_ptr&lt;EvictionPolicy&gt;(new LruPolicy()), nullptr, WritePolicy::WRITE_THROUGH, 1000, &amp;clock);
+    ttl.put("otp", "4711"); ttl.put("session", "s-42");
+    clock.advance(999);
+    bool alive = has(ttl, "otp", "4711");
+    clock.advance(1);
+    bool gone = isMissing(ttl, "otp");      // lazy expiry removes otp
+    int swept = ttl.purgeExpired();         // the sweep removes session
+    std::cout &lt;&lt; "TTL: alive at 999 ms: " &lt;&lt; alive &lt;&lt; ", gone at 1000 ms: " &lt;&lt; gone &lt;&lt; ", sweep removed " &lt;&lt; swept &lt;&lt; "\n";
+    check(alive &amp;&amp; gone &amp;&amp; swept == 1 &amp;&amp; ttl.size() == 0, "TTL boundary and sweep");
+
+    FakeDb db;
+    db.rows["user:1"] = "Asha";
+    Cache readThrough(2, std::unique_ptr&lt;EvictionPolicy&gt;(new LruPolicy()), &amp;db, WritePolicy::WRITE_THROUGH, 0, &amp;clock);
+    readThrough.get("user:1", v); readThrough.get("user:1", v);
+    std::cout &lt;&lt; "READ-THROUGH: 2 gets, db loads = " &lt;&lt; db.loads &lt;&lt; "\n";
+    check(db.loads == 1, "second get is a hit");
+    readThrough.put("user:2", "Ben");
+    std::cout &lt;&lt; "WRITE-THROUGH: db has user:2 = " &lt;&lt; db.rows["user:2"] &lt;&lt; "\n";
+    check(db.rows["user:2"] == "Ben", "write-through saves at once");
+
+    FakeDb db2;
+    Cache back(2, std::unique_ptr&lt;EvictionPolicy&gt;(new LruPolicy()), &amp;db2, WritePolicy::WRITE_BACK, 0, &amp;clock);
+    back.put("k1", "v1"); back.put("k2", "v2");
+    check(db2.rows.empty(), "write-back waits");
+    back.put("k3", "v3");                   // evicts k1, which is dirty, so it is saved now
+    std::cout &lt;&lt; "WRITE-BACK: db after 3 puts = " &lt;&lt; db2.str() &lt;&lt; "\n";
+    check(db2.rows.size() == 1 &amp;&amp; db2.rows["k1"] == "v1", "dirty victim saved on eviction");
+    back.flush();
+    std::cout &lt;&lt; "WRITE-BACK: db after flush = " &lt;&lt; db2.str() &lt;&lt; "\n";
+    check(db2.rows.size() == 3, "flush saves the rest");
+
+    FakeDb db3;
+    for (int i = 0; i &lt; 10; ++i) db3.rows["p" + std::to_string(i)] = "page" + std::to_string(i);
+    Cache l2(4, std::unique_ptr&lt;EvictionPolicy&gt;(new LfuPolicy()), &amp;db3, WritePolicy::WRITE_THROUGH, 0, &amp;clock);
+    Cache l1(2, std::unique_ptr&lt;EvictionPolicy&gt;(new LruPolicy()), &amp;l2, WritePolicy::WRITE_THROUGH, 0, &amp;clock);
+    l1.get("p1", v); l1.get("p2", v); l1.get("p3", v);   // p1 falls out of L1 but stays in L2
+    int before = db3.loads;
+    l1.get("p1", v);
+    std::cout &lt;&lt; "MULTI-LEVEL: p1 came from L2, no db load: " &lt;&lt; (db3.loads == before) &lt;&lt; "\n";
+    check(db3.loads == before, "L2 hit");
+
+    auto one = inMemory(1, new LruPolicy());
+    one-&gt;put("x", "1"); one-&gt;put("y", "2");
+    check(isMissing(*one, "x") &amp;&amp; has(*one, "y", "2"), "capacity 1");
+    auto over = inMemory(2, new LruPolicy());
+    over-&gt;put("a", "1"); over-&gt;put("b", "2"); over-&gt;put("a", "A2"); over-&gt;put("c", "3");
+    check(isMissing(*over, "b") &amp;&amp; has(*over, "a", "A2"), "overwrite counts as a use");
+    auto tie = inMemory(2, new LfuPolicy());
+    tie-&gt;put("a", "1"); tie-&gt;put("b", "2"); tie-&gt;put("c", "3");
+    check(isMissing(*tie, "a") &amp;&amp; has(*tie, "b", "2"), "LFU tie: oldest goes");
+    auto rm = inMemory(3, new LfuPolicy());
+    rm-&gt;put("a", "1"); rm-&gt;put("b", "2"); rm-&gt;put("c", "3"); rm-&gt;get("a", v); rm-&gt;erase("a");
+    rm-&gt;put("d", "4"); rm-&gt;put("e", "5");   // evicts b, the oldest key with 1 use
+    check(rm-&gt;size() == 3 &amp;&amp; isMissing(*rm, "b"), "LFU after remove");
+    bool rejected = false;
+    try { inMemory(0, new LruPolicy()); } catch (const std::invalid_argument&amp;) { rejected = true; }
+    check(rejected, "capacity 0 rejected");
+    std::cout &lt;&lt; "EDGE: capacity 1, overwrite, LFU tie, LFU after remove, capacity 0: all ok\n";
+
+    auto shared = inMemory(100, new LruPolicy());
+    std::vector&lt;long&gt; getsPerWorker(8, 0);   // each worker counts its own gets
+    auto worker = [&amp;](int w) {
+        std::mt19937 r(w);
+        for (int i = 0; i &lt; 20000; ++i) {
+            string k = "k" + std::to_string(r() % 300);
+            if (r() % 2 == 0) shared-&gt;put(k, k);
+            else { string out; shared-&gt;get(k, out); ++getsPerWorker[w]; }
+        }
+    };
+#ifdef HAVE_STD_MUTEX
+    std::vector&lt;std::thread&gt; threads;
+    for (int w = 0; w &lt; 8; ++w) threads.emplace_back(worker, w);
+    for (auto&amp; t : threads) t.join();
+#else
+    for (int w = 0; w &lt; 8; ++w) worker(w);   // no std::thread on MinGW g++ 6.3: one by one
+#endif
+    long gets = 0;
+    for (long g : getsPerWorker) gets += g;
+    bool sizeOk = shared-&gt;size() &lt;= 100;
+    bool statsOk = shared-&gt;hits() + shared-&gt;misses() == gets;
+    std::cout &lt;&lt; "CONCURRENT: 8 workers x 20000 ops, size &lt;= 100: " &lt;&lt; sizeOk &lt;&lt; ", hits + misses == gets: " &lt;&lt; statsOk &lt;&lt; "\n";
+    check(sizeOk &amp;&amp; statsOk, "thread safety");
+
+    std::cout &lt;&lt; "All " &lt;&lt; passed &lt;&lt; " checks passed\n";
+    return 0;
+}</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li><b>Part 1</b> is the three policies behind one <code>EvictionPolicy</code> interface. FIFO is about 10 lines: that is how cheap a new rule is.</li>
+    <li><b>Part 2</b> is the helpers the cache is given: a <code>Clock</code> (real or manual) and a <code>DataStore</code> (here a fake database that counts loads and saves).</li>
+    <li><b>Part 3</b> is the <code>Cache</code>. Values live in one map; order lives only in the policy. One lock guards every public method.</li>
+    <li><code>insert</code> evicts first when full, and saves a dirty victim before dropping it, so write-back never loses data.</li>
+    <li><b>Part 4</b> (<code>main</code>) runs every feature and checks the result. The last test starts 8 workers (threads in Java and C++, goroutines in Go) doing 20,000 random gets and puts each.</li>
+  </ul>
+  

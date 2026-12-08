@@ -1,0 +1,1484 @@
+
+  <h2>Full code</h2>
+  <p>The same files as in <code>lld-code/lld-case-irctc/</code>. The demo builds one 3A coach with 8 berths: 1-4 and 8 are general, 5-6 are tatkal quota, and 7 is a side-lower sold as two RAC halves. The route is NDLS-AGC-GWL-BPL-NGP. The demo runs nine scenes with 27 checks. Scene 7 is a 100-user tatkal rush. Scene 8 is 300 bookings at once, then 150 cancels at once; after it, a checker rebuilds every mask from the tickets and compares.</p>
+  <p><b>Reading order:</b> read <code>Route.mask</code>, <code>Berth</code> and <code>PassengerTicket</code>, then <code>JourneyInventory</code> (<code>allocate</code>, <code>cancel</code>, <code>promote</code>), then <code>ReservationService.book</code>. On a first read, skip <code>checkInvariants</code> and, in C++, the date helpers.</p>
+  <details class="callout note">
+    <summary><b>Language words in this code</b> (open if a line looks strange)</summary>
+    <div class="table-wrap"><table class="table">
+      <thead><tr><th>Idea</th><th>Java</th><th>Go</th><th>C++</th></tr></thead>
+      <tbody>
+        <tr><td>"Implements the interface"</td><td><code>implements BerthPicker</code></td><td>nothing to write: having the methods is enough</td><td><code>: BerthPicker</code> (inherit) and <code>override</code></td></tr>
+        <tr><td>A fixed list of named values</td><td><code>enum Status { CNF, RAC, ... }</code></td><td><code>type Status int</code> plus <code>const ( ... iota )</code> (<code>iota</code> counts 0, 1, 2 ...)</td><td><code>enum class Status { ... }</code></td></tr>
+        <tr><td>A small fixed-data type</td><td><code>record Berth(int no, ...)</code></td><td><code>type Berth struct { ... }</code></td><td><code>struct Berth { ... };</code></td></tr>
+        <tr><td>A 64-bit number for the mask</td><td><code>long</code></td><td><code>uint64</code></td><td><code>uint64_t</code></td></tr>
+        <tr><td>Turn bits off (AND NOT)</td><td><code>x &amp;= ~mask</code></td><td><code>x &amp;^= mask</code> (one operator)</td><td><code>x &amp;= ~mask</code></td></tr>
+        <tr><td>Count the 1 bits</td><td><code>Long.bitCount(x)</code></td><td><code>bits.OnesCount64(x)</code></td><td>a small loop, <code>popcount64</code></td></tr>
+        <tr><td>The journey lock</td><td><code>ReentrantLock(true)</code>, <code>lock()</code>, and <code>unlock()</code> in <code>finally</code></td><td><code>sync.Mutex</code>, <code>Lock()</code> then <code>defer Unlock()</code> (<code>defer</code> runs when the function ends)</td><td><code>std::mutex</code> with <code>std::lock_guard</code> (unlocks when the block ends)</td></tr>
+        <tr><td>A counter safe across threads (PNR numbers)</td><td><code>AtomicLong</code></td><td><code>atomic.Int64</code></td><td><code>std::atomic&lt;long long&gt;</code></td></tr>
+        <tr><td>"Not allowed"</td><td><code>throw new NoSeatsException(..)</code></td><td><code>return nil, &amp;NoSeatsError{..}</code></td><td><code>throw NoSeatsError(..)</code></td></tr>
+        <tr><td>Many at once</td><td>a thread pool (<code>ExecutorService</code>)</td><td>goroutines (<code>go func() {...}()</code>, light threads) and <code>sync.WaitGroup</code></td><td><code>std::thread</code> and <code>join()</code></td></tr>
+        <tr><td>A small function written inline (a lambda)</td><td><code>(a, b) -&gt; ...</code></td><td><code>func(i int) { ... }</code></td><td><code>[&amp;](int i) { ... }</code></td></tr>
+      </tbody>
+    </table></div>
+  </details>
+  <h3 id="code-part1">Part 1: the model</h3>
+  <p>Stations, the route with the segment mask, berths, train classes, passengers, tickets, bookings, the three error types, and a clock you can set by hand.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p><b>Model.java</b>: the data types.</p>
+<pre><code class="language-java">import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+enum BerthType { LOWER, MIDDLE, UPPER, SIDE_LOWER, SIDE_UPPER }
+
+enum Quota { GENERAL, TATKAL }
+
+enum Status { CNF, RAC, WL, CANCELLED }
+
+record Station(String code, String name, int km) {}
+
+/** Ordered stops. Segment i is the stretch between stop i and stop i+1. */
+final class Route {
+    private final List&lt;Station&gt; stops;
+    private final Map&lt;String, Integer&gt; index = new HashMap&lt;&gt;();
+
+    Route(List&lt;Station&gt; stops) {
+        if (stops.size() &lt; 2 || stops.size() &gt; 64) throw new IllegalArgumentException("2..64 stops");
+        this.stops = List.copyOf(stops);
+        for (int i = 0; i &lt; stops.size(); i++)
+            if (index.put(stops.get(i).code(), i) != null) throw new IllegalArgumentException("repeated stop");
+    }
+
+    int indexOf(String code) { Integer i = index.get(code); return i == null ? -1 : i; }
+    boolean serves(String from, String to) { int a = indexOf(from), b = indexOf(to); return a &gt;= 0 &amp;&amp; b &gt; a; }
+    int km(int from, int to) { return stops.get(to).km() - stops.get(from).km(); }
+    List&lt;Station&gt; stops() { return stops; }
+
+    /** Bits from..to-1 set: the segments a journey from stop `from` to stop `to` occupies. */
+    static long mask(int from, int to) { return ((1L &lt;&lt; to) - 1) &amp; ~((1L &lt;&lt; from) - 1); }
+}
+
+/** One physical berth. racBerth = a side-lower that is sold as two RAC halves. */
+record Berth(int no, BerthType type, Quota quota, boolean racBerth) {}
+
+/** One class of a train (3A, SL ...): its berths, waitlist limit and fare rate. */
+record TrainClass(String code, boolean ac, List&lt;Berth&gt; berths, int waitlistLimit, long rupeesPerKmX100) {}
+
+record Train(String number, String name, Route route, Map&lt;String, TrainClass&gt; classes) {}
+
+record Passenger(String name, int age, BerthType preference) {}
+
+/** One passenger's seat on a booking. Mutable, guarded by its JourneyInventory's lock. */
+final class PassengerTicket {
+    final Passenger passenger;
+    final Booking booking;   // link back to the booking, so promotion finds the trip mask at once
+    Status status;
+    Berth berth;      // CNF: the berth; RAC: the shared side-lower
+    int racSlot = -1; // RAC: 0 or 1
+    int number;       // RAC n / WL n position, renumbered after every change
+
+    PassengerTicket(Passenger p, Booking b) { this.passenger = p; this.booking = b; }
+
+    String describe() {
+        return switch (status) {
+            case CNF -&gt; "CNF B1-" + berth.no() + " " + berth.type();
+            case RAC -&gt; "RAC " + number + " (B1-" + berth.no() + ")";
+            case WL -&gt; "WL " + number;
+            case CANCELLED -&gt; "CAN";
+        };
+    }
+}
+
+final class Booking {
+    final String pnr, userId, trainNo, classCode, from, to;
+    final LocalDate date;
+    final int fromIdx, toIdx;
+    final Quota quota;
+    final long fare;
+    final List&lt;PassengerTicket&gt; tickets = new ArrayList&lt;&gt;();
+
+    Booking(String pnr, String userId, String trainNo, LocalDate date, String classCode, String from, String to,
+            int fromIdx, int toIdx, Quota quota, long fare, List&lt;Passenger&gt; passengers) {
+        this.pnr = pnr; this.userId = userId; this.trainNo = trainNo; this.date = date; this.classCode = classCode;
+        this.from = from; this.to = to; this.fromIdx = fromIdx; this.toIdx = toIdx; this.quota = quota; this.fare = fare;
+        for (Passenger p : passengers) tickets.add(new PassengerTicket(p, this));
+    }
+
+    long mask() { return Route.mask(fromIdx, toIdx); }
+    List&lt;PassengerTicket&gt; tickets() { return Collections.unmodifiableList(tickets); }
+}
+
+record Availability(int general, int tatkal, int racFree, int waitlisted, int waitlistLimit) {
+    /** What the search page shows for the general quota. */
+    String display() {
+        if (general &gt; 0) return "AVAILABLE " + general;
+        if (racFree &gt; 0) return "RAC (" + racFree + " left)";
+        if (waitlisted &lt; waitlistLimit) return "WL " + (waitlisted + 1);
+        return "REGRET";
+    }
+}
+
+class NoSeatsException extends RuntimeException { NoSeatsException(String m) { super(m); } }
+
+class BookingClosedException extends RuntimeException { BookingClosedException(String m) { super(m); } }
+
+interface Clock { LocalDateTime now(); }
+
+final class ManualClock implements Clock {
+    private volatile LocalDateTime now;
+    ManualClock(LocalDateTime start) { now = start; }
+    public LocalDateTime now() { return now; }
+    void set(LocalDateTime t) { now = t; }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p><b>main.go</b>, part 1 of 5.</p>
+<pre><code class="language-go">// IRCTC reservation core in Go: per-berth segment masks, RAC halves, waitlist, promotion, tatkal.
+// Go has no classes: structs hold the data, methods are attached to structs, and a type satisfies
+// an interface just by having its methods. Errors are returned as values instead of thrown.
+// Run: go run .
+package main
+
+import (
+	"fmt"
+	"math/bits"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// ================= Model =================
+
+type BerthType int
+
+const (
+	AnyBerth BerthType = iota // no preference
+	Lower
+	Middle
+	Upper
+	SideLower
+	SideUpper
+)
+
+var berthTypeNames = []string{"ANY", "LOWER", "MIDDLE", "UPPER", "SIDE_LOWER", "SIDE_UPPER"}
+
+func (t BerthType) String() string { return berthTypeNames[t] }
+
+type Quota int
+
+const (
+	General Quota = iota
+	Tatkal
+)
+
+type Status int
+
+const (
+	NoStatus Status = iota // not placed yet, or rolled back
+	CNF
+	RAC
+	WL
+	Cancelled
+)
+
+type Station struct {
+	Code, Name string
+	Km         int
+}
+
+// Route is the ordered list of stops. Segment i is the stretch between stop i and stop i+1.
+type Route struct {
+	stops []Station
+	index map[string]int
+}
+
+func NewRoute(stops []Station) *Route {
+	if len(stops) &lt; 2 || len(stops) &gt; 64 {
+		panic("2..64 stops")
+	}
+	r := &amp;Route{stops: stops, index: map[string]int{}}
+	for i, s := range stops {
+		if _, seen := r.index[s.Code]; seen {
+			panic("repeated stop")
+		}
+		r.index[s.Code] = i
+	}
+	return r
+}
+
+func (r *Route) IndexOf(code string) int {
+	i, ok := r.index[code]
+	if !ok {
+		return -1
+	}
+	return i
+}
+
+func (r *Route) Serves(from, to string) bool {
+	a, b := r.IndexOf(from), r.IndexOf(to)
+	return a &gt;= 0 &amp;&amp; b &gt; a
+}
+
+func (r *Route) Km(from, to int) int { return r.stops[to].Km - r.stops[from].Km }
+
+// Mask has bits from..to-1 set: the segments a trip from stop `from` to stop `to` uses.
+func Mask(from, to int) uint64 {
+	return ((uint64(1) &lt;&lt; to) - 1) &amp;^ ((uint64(1) &lt;&lt; from) - 1)
+}
+
+// Berth is one physical bed. RacBerth = a side-lower sold as two RAC halves.
+type Berth struct {
+	No       int
+	Type     BerthType
+	Quota    Quota
+	RacBerth bool
+}
+
+// TrainClass is one class of a train (3A, SL ...): its berths, waitlist limit and fare rate.
+type TrainClass struct {
+	Code            string
+	AC              bool
+	Berths          []*Berth
+	WaitlistLimit   int
+	RupeesPerKmX100 int64
+}
+
+type Train struct {
+	Number, Name string
+	Route        *Route
+	Classes      map[string]*TrainClass
+}
+
+type Passenger struct {
+	Name       string
+	Age        int
+	Preference BerthType
+}
+
+// PassengerTicket is one passenger's place on a booking. Changed only under its inventory's lock.
+type PassengerTicket struct {
+	Passenger Passenger
+	Booking   *Booking // link back to the booking, so promotion finds the trip mask at once
+	Status    Status
+	Berth     *Berth // CNF: the berth; RAC: the shared side-lower
+	RacSlot   int    // RAC: 0 or 1
+	Number    int    // RAC n / WL n position, renumbered after every change
+}
+
+func (t *PassengerTicket) Describe() string {
+	switch t.Status {
+	case CNF:
+		return fmt.Sprintf("CNF B1-%d %s", t.Berth.No, t.Berth.Type)
+	case RAC:
+		return fmt.Sprintf("RAC %d (B1-%d)", t.Number, t.Berth.No)
+	case WL:
+		return fmt.Sprintf("WL %d", t.Number)
+	case Cancelled:
+		return "CAN"
+	}
+	return "NONE"
+}
+
+type Booking struct {
+	PNR, UserID, TrainNo, ClassCode, From, To string
+	Date                                      time.Time
+	FromIdx, ToIdx                            int
+	Quota                                     Quota
+	Fare                                      int64
+	Tickets                                   []*PassengerTicket
+}
+
+func (b *Booking) Mask() uint64 { return Mask(b.FromIdx, b.ToIdx) }
+
+type Availability struct {
+	General, Tatkal, RacFree, Waitlisted, WaitlistLimit int
+}
+
+// Display is what the search page shows for the general quota.
+func (a Availability) Display() string {
+	if a.General &gt; 0 {
+		return fmt.Sprintf("AVAILABLE %d", a.General)
+	}
+	if a.RacFree &gt; 0 {
+		return fmt.Sprintf("RAC (%d left)", a.RacFree)
+	}
+	if a.Waitlisted &lt; a.WaitlistLimit {
+		return fmt.Sprintf("WL %d", a.Waitlisted+1)
+	}
+	return "REGRET"
+}
+
+// Three kinds of error, so the caller can tell them apart.
+type NoSeatsError struct{ Msg string }       // REGRET: nothing left
+type BookingClosedError struct{ Msg string } // too early or too late
+type InvalidError struct{ Msg string }       // bad input
+
+func (e *NoSeatsError) Error() string       { return e.Msg }
+func (e *BookingClosedError) Error() string { return e.Msg }
+func (e *InvalidError) Error() string       { return e.Msg }
+
+type Clock interface{ Now() time.Time }
+
+// ManualClock is a clock the test can move by hand.
+type ManualClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *ManualClock) Now() time.Time  { c.mu.Lock(); defer c.mu.Unlock(); return c.now }
+func (c *ManualClock) Set(t time.Time) { c.mu.Lock(); defer c.mu.Unlock(); c.now = t }</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p><b>main.cpp</b>, part 1 of 5.</p>
+<pre><code class="language-cpp">// IRCTC reservation core in C++14: per-berth segment masks, RAC halves, waitlist, promotion, tatkal.
+// Linux (real threads and locks): g++ -std=c++14 -Wall -Wextra -O2 -pthread -DHAVE_STD_MUTEX main.cpp -o main
+// Windows (MinGW g++ 6.3):        g++ -std=c++14 -Wall -Wextra main.cpp -o main
+// MinGW.org g++ 6.3 has no std::mutex or std::thread. Without HAVE_STD_MUTEX, Mutex below is a
+// do-nothing lock with the same lock()/unlock(), and the "concurrent" scenes run their tasks one
+// after another. The SAME code builds both ways and passes the same 27 checks.
+#include &lt;algorithm&gt;
+#include &lt;atomic&gt;
+#include &lt;cstdint&gt;
+#include &lt;cstdio&gt;
+#include &lt;cstdlib&gt;
+#include &lt;functional&gt;
+#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;mutex&gt;
+#include &lt;set&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+#ifdef HAVE_STD_MUTEX
+#include &lt;condition_variable&gt;
+#include &lt;thread&gt;
+typedef std::mutex Mutex;
+#else
+struct Mutex { void lock() {} void unlock() {} };
+#endif
+typedef std::lock_guard&lt;Mutex&gt; LockGuard;
+
+// ================= Model =================
+
+enum class BerthType { ANY, LOWER, MIDDLE, UPPER, SIDE_LOWER, SIDE_UPPER };
+static const char* typeName(BerthType t) {
+    static const char* names[] = {"ANY", "LOWER", "MIDDLE", "UPPER", "SIDE_LOWER", "SIDE_UPPER"};
+    return names[(int)t];
+}
+
+enum class Quota { GENERAL, TATKAL };
+enum class Status { NONE, CNF, RAC, WL, CANCELLED };   // NONE = not placed yet, or rolled back
+
+// Dates are plain numbers: minutes since 1970-01-01 00:00 (UTC, no time zones in this demo).
+static long long daysFromCivil(int y, int m, int d) {   // the well-known "days from civil" formula
+    y -= m &lt;= 2;
+    long long era = (y &gt;= 0 ? y : y - 399) / 400;
+    long long yoe = y - era * 400;
+    long long doy = (153 * (m + (m &gt; 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    long long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+static long long at(int y, int mo, int d, int h, int mi) { return daysFromCivil(y, mo, d) * 1440 + h * 60 + mi; }
+static std::string formatTime(long long t) {             // 2026-12-09T10:00
+    long long z = t / 1440 + 719468, era = z / 146097, doe = z - era * 146097;
+    long long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    long long doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+    int d = (int)(doy - (153 * mp + 2) / 5 + 1), m = (int)(mp &lt; 10 ? mp + 3 : mp - 9);
+    int y = (int)(yoe + era * 400 + (m &lt;= 2));
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%04d-%02d-%02dT%02d:%02d", y, m, d, (int)(t % 1440 / 60), (int)(t % 60));
+    return buf;
+}
+static const long long DAY = 1440;
+
+struct Station { std::string code, name; int km; };
+
+// Route is the ordered list of stops. Segment i is the stretch between stop i and stop i+1.
+class Route {
+public:
+    explicit Route(std::vector&lt;Station&gt; stops) : stops_(stops) {
+        if (stops.size() &lt; 2 || stops.size() &gt; 64) throw std::invalid_argument("2..64 stops");
+        for (size_t i = 0; i &lt; stops.size(); ++i)
+            if (!index_.insert(std::make_pair(stops[i].code, (int)i)).second) throw std::invalid_argument("repeated stop");
+    }
+    int indexOf(const std::string&amp; code) const {
+        auto it = index_.find(code);
+        return it == index_.end() ? -1 : it-&gt;second;
+    }
+    bool serves(const std::string&amp; from, const std::string&amp; to) const {
+        int a = indexOf(from), b = indexOf(to);
+        return a &gt;= 0 &amp;&amp; b &gt; a;
+    }
+    int km(int from, int to) const { return stops_[to].km - stops_[from].km; }
+    const std::vector&lt;Station&gt;&amp; stops() const { return stops_; }
+
+    // Bits from..to-1 set: the segments a trip from stop `from` to stop `to` uses.
+    static uint64_t mask(int from, int to) { return ((1ULL &lt;&lt; to) - 1) &amp; ~((1ULL &lt;&lt; from) - 1); }
+
+private:
+    std::vector&lt;Station&gt; stops_;
+    std::map&lt;std::string, int&gt; index_;
+};
+
+// One physical berth. racBerth = a side-lower sold as two RAC halves.
+struct Berth { int no; BerthType type; Quota quota; bool racBerth; };
+
+// One class of a train (3A, SL ...): its berths, waitlist limit and fare rate.
+struct TrainClass {
+    std::string code;
+    bool ac;
+    std::vector&lt;Berth&gt; berths;
+    int waitlistLimit;
+    long long rupeesPerKmX100;
+};
+
+struct Train {
+    std::string number, name;
+    Route route;
+    std::map&lt;std::string, TrainClass&gt; classes;
+};
+
+struct Passenger { std::string name; int age; BerthType preference; };
+
+struct Booking;
+
+// One passenger's place on a booking. Changed only under its inventory's lock.
+struct PassengerTicket {
+    Passenger passenger;
+    Booking* booking;              // link back to the booking, so promotion finds the trip mask at once
+    Status status = Status::NONE;
+    const Berth* berth = nullptr;  // CNF: the berth; RAC: the shared side-lower
+    int racSlot = -1;              // RAC: 0 or 1
+    int number = 0;                // RAC n / WL n position, renumbered after every change
+
+    std::string describe() const {
+        switch (status) {
+            case Status::CNF: return "CNF B1-" + std::to_string(berth-&gt;no) + " " + typeName(berth-&gt;type);
+            case Status::RAC: return "RAC " + std::to_string(number) + " (B1-" + std::to_string(berth-&gt;no) + ")";
+            case Status::WL: return "WL " + std::to_string(number);
+            case Status::CANCELLED: return "CAN";
+            default: return "NONE";
+        }
+    }
+};
+
+struct Booking {
+    std::string pnr, userId, trainNo, classCode, from, to;
+    long long date;   // midnight at the start of the journey day
+    int fromIdx, toIdx;
+    Quota quota;
+    long long fare;
+    std::vector&lt;PassengerTicket&gt; tickets;   // filled once, never resized, so pointers to tickets stay valid
+
+    uint64_t mask() const { return Route::mask(fromIdx, toIdx); }
+};
+
+struct Availability {
+    int general, tatkal, racFree, waitlisted, waitlistLimit;
+    // What the search page shows for the general quota.
+    std::string display() const {
+        if (general &gt; 0) return "AVAILABLE " + std::to_string(general);
+        if (racFree &gt; 0) return "RAC (" + std::to_string(racFree) + " left)";
+        if (waitlisted &lt; waitlistLimit) return "WL " + std::to_string(waitlisted + 1);
+        return "REGRET";
+    }
+};
+
+struct NoSeatsError : std::runtime_error { explicit NoSeatsError(const std::string&amp; m) : std::runtime_error(m) {} };
+struct BookingClosedError : std::runtime_error { explicit BookingClosedError(const std::string&amp; m) : std::runtime_error(m) {} };
+struct InvalidError : std::runtime_error { explicit InvalidError(const std::string&amp; m) : std::runtime_error(m) {} };
+
+struct Clock {
+    virtual ~Clock() {}
+    virtual long long now() const = 0;
+};
+
+class ManualClock : public Clock {
+public:
+    explicit ManualClock(long long start) : now_(start) {}
+    long long now() const override { LockGuard g(mu_); return now_; }
+    void set(long long t) { LockGuard g(mu_); now_ = t; }
+private:
+    mutable Mutex mu_;
+    long long now_;
+};</code></pre>
+    </div>
+  </div>
+  <h3 id="code-part2">Part 2: the rules you can swap</h3>
+  <p>The berth pickers, the fare rules (with the tatkal decorator) and the listener interface.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p><b>Strategies.java</b>: strategies, decorator, observer.</p>
+<pre><code class="language-java">import java.util.List;
+
+/** A free berth for the requested segments, and what is already sold on it. */
+record Candidate(Berth berth, long occupied) {}
+
+/** Strategy: which free berth a passenger gets. */
+interface BerthPicker {
+    Candidate pick(List&lt;Candidate&gt; free, BerthType preference);
+}
+
+/** Preference first, then best fit: the berth that is already busiest on other segments,
+ *  so empty berths stay empty for long-distance passengers (less fragmentation). */
+final class PreferenceBestFitPicker implements BerthPicker {
+    public Candidate pick(List&lt;Candidate&gt; free, BerthType preference) {
+        Candidate best = null;
+        for (Candidate c : free) if (better(c, best, preference)) best = c;
+        return best;
+    }
+
+    private static boolean better(Candidate c, Candidate best, BerthType pref) {
+        if (best == null) return true;
+        boolean cp = c.berth().type() == pref, bp = best.berth().type() == pref;
+        if (cp != bp) return cp;
+        int cb = Long.bitCount(c.occupied()), bb = Long.bitCount(best.occupied());
+        if (cb != bb) return cb &gt; bb;
+        return c.berth().no() &lt; best.berth().no();
+    }
+}
+
+/** The naive picker, kept to show what best fit buys. */
+final class FirstFreePicker implements BerthPicker {
+    public Candidate pick(List&lt;Candidate&gt; free, BerthType preference) { return free.isEmpty() ? null : free.get(0); }
+}
+
+/** Strategy: fare in rupees. */
+interface FareRule {
+    long fare(TrainClass cls, int km, Quota quota);
+}
+
+/** Toy base fare: km x rate, with a minimum. (Not the real Indian Railways fare table.) */
+final class DistanceFare implements FareRule {
+    public long fare(TrainClass cls, int km, Quota quota) { return Math.max(100, km * cls.rupeesPerKmX100() / 100); }
+}
+
+/** Decorator: tatkal adds a percentage of the base fare, clamped. Toy numbers. */
+final class TatkalSurcharge implements FareRule {
+    private final FareRule inner;
+    private final int percent;
+    private final long min, max;
+
+    TatkalSurcharge(FareRule inner, int percent, long min, long max) {
+        this.inner = inner; this.percent = percent; this.min = min; this.max = max;
+    }
+
+    public long fare(TrainClass cls, int km, Quota quota) {
+        long base = inner.fare(cls, km, quota);
+        if (quota != Quota.TATKAL) return base;
+        return base + Math.min(max, Math.max(min, base * percent / 100));
+    }
+}
+
+/** Observer: SMS, email, the PNR-status page. */
+interface BookingListener {
+    void onStatusChange(Booking booking, PassengerTicket ticket, String before, String after);
+}
+
+/** A status change produced under the inventory lock and delivered after it is released. */
+record StatusEvent(Booking booking, PassengerTicket ticket, String before, String after) {}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p><b>main.go</b>, part 2 of 5.</p>
+<pre><code class="language-go">// ================= Strategies =================
+
+// Candidate is a free berth for the requested segments, and what is already sold on it.
+type Candidate struct {
+	Berth    *Berth
+	Occupied uint64
+}
+
+// BerthPicker (Strategy): which free berth a passenger gets.
+type BerthPicker interface {
+	Pick(free []Candidate, preference BerthType) (Candidate, bool)
+}
+
+// PreferenceBestFitPicker: preference first, then best fit (the berth already busiest on other
+// segments), so empty berths stay empty for long trips.
+type PreferenceBestFitPicker struct{}
+
+func (PreferenceBestFitPicker) Pick(free []Candidate, pref BerthType) (Candidate, bool) {
+	if len(free) == 0 {
+		return Candidate{}, false
+	}
+	best := free[0]
+	for _, c := range free[1:] {
+		if better(c, best, pref) {
+			best = c
+		}
+	}
+	return best, true
+}
+
+func better(c, best Candidate, pref BerthType) bool {
+	cp, bp := c.Berth.Type == pref, best.Berth.Type == pref
+	if cp != bp {
+		return cp
+	}
+	cb, bb := bits.OnesCount64(c.Occupied), bits.OnesCount64(best.Occupied)
+	if cb != bb {
+		return cb &gt; bb
+	}
+	return c.Berth.No &lt; best.Berth.No
+}
+
+// FirstFreePicker is the naive picker, kept to show what best fit buys.
+type FirstFreePicker struct{}
+
+func (FirstFreePicker) Pick(free []Candidate, pref BerthType) (Candidate, bool) {
+	if len(free) == 0 {
+		return Candidate{}, false
+	}
+	return free[0], true
+}
+
+// FareRule (Strategy): fare in rupees.
+type FareRule interface {
+	Fare(cls *TrainClass, km int, quota Quota) int64
+}
+
+// DistanceFare: toy base fare, km x rate, with a minimum. (Not the real fare table.)
+type DistanceFare struct{}
+
+func (DistanceFare) Fare(cls *TrainClass, km int, quota Quota) int64 {
+	f := int64(km) * cls.RupeesPerKmX100 / 100
+	if f &lt; 100 {
+		f = 100
+	}
+	return f
+}
+
+// TatkalSurcharge (Decorator): holds another FareRule and adds a clamped percentage for tatkal.
+type TatkalSurcharge struct {
+	Inner    FareRule
+	Percent  int64
+	Min, Max int64
+}
+
+func (s TatkalSurcharge) Fare(cls *TrainClass, km int, quota Quota) int64 {
+	base := s.Inner.Fare(cls, km, quota)
+	if quota != Tatkal {
+		return base
+	}
+	extra := base * s.Percent / 100
+	if extra &lt; s.Min {
+		extra = s.Min
+	}
+	if extra &gt; s.Max {
+		extra = s.Max
+	}
+	return base + extra
+}
+
+// BookingListener (Observer): SMS, email, the PNR-status page.
+type BookingListener interface {
+	OnStatusChange(b *Booking, t *PassengerTicket, before, after string)
+}
+
+// StatusEvent is made under the inventory lock and delivered after it is released.
+type StatusEvent struct {
+	Booking       *Booking
+	Ticket        *PassengerTicket
+	Before, After string
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p><b>main.cpp</b>, part 2 of 5.</p>
+<pre><code class="language-cpp">// ================= Strategies =================
+
+// A free berth for the requested segments, and what is already sold on it.
+struct Candidate { const Berth* berth; uint64_t occupied; };
+
+static int popcount64(uint64_t x) { int n = 0; while (x) { x &amp;= x - 1; ++n; } return n; }
+
+// Strategy: which free berth a passenger gets. Returns an index into `free`, or -1.
+struct BerthPicker {
+    virtual ~BerthPicker() {}
+    virtual int pick(const std::vector&lt;Candidate&gt;&amp; free, BerthType preference) const = 0;
+};
+
+// Preference first, then best fit: the berth already busiest on other segments,
+// so empty berths stay empty for long trips.
+struct PreferenceBestFitPicker : BerthPicker {
+    int pick(const std::vector&lt;Candidate&gt;&amp; free, BerthType pref) const override {
+        int best = -1;
+        for (int i = 0; i &lt; (int)free.size(); ++i)
+            if (best &lt; 0 || better(free[i], free[best], pref)) best = i;
+        return best;
+    }
+    static bool better(const Candidate&amp; c, const Candidate&amp; best, BerthType pref) {
+        bool cp = c.berth-&gt;type == pref, bp = best.berth-&gt;type == pref;
+        if (cp != bp) return cp;
+        int cb = popcount64(c.occupied), bb = popcount64(best.occupied);
+        if (cb != bb) return cb &gt; bb;
+        return c.berth-&gt;no &lt; best.berth-&gt;no;
+    }
+};
+
+// The naive picker, kept to show what best fit buys.
+struct FirstFreePicker : BerthPicker {
+    int pick(const std::vector&lt;Candidate&gt;&amp; free, BerthType) const override { return free.empty() ? -1 : 0; }
+};
+
+// Strategy: fare in rupees.
+struct FareRule {
+    virtual ~FareRule() {}
+    virtual long long fare(const TrainClass&amp; cls, int km, Quota quota) const = 0;
+};
+
+// Toy base fare: km x rate, with a minimum. (Not the real fare table.)
+struct DistanceFare : FareRule {
+    long long fare(const TrainClass&amp; cls, int km, Quota) const override {
+        return std::max(100LL, km * cls.rupeesPerKmX100 / 100);
+    }
+};
+
+// Decorator: holds another FareRule and adds a clamped percentage for tatkal.
+class TatkalSurcharge : public FareRule {
+public:
+    TatkalSurcharge(std::unique_ptr&lt;FareRule&gt; inner, int percent, long long min, long long max)
+        : inner_(std::move(inner)), percent_(percent), min_(min), max_(max) {}
+    long long fare(const TrainClass&amp; cls, int km, Quota quota) const override {
+        long long base = inner_-&gt;fare(cls, km, quota);
+        if (quota != Quota::TATKAL) return base;
+        return base + std::min(max_, std::max(min_, base * percent_ / 100));
+    }
+private:
+    std::unique_ptr&lt;FareRule&gt; inner_;
+    int percent_;
+    long long min_, max_;
+};
+
+// Observer: SMS, email, the PNR-status page.
+struct BookingListener {
+    virtual ~BookingListener() {}
+    virtual void onStatusChange(const Booking&amp; b, const PassengerTicket&amp; t,
+                                const std::string&amp; before, const std::string&amp; after) = 0;
+};
+
+// A status change made under the inventory lock and delivered after it is released.
+struct StatusEvent { Booking* booking; PassengerTicket* ticket; std::string before, after; };</code></pre>
+    </div>
+  </div>
+  <h3 id="code-part3">Part 3: the journey inventory</h3>
+  <p>The one locked object: booking, cancelling, moving people up, availability, and the invariant checker.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p><b>Inventory.java</b>: <code>JourneyInventory</code>.</p>
+<pre><code class="language-java">import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.locks.ReentrantLock;
+
+/**
+ * Seats of one class of one train on one date. Each berth keeps a bitmask of sold segments,
+ * so one berth can be sold NDLS-GWL to one passenger and GWL-NGP to another.
+ * Everything is guarded by one fair lock: requests for the same train-date-class are served
+ * in arrival order, and different trains or dates never block each other.
+ */
+final class JourneyInventory {
+    final Train train;
+    final TrainClass cls;
+    final LocalDate date;
+    private final BerthPicker picker;
+    private final ReentrantLock lock = new ReentrantLock(true);
+
+    private final List&lt;Berth&gt; berths;          // sold whole (CNF)
+    private final long[] occupied;             // per berth: sold segments
+    private final List&lt;Berth&gt; racBerths;       // side-lowers sold as two RAC halves
+    private final long[][] racOccupied;        // per RAC berth, per half: sold segments
+    private final List&lt;PassengerTicket&gt; racQueue = new ArrayList&lt;&gt;();
+    private final List&lt;PassengerTicket&gt; wlQueue = new ArrayList&lt;&gt;();
+    private final Set&lt;Booking&gt; bookings = new LinkedHashSet&lt;&gt;();   // O(1) add/remove, booking order kept
+
+    JourneyInventory(Train train, TrainClass cls, LocalDate date, BerthPicker picker) {
+        this.train = train; this.cls = cls; this.date = date; this.picker = picker;
+        this.berths = new ArrayList&lt;&gt;();
+        this.racBerths = new ArrayList&lt;&gt;();
+        for (Berth b : cls.berths()) {
+            if (b.racBerth()) racBerths.add(b); else berths.add(b);
+        }
+        this.occupied = new long[berths.size()];
+        this.racOccupied = new long[racBerths.size()][2];
+    }
+
+    /** Places every passenger (CNF, else RAC, else WL) or none of them. Returns the events. */
+    List&lt;StatusEvent&gt; allocate(Booking b) {
+        lock.lock();
+        try {
+            bookings.add(b);
+            List&lt;PassengerTicket&gt; placed = new ArrayList&lt;&gt;();
+            for (PassengerTicket t : b.tickets) {
+                if (tryConfirm(t, b.mask(), b.quota)) { placed.add(t); continue; }
+                if (b.quota == Quota.GENERAL &amp;&amp; tryRac(t, b.mask())) { racQueue.add(t); placed.add(t); continue; }
+                if (b.quota == Quota.GENERAL &amp;&amp; wlQueue.size() &lt; cls.waitlistLimit()) {
+                    t.status = Status.WL; wlQueue.add(t); placed.add(t); continue;
+                }
+                for (PassengerTicket p : placed) release(p, b.mask()); // all or nothing
+                for (PassengerTicket p : b.tickets) p.status = null;
+                bookings.remove(b);
+                throw new NoSeatsException(b.quota == Quota.TATKAL ? "REGRET: tatkal quota full" : "REGRET: waitlist full");
+            }
+            renumber();
+            List&lt;StatusEvent&gt; events = new ArrayList&lt;&gt;();
+            for (PassengerTicket t : b.tickets) events.add(new StatusEvent(b, t, "NEW", t.describe()));
+            return events;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Cancels every passenger of a booking, then promotes RAC and WL passengers into the gaps. */
+    List&lt;StatusEvent&gt; cancel(Booking b) {
+        lock.lock();
+        try {
+            List&lt;StatusEvent&gt; events = new ArrayList&lt;&gt;();
+            for (PassengerTicket t : b.tickets) {
+                if (t.status == Status.CANCELLED) continue;
+                String before = t.describe();
+                release(t, b.mask());
+                t.status = Status.CANCELLED;
+                events.add(new StatusEvent(b, t, before, "CAN"));
+            }
+            promote(events);
+            return events;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    Availability availability(int from, int to) {
+        long need = Route.mask(from, to);
+        lock.lock();
+        try {
+            int general = 0, tatkal = 0, rac = 0;
+            for (int i = 0; i &lt; berths.size(); i++)
+                if ((occupied[i] &amp; need) == 0) { if (berths.get(i).quota() == Quota.TATKAL) tatkal++; else general++; }
+            for (long[] halves : racOccupied) for (long h : halves) if ((h &amp; need) == 0) rac++;
+            return new Availability(general, tatkal, rac, wlQueue.size(), cls.waitlistLimit());
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    // ---- under the lock ----
+
+    private boolean tryConfirm(PassengerTicket t, long need, Quota quota) {
+        List&lt;Candidate&gt; free = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; berths.size(); i++)
+            if (berths.get(i).quota() == quota &amp;&amp; (occupied[i] &amp; need) == 0) free.add(new Candidate(berths.get(i), occupied[i]));
+        Candidate c = picker.pick(free, t.passenger.preference());
+        if (c == null) return false;
+        occupied[berths.indexOf(c.berth())] |= need;
+        t.status = Status.CNF; t.berth = c.berth(); t.racSlot = -1;
+        return true;
+    }
+
+    private boolean tryRac(PassengerTicket t, long need) {
+        for (int i = 0; i &lt; racBerths.size(); i++)
+            for (int h = 0; h &lt; 2; h++)
+                if ((racOccupied[i][h] &amp; need) == 0) {
+                    racOccupied[i][h] |= need;
+                    t.status = Status.RAC; t.berth = racBerths.get(i); t.racSlot = h;
+                    return true;
+                }
+        return false;
+    }
+
+    private void release(PassengerTicket t, long mask) {
+        switch (t.status) {
+            case CNF -&gt; occupied[berths.indexOf(t.berth)] &amp;= ~mask;
+            case RAC -&gt; { racOccupied[racBerths.indexOf(t.berth)][t.racSlot] &amp;= ~mask; racQueue.remove(t); }
+            case WL -&gt; wlQueue.remove(t);
+            default -&gt; { }
+        }
+    }
+
+    /** RAC -&gt; CNF first, then WL -&gt; CNF or RAC, each queue in booking order. A passenger whose
+     *  segments do not fit is skipped, so a later one with a shorter trip may move ahead. */
+    private void promote(List&lt;StatusEvent&gt; events) {
+        for (PassengerTicket t : new ArrayList&lt;&gt;(racQueue)) {
+            Booking b = bookingOf(t);
+            String before = t.describe();
+            int rb = racBerths.indexOf(t.berth), slot = t.racSlot;
+            if (tryConfirm(t, b.mask(), Quota.GENERAL)) {
+                racOccupied[rb][slot] &amp;= ~b.mask();
+                racQueue.remove(t);
+                events.add(new StatusEvent(b, t, before, null));
+            }
+        }
+        for (PassengerTicket t : new ArrayList&lt;&gt;(wlQueue)) {
+            Booking b = bookingOf(t);
+            String before = t.describe();
+            if (tryConfirm(t, b.mask(), Quota.GENERAL) || (tryRac(t, b.mask()) &amp;&amp; racQueue.add(t))) {
+                wlQueue.remove(t);
+                events.add(new StatusEvent(b, t, before, null));
+            }
+        }
+        renumber();
+        // promotions were stored with after = null; fill it now that the numbers are final
+        for (int i = 0; i &lt; events.size(); i++) {
+            StatusEvent e = events.get(i);
+            if (e.after() == null) events.set(i, new StatusEvent(e.booking(), e.ticket(), e.before(), e.ticket().describe()));
+        }
+    }
+
+    private void renumber() {
+        for (int i = 0; i &lt; racQueue.size(); i++) racQueue.get(i).number = i + 1;
+        for (int i = 0; i &lt; wlQueue.size(); i++) wlQueue.get(i).number = i + 1;
+    }
+
+    private static Booking bookingOf(PassengerTicket t) { return t.booking; }   // O(1), no scan under the lock
+
+    private boolean fitsGeneralBerth(long m) {
+        for (int i = 0; i &lt; berths.size(); i++) if (berths.get(i).quota() == Quota.GENERAL &amp;&amp; (occupied[i] &amp; m) == 0) return true;
+        return false;
+    }
+
+    private boolean fitsRacHalf(long m) {
+        for (long[] halves : racOccupied) for (long h : halves) if ((h &amp; m) == 0) return true;
+        return false;
+    }
+
+    /** Test hook: rebuilds the masks from the tickets, checks nothing is sold twice and no waiting passenger fits a free place. */
+    void checkInvariants() {
+        lock.lock();
+        try {
+            long[] cnf = new long[berths.size()];
+            long[][] rac = new long[racBerths.size()][2];
+            int racCount = 0, wlCount = 0;
+            for (Booking b : bookings)
+                for (PassengerTicket t : b.tickets) {
+                    if (t.status == Status.CNF) {
+                        int i = berths.indexOf(t.berth);
+                        if ((cnf[i] &amp; b.mask()) != 0) throw new AssertionError("berth " + t.berth.no() + " sold twice");
+                        cnf[i] |= b.mask();
+                    } else if (t.status == Status.RAC) {
+                        int i = racBerths.indexOf(t.berth);
+                        if ((rac[i][t.racSlot] &amp; b.mask()) != 0) throw new AssertionError("RAC half sold twice");
+                        rac[i][t.racSlot] |= b.mask();
+                        racCount++;
+                    } else if (t.status == Status.WL) wlCount++;
+                }
+            for (int i = 0; i &lt; cnf.length; i++) if (cnf[i] != occupied[i]) throw new AssertionError("mask drift on berth " + i);
+            for (int i = 0; i &lt; rac.length; i++)
+                for (int h = 0; h &lt; 2; h++) if (rac[i][h] != racOccupied[i][h]) throw new AssertionError("RAC mask drift");
+            if (racCount != racQueue.size() || wlCount != wlQueue.size()) throw new AssertionError("queue drift");
+            if (wlCount &gt; cls.waitlistLimit()) throw new AssertionError("waitlist over limit");
+            for (PassengerTicket t : racQueue) if (fitsGeneralBerth(bookingOf(t).mask())) throw new AssertionError("missed RAC promotion");
+            for (PassengerTicket t : wlQueue) {
+                long m = bookingOf(t).mask();
+                if (fitsGeneralBerth(m) || fitsRacHalf(m)) throw new AssertionError("missed WL promotion");
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p><b>main.go</b>, part 3 of 5.</p>
+<pre><code class="language-go">// ================= Inventory =================
+
+// JourneyInventory holds the seats of one class of one train on one date. Each berth keeps a
+// bitmask of sold segments. One mutex guards everything; different journeys never block each other.
+// Note: sync.Mutex is not strictly first-come-first-served (Java's ReentrantLock(true) is).
+type JourneyInventory struct {
+	cls    *TrainClass
+	picker BerthPicker
+	mu     sync.Mutex
+
+	berths      []*Berth    // sold whole (CNF)
+	occupied    []uint64    // per berth: sold segments
+	racBerths   []*Berth    // side-lowers sold as two RAC halves
+	racOccupied [][2]uint64 // per RAC berth, per half: sold segments
+	racQueue    []*PassengerTicket
+	wlQueue     []*PassengerTicket
+	bookings    map[*Booking]bool
+}
+
+func NewJourneyInventory(cls *TrainClass, picker BerthPicker) *JourneyInventory {
+	inv := &amp;JourneyInventory{cls: cls, picker: picker, bookings: map[*Booking]bool{}}
+	for _, b := range cls.Berths {
+		if b.RacBerth {
+			inv.racBerths = append(inv.racBerths, b)
+		} else {
+			inv.berths = append(inv.berths, b)
+		}
+	}
+	inv.occupied = make([]uint64, len(inv.berths))
+	inv.racOccupied = make([][2]uint64, len(inv.racBerths))
+	return inv
+}
+
+// Allocate places every passenger (CNF, else RAC, else WL) or none of them.
+func (inv *JourneyInventory) Allocate(b *Booking) ([]StatusEvent, error) {
+	inv.mu.Lock()
+	defer inv.mu.Unlock()
+	inv.bookings[b] = true
+	var placed []*PassengerTicket
+	for _, t := range b.Tickets {
+		if inv.tryConfirm(t, b.Mask(), b.Quota) {
+			placed = append(placed, t)
+			continue
+		}
+		if b.Quota == General &amp;&amp; inv.tryRac(t, b.Mask()) {
+			inv.racQueue = append(inv.racQueue, t)
+			placed = append(placed, t)
+			continue
+		}
+		if b.Quota == General &amp;&amp; len(inv.wlQueue) &lt; inv.cls.WaitlistLimit {
+			t.Status = WL
+			inv.wlQueue = append(inv.wlQueue, t)
+			placed = append(placed, t)
+			continue
+		}
+		for _, p := range placed { // all or nothing
+			inv.release(p, b.Mask())
+		}
+		for _, p := range b.Tickets {
+			p.Status = NoStatus
+		}
+		delete(inv.bookings, b)
+		if b.Quota == Tatkal {
+			return nil, &amp;NoSeatsError{"REGRET: tatkal quota full"}
+		}
+		return nil, &amp;NoSeatsError{"REGRET: waitlist full"}
+	}
+	inv.renumber()
+	var events []StatusEvent
+	for _, t := range b.Tickets {
+		events = append(events, StatusEvent{b, t, "NEW", t.Describe()})
+	}
+	return events, nil
+}
+
+// Cancel cancels every passenger of a booking, then promotes RAC and WL passengers into the gaps.
+func (inv *JourneyInventory) Cancel(b *Booking) []StatusEvent {
+	inv.mu.Lock()
+	defer inv.mu.Unlock()
+	var events []StatusEvent
+	for _, t := range b.Tickets {
+		if t.Status == Cancelled {
+			continue
+		}
+		before := t.Describe()
+		inv.release(t, b.Mask())
+		t.Status = Cancelled
+		events = append(events, StatusEvent{b, t, before, "CAN"})
+	}
+	return inv.promote(events)
+}
+
+func (inv *JourneyInventory) Availability(from, to int) Availability {
+	need := Mask(from, to)
+	inv.mu.Lock()
+	defer inv.mu.Unlock()
+	a := Availability{Waitlisted: len(inv.wlQueue), WaitlistLimit: inv.cls.WaitlistLimit}
+	for i, b := range inv.berths {
+		if inv.occupied[i]&amp;need == 0 {
+			if b.Quota == Tatkal {
+				a.Tatkal++
+			} else {
+				a.General++
+			}
+		}
+	}
+	for _, halves := range inv.racOccupied {
+		for _, h := range halves {
+			if h&amp;need == 0 {
+				a.RacFree++
+			}
+		}
+	}
+	return a
+}
+
+// ---- the methods below run with the lock already held ----
+
+func (inv *JourneyInventory) tryConfirm(t *PassengerTicket, need uint64, quota Quota) bool {
+	var free []Candidate
+	for i, b := range inv.berths {
+		if b.Quota == quota &amp;&amp; inv.occupied[i]&amp;need == 0 {
+			free = append(free, Candidate{b, inv.occupied[i]})
+		}
+	}
+	c, ok := inv.picker.Pick(free, t.Passenger.Preference)
+	if !ok {
+		return false
+	}
+	inv.occupied[indexOf(inv.berths, c.Berth)] |= need
+	t.Status, t.Berth, t.RacSlot = CNF, c.Berth, -1
+	return true
+}
+
+func (inv *JourneyInventory) tryRac(t *PassengerTicket, need uint64) bool {
+	for i := range inv.racBerths {
+		for h := 0; h &lt; 2; h++ {
+			if inv.racOccupied[i][h]&amp;need == 0 {
+				inv.racOccupied[i][h] |= need
+				t.Status, t.Berth, t.RacSlot = RAC, inv.racBerths[i], h
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (inv *JourneyInventory) release(t *PassengerTicket, mask uint64) {
+	switch t.Status {
+	case CNF:
+		inv.occupied[indexOf(inv.berths, t.Berth)] &amp;^= mask
+	case RAC:
+		inv.racOccupied[indexOf(inv.racBerths, t.Berth)][t.RacSlot] &amp;^= mask
+		inv.racQueue = without(inv.racQueue, t)
+	case WL:
+		inv.wlQueue = without(inv.wlQueue, t)
+	}
+}
+
+// promote: RAC -&gt; CNF first, then WL -&gt; CNF or RAC, each queue in booking order. A passenger whose
+// segments do not fit is skipped, so a later one with a shorter trip may move ahead.
+func (inv *JourneyInventory) promote(events []StatusEvent) []StatusEvent {
+	var moved []StatusEvent
+	for _, t := range append([]*PassengerTicket(nil), inv.racQueue...) {
+		m := t.Booking.Mask()
+		before := t.Describe()
+		rb, slot := indexOf(inv.racBerths, t.Berth), t.RacSlot
+		if inv.tryConfirm(t, m, General) {
+			inv.racOccupied[rb][slot] &amp;^= m
+			inv.racQueue = without(inv.racQueue, t)
+			moved = append(moved, StatusEvent{t.Booking, t, before, ""})
+		}
+	}
+	for _, t := range append([]*PassengerTicket(nil), inv.wlQueue...) {
+		m := t.Booking.Mask()
+		before := t.Describe()
+		ok := inv.tryConfirm(t, m, General)
+		if !ok &amp;&amp; inv.tryRac(t, m) {
+			inv.racQueue = append(inv.racQueue, t)
+			ok = true
+		}
+		if ok {
+			inv.wlQueue = without(inv.wlQueue, t)
+			moved = append(moved, StatusEvent{t.Booking, t, before, ""})
+		}
+	}
+	inv.renumber()
+	for _, e := range moved { // the "after" text is known only once numbers are final
+		e.After = e.Ticket.Describe()
+		events = append(events, e)
+	}
+	return events
+}
+
+func (inv *JourneyInventory) renumber() {
+	for i, t := range inv.racQueue {
+		t.Number = i + 1
+	}
+	for i, t := range inv.wlQueue {
+		t.Number = i + 1
+	}
+}
+
+func (inv *JourneyInventory) fitsGeneralBerth(m uint64) bool {
+	for i, b := range inv.berths {
+		if b.Quota == General &amp;&amp; inv.occupied[i]&amp;m == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (inv *JourneyInventory) fitsRacHalf(m uint64) bool {
+	for _, halves := range inv.racOccupied {
+		for _, h := range halves {
+			if h&amp;m == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// CheckInvariants (test hook) rebuilds the masks from the tickets, checks nothing is sold twice
+// and no waiting passenger fits a free place.
+func (inv *JourneyInventory) CheckInvariants() error {
+	inv.mu.Lock()
+	defer inv.mu.Unlock()
+	cnf := make([]uint64, len(inv.berths))
+	rac := make([][2]uint64, len(inv.racBerths))
+	racCount, wlCount := 0, 0
+	for b := range inv.bookings {
+		for _, t := range b.Tickets {
+			switch t.Status {
+			case CNF:
+				i := indexOf(inv.berths, t.Berth)
+				if cnf[i]&amp;b.Mask() != 0 {
+					return fmt.Errorf("berth %d sold twice", t.Berth.No)
+				}
+				cnf[i] |= b.Mask()
+			case RAC:
+				i := indexOf(inv.racBerths, t.Berth)
+				if rac[i][t.RacSlot]&amp;b.Mask() != 0 {
+					return fmt.Errorf("RAC half sold twice")
+				}
+				rac[i][t.RacSlot] |= b.Mask()
+				racCount++
+			case WL:
+				wlCount++
+			}
+		}
+	}
+	for i := range cnf {
+		if cnf[i] != inv.occupied[i] {
+			return fmt.Errorf("mask drift on berth %d", i)
+		}
+	}
+	for i := range rac {
+		if rac[i] != inv.racOccupied[i] {
+			return fmt.Errorf("RAC mask drift")
+		}
+	}
+	if racCount != len(inv.racQueue) || wlCount != len(inv.wlQueue) {
+		return fmt.Errorf("queue drift")
+	}
+	if wlCount &gt; inv.cls.WaitlistLimit {
+		return fmt.Errorf("waitlist over limit")
+	}
+	for _, t := range inv.racQueue {
+		if inv.fitsGeneralBerth(t.Booking.Mask()) {
+			return fmt.Errorf("missed RAC promotion")
+		}
+	}
+	for _, t := range inv.wlQueue {
+		m := t.Booking.Mask()
+		if inv.fitsGeneralBerth(m) || inv.fitsRacHalf(m) {
+			return fmt.Errorf("missed WL promotion")
+		}
+	}
+	return nil
+}
+
+func indexOf(list []*Berth, b *Berth) int {
+	for i, x := range list {
+		if x == b {
+			return i
+		}
+	}
+	return -1
+}
+
+func without(q []*PassengerTicket, t *PassengerTicket) []*PassengerTicket {
+	out := q[:0]
+	for _, x := range q {
+		if x != t {
+			out = append(out, x)
+		}
+	}
+	return out
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p><b>main.cpp</b>, part 3 of 5.</p>
+<pre><code class="language-cpp">// ================= Inventory =================
+
+// Seats of one class of one train on one date. Each berth keeps a bitmask of sold segments.
+// One mutex guards everything; different journeys never block each other.
+// Note: std::mutex is not first-come-first-served (Java's ReentrantLock(true) is).
+class JourneyInventory {
+public:
+    JourneyInventory(const TrainClass&amp; cls, const BerthPicker&amp; picker) : cls_(cls), picker_(picker) {
+        for (const Berth&amp; b : cls.berths) (b.racBerth ? racBerths_ : berths_).push_back(&amp;b);
+        occupied_.assign(berths_.size(), 0);
+        racOccupied_.assign(racBerths_.size() * 2, 0);   // berth i, half h -&gt; index i * 2 + h
+    }
+
+    // Places every passenger (CNF, else RAC, else WL) or none of them. Returns the events.
+    std::vector&lt;StatusEvent&gt; allocate(Booking&amp; b) {
+        LockGuard g(mu_);
+        bookings_.insert(&amp;b);
+        std::vector&lt;PassengerTicket*&gt; placed;
+        for (PassengerTicket&amp; t : b.tickets) {
+            if (tryConfirm(t, b.mask(), b.quota)) { placed.push_back(&amp;t); continue; }
+            if (b.quota == Quota::GENERAL &amp;&amp; tryRac(t, b.mask())) { racQueue_.push_back(&amp;t); placed.push_back(&amp;t); continue; }
+            if (b.quota == Quota::GENERAL &amp;&amp; (int)wlQueue_.size() &lt; cls_.waitlistLimit) {
+                t.status = Status::WL; wlQueue_.push_back(&amp;t); placed.push_back(&amp;t); continue;
+            }
+            for (PassengerTicket* p : placed) release(*p, b.mask());   // all or nothing
+            for (PassengerTicket&amp; p : b.tickets) p.status = Status::NONE;
+            bookings_.erase(&amp;b);
+            throw NoSeatsError(b.quota == Quota::TATKAL ? "REGRET: tatkal quota full" : "REGRET: waitlist full");
+        }
+        renumber();
+        std::vector&lt;StatusEvent&gt; events;
+        for (PassengerTicket&amp; t : b.tickets) events.push_back(StatusEvent{&amp;b, &amp;t, "NEW", t.describe()});
+        return events;
+    }
+
+    // Cancels every passenger of a booking, then promotes RAC and WL passengers into the gaps.
+    std::vector&lt;StatusEvent&gt; cancel(Booking&amp; b) {
+        LockGuard g(mu_);
+        std::vector&lt;StatusEvent&gt; events;
+        for (PassengerTicket&amp; t : b.tickets) {
+            if (t.status == Status::CANCELLED) continue;
+            std::string before = t.describe();
+            release(t, b.mask());
+            t.status = Status::CANCELLED;
+            events.push_back(StatusEvent{&amp;b, &amp;t, before, "CAN"});
+        }
+        promote(events);
+        return events;
+    }
+
+    Availability availability(int from, int to) const {
+        uint64_t need = Route::mask(from, to);
+        LockGuard g(mu_);
+        Availability a{0, 0, 0, (int)wlQueue_.size(), cls_.waitlistLimit};
+        for (size_t i = 0; i &lt; berths_.size(); ++i)
+            if (!(occupied_[i] &amp; need)) { if (berths_[i]-&gt;quota == Quota::TATKAL) a.tatkal++; else a.general++; }
+        for (uint64_t h : racOccupied_) if (!(h &amp; need)) a.racFree++;
+        return a;
+    }
+
+    // Test hook: rebuilds the masks from the tickets, checks nothing is sold twice and
+    // no waiting passenger fits a free place. Returns "" when all is well.
+    std::string checkInvariants() const {
+        LockGuard g(mu_);
+        std::vector&lt;uint64_t&gt; cnf(berths_.size(), 0), rac(racBerths_.size() * 2, 0);
+        size_t racCount = 0, wlCount = 0;
+        for (const Booking* b : bookings_)
+            for (const PassengerTicket&amp; t : b-&gt;tickets) {
+                if (t.status == Status::CNF) {
+                    int i = indexOf(berths_, t.berth);
+                    if (cnf[i] &amp; b-&gt;mask()) return "berth " + std::to_string(t.berth-&gt;no) + " sold twice";
+                    cnf[i] |= b-&gt;mask();
+                } else if (t.status == Status::RAC) {
+                    int i = indexOf(racBerths_, t.berth) * 2 + t.racSlot;
+                    if (rac[i] &amp; b-&gt;mask()) return "RAC half sold twice";
+                    rac[i] |= b-&gt;mask();
+                    racCount++;
+                } else if (t.status == Status::WL) wlCount++;
+            }
+        if (cnf != occupied_) return "mask drift";
+        if (rac != racOccupied_) return "RAC mask drift";
+        if (racCount != racQueue_.size() || wlCount != wlQueue_.size()) return "queue drift";
+        if ((int)wlCount &gt; cls_.waitlistLimit) return "waitlist over limit";
+        for (const PassengerTicket* t : racQueue_) if (fitsGeneralBerth(t-&gt;booking-&gt;mask())) return "missed RAC promotion";
+        for (const PassengerTicket* t : wlQueue_) {
+            uint64_t m = t-&gt;booking-&gt;mask();
+            if (fitsGeneralBerth(m) || fitsRacHalf(m)) return "missed WL promotion";
+        }
+        return "";
+    }
+
+private:
+    // ---- the methods below run with the lock already held ----
+
+    bool tryConfirm(PassengerTicket&amp; t, uint64_t need, Quota quota) {
+        std::vector&lt;Candidate&gt; free;
+        for (size_t i = 0; i &lt; berths_.size(); ++i)
+            if (berths_[i]-&gt;quota == quota &amp;&amp; !(occupied_[i] &amp; need)) free.push_back(Candidate{berths_[i], occupied_[i]});
+        int k = picker_.pick(free, t.passenger.preference);
+        if (k &lt; 0) return false;
+        occupied_[indexOf(berths_, free[k].berth)] |= need;
+        t.status = Status::CNF; t.berth = free[k].berth; t.racSlot = -1;
+        return true;
+    }
+
+    bool tryRac(PassengerTicket&amp; t, uint64_t need) {
+        for (size_t i = 0; i &lt; racOccupied_.size(); ++i)
+            if (!(racOccupied_[i] &amp; need)) {
+                racOccupied_[i] |= need;
+                t.status = Status::RAC; t.berth = racBerths_[i / 2]; t.racSlot = (int)(i % 2);
+                return true;
+            }
+        return false;
+    }
+
+    void release(PassengerTicket&amp; t, uint64_t mask) {
+        if (t.status == Status::CNF) occupied_[indexOf(berths_, t.berth)] &amp;= ~mask;
+        else if (t.status == Status::RAC) {
+            racOccupied_[indexOf(racBerths_, t.berth) * 2 + t.racSlot] &amp;= ~mask;
+            erase(racQueue_, &amp;t);
+        } else if (t.status == Status::WL) erase(wlQueue_, &amp;t);
+    }
+
+    // RAC -&gt; CNF first, then WL -&gt; CNF or RAC, each queue in booking order. A passenger whose
+    // segments do not fit is skipped, so a later one with a shorter trip may move ahead.
+    void promote(std::vector&lt;StatusEvent&gt;&amp; events) {
+        std::vector&lt;StatusEvent&gt; moved;
+        std::vector&lt;PassengerTicket*&gt; racCopy = racQueue_;
+        for (PassengerTicket* t : racCopy) {
+            uint64_t m = t-&gt;booking-&gt;mask();
+            std::string before = t-&gt;describe();
+            int half = indexOf(racBerths_, t-&gt;berth) * 2 + t-&gt;racSlot;
+            if (tryConfirm(*t, m, Quota::GENERAL)) {
+                racOccupied_[half] &amp;= ~m;
+                erase(racQueue_, t);
+                moved.push_back(StatusEvent{t-&gt;booking, t, before, ""});
+            }
+        }
+        std::vector&lt;PassengerTicket*&gt; wlCopy = wlQueue_;
+        for (PassengerTicket* t : wlCopy) {
+            uint64_t m = t-&gt;booking-&gt;mask();
+            std::string before = t-&gt;describe();
+            bool ok = tryConfirm(*t, m, Quota::GENERAL);
+            if (!ok &amp;&amp; tryRac(*t, m)) { racQueue_.push_back(t); ok = true; }
+            if (ok) {
+                erase(wlQueue_, t);
+                moved.push_back(StatusEvent{t-&gt;booking, t, before, ""});
+            }
+        }
+        renumber();
+        for (StatusEvent&amp; e : moved) {   // the "after" text is known only once numbers are final
+            e.after = e.ticket-&gt;describe();
+            events.push_back(e);
+        }
+    }
+
+    void renumber() {
+        for (size_t i = 0; i &lt; racQueue_.size(); ++i) racQueue_[i]-&gt;number = (int)i + 1;
+        for (size_t i = 0; i &lt; wlQueue_.size(); ++i) wlQueue_[i]-&gt;number = (int)i + 1;
+    }
+
+    bool fitsGeneralBerth(uint64_t m) const {
+        for (size_t i = 0; i &lt; berths_.size(); ++i)
+            if (berths_[i]-&gt;quota == Quota::GENERAL &amp;&amp; !(occupied_[i] &amp; m)) return true;
+        return false;
+    }
+    bool fitsRacHalf(uint64_t m) const {
+        for (uint64_t h : racOccupied_) if (!(h &amp; m)) return true;
+        return false;
+    }
+    static int indexOf(const std::vector&lt;const Berth*&gt;&amp; list, const Berth* b) {
+        for (size_t i = 0; i &lt; list.size(); ++i) if (list[i] == b) return (int)i;
+        return -1;
+    }
+    static void erase(std::vector&lt;PassengerTicket*&gt;&amp; q, PassengerTicket* t) {
+        q.erase(std::remove(q.begin(), q.end(), t), q.end());
+    }
+
+    const TrainClass&amp; cls_;
+    const BerthPicker&amp; picker_;
+    mutable Mutex mu_;                      // one lock per journey inventory
+    std::vector&lt;const Berth*&gt; berths_;      // sold whole (CNF)
+    std::vector&lt;uint64_t&gt; occupied_;        // per berth: sold segments
+    std::vector&lt;const Berth*&gt; racBerths_;   // side-lowers sold as two RAC halves
+    std::vector&lt;uint64_t&gt; racOccupied_;     // per RAC berth, per half: sold segments
+    std::vector&lt;PassengerTicket*&gt; racQueue_, wlQueue_;
+    std::set&lt;const Booking*&gt; bookings_;
+};</code></pre>
+    </div>
+  </div>
+  

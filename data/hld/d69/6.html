@@ -1,0 +1,553 @@
+
+        <h2>Deep dives</h2>
+
+        <h3>1. Push, watch or long-poll?</h3>
+        <p>Everyday example: you are waiting for a parcel. You can phone the shop every hour ("is it here?": <b>polling</b>), or phone once and stay on the line until they say "yes, now" (<b>long-polling</b>), or give them your number so they call you (<b>push</b>). Each has a cost.</p>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>Model</th><th>How</th><th>Good</th><th>Bad</th></tr></thead>
+          <tbody>
+            <tr><td><b>Periodic poll</b></td><td>Every 30 s: "give me config X"</td><td>Simplest; servers keep no state; works through any proxy</td><td>Up to 30 s late; many wasted requests; full download each time unless you send an ETag (a version tag the server can compare)</td></tr>
+            <tr><td><b>Long-poll</b></td><td>"Anything newer than v41?"; the server holds it up to 60 s</td><td>Almost instant; plain HTTP; the client says what it has, so nothing is lost</td><td>One open connection per client; reconnect storms need jitter</td></tr>
+            <tr><td><b>Server push</b> (<a href="{{BASE}}interview/glossary#grpc">gRPC</a> stream / <a href="{{BASE}}interview/glossary#sse">SSE</a> / <a href="{{BASE}}interview/glossary#websocket">WebSocket</a>)</td><td>One long-lived connection; the server sends changes</td><td>Fastest; efficient</td><td>The server must remember each stream; after a disconnect you still need a revision to resume</td></tr>
+            <tr><td><b>Watch etcd/ZooKeeper directly</b></td><td>The client SDK watches the consensus store</td><td>No extra layer; changes arrive in order</td><td>Does not scale to a million clients: every client adds load on the store's leader</td></tr>
+          </tbody>
+        </table></div>
+        <p>gRPC is a fast way for programs to call each other over one long-lived connection. SSE (server-sent events) lets a server keep sending messages to a browser over one HTTP response. WebSocket is a two-way connection that stays open.</p>
+        <p><b>My pick:</b> long-poll (or a gRPC stream) to a <b>distributor layer</b>, and the client always says which version it has. This makes delivery <b>level-triggered</b>: the client states its level ("I have v41"), so if one message is lost, the next request still gets v42. An <b>edge-triggered</b> design only sends "a change happened" messages, and a lost one is lost forever. Only the distributors watch the store.</p>
+        <div class="callout warn"><p><b>Watch traps you should name.</b> Classic ZooKeeper watches fire only once: after firing, the client must read again and register again, and changes in between show up only as the latest value (persistent watches came in version 3.6). etcd watches can restart from a revision, but if that revision was <a href="{{BASE}}interview/glossary#compaction">compacted</a> away (old history deleted to save space), the watch fails and the client must read a full fresh copy. Both are fine for a few thousand watchers, not a million.</p></div>
+
+        <h3>2. The client SDK: cache, last-known-good, never block</h3>
+        <p>Everyday example: your phone's contacts list. You do not call the phone company every time you open a contact; the list is on the phone. It syncs in the background. If sync fails, you still see yesterday's contacts. The SDK works the same way, and it matters more than the server. Its rules:</p>
+        <ol class="steps">
+          <li><strong>Reads are local.</strong> <code>config.get("timeout_ms")</code> reads a snapshot in memory that never changes. No network call on the request path.</li>
+          <li><strong>Startup order:</strong> try the service first; if that fails, load last-known-good from the local disk; if there is none, use defaults built into the program and raise an alert. Never refuse to start because the config service is down. (Exception: a config marked "must be fresh", such as an emergency off switch for a security problem.)</li>
+          <li><strong>Check before swapping.</strong> Checksum, format, and the team's own rules. If v42 fails, keep v41, report "rejected v42", and let the rollout controller see it.</li>
+          <li><strong>Swap in one step</strong> (atomic): replace the whole snapshot with one reference change, so a request never sees half of v41 and half of v42.</li>
+          <li><strong>Reconnect with jitter and backoff.</strong> <a href="{{BASE}}interview/glossary#backoff">Exponential backoff</a> means waiting longer after each failure (1 s, 2 s, 4 s ... up to 60 s). Jitter adds a random part so a million clients do not retry together.</li>
+          <li><strong>Report the applied version</strong> (in metrics or a heartbeat message), so the control plane can see rollout progress and machines left behind.</li>
+        </ol>
+        <p>This is a good "implement a small component" question. One Microsoft L61/L62 round asked for one right after the HLD (<a href="https://leetcode.com/discuss/post/8477383/" target="_blank" rel="noopener">post</a>). Below is a small, runnable version. To stay short and library-free in all three languages, the config is plain <code>key=value</code> lines, and the checksum is FNV-1a (a tiny hash function; a real system would use SHA-256). The demo feeds the client six answers a distributor could send.</p>
+        <div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+
+public class ConfigDemo {
+    // One answer from the distributor (null means "304: nothing newer").
+    record Update(long version, String text, long checksum) {}
+
+    // A snapshot is never changed after it is made.
+    record Snapshot(long version, Map&lt;String, String&gt; values) {}
+
+    // FNV-1a: a tiny checksum, so the demo needs no library.
+    // A real system would use SHA-256.
+    static long checksum(String s) {
+        long h = 2166136261L;
+        for (byte b : s.getBytes(StandardCharsets.UTF_8)) {
+            h ^= (b &amp; 0xff);
+            h = (h * 16777619L) &amp; 0xffffffffL;
+        }
+        return h;
+    }
+
+    // "timeout_ms=800\nmax_retries=2" -&gt; map. Returns null if a line is bad.
+    static Map&lt;String, String&gt; parse(String text) {
+        Map&lt;String, String&gt; m = new TreeMap&lt;&gt;();
+        for (String line : text.split("\n")) {
+            int eq = line.indexOf('=');
+            if (eq &lt;= 0) return null;
+            m.put(line.substring(0, eq), line.substring(eq + 1));
+        }
+        return m;
+    }
+
+    // The owning team's rule: timeout_ms must be 50..5000.
+    static boolean valid(Map&lt;String, String&gt; m) {
+        try {
+            int t = Integer.parseInt(m.getOrDefault("timeout_ms", ""));
+            return t &gt;= 50 &amp;&amp; t &lt;= 5000;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    static class ConfigClient {
+        private volatile Snapshot snap;   // swapped in one step
+        private final Path lkgFile;       // last-known-good on disk
+        private double backoff = 1;       // seconds to wait after a problem
+        double nextWait = 0;              // wait before the next poll (s)
+
+        ConfigClient(Path lkgFile, Map&lt;String, String&gt; defaults) {
+            this.lkgFile = lkgFile;
+            this.snap = new Snapshot(0, defaults);
+            loadLkg();
+        }
+
+        // Request path: no network, no lock.
+        String get(String name) { return snap.values().get(name); }
+        long version() { return snap.version(); }
+
+        private void loadLkg() {
+            try {
+                String[] parts = Files.readString(lkgFile).split("\n", 2);
+                Map&lt;String, String&gt; m = parse(parts[1]);
+                if (m != null) snap = new Snapshot(Long.parseLong(parts[0]), m);
+            } catch (IOException | RuntimeException e) {
+                // no file or a broken file: keep the built-in defaults
+            }
+        }
+
+        // Check an update; returns "applied" or why it was refused.
+        String apply(Update u) {
+            if (checksum(u.text()) != u.checksum()) return "rejected: corrupt";
+            if (u.version() &lt;= snap.version()) return "rejected: stale";
+            Map&lt;String, String&gt; m = parse(u.text());
+            if (m == null || !valid(m)) return "rejected: invalid";
+            snap = new Snapshot(u.version(), m);         // atomic swap
+            try {                                        // save LKG: temp file, then rename
+                Path tmp = Paths.get(lkgFile + ".tmp");
+                Files.writeString(tmp, u.version() + "\n" + u.text());
+                Files.move(tmp, lkgFile, StandardCopyOption.REPLACE_EXISTING,
+                           StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException e) {
+                // memory is already updated; try saving again next time
+            }
+            return "applied";
+        }
+
+        // Handle one long-poll answer (null = 304). Sets nextWait:
+        // 0 = poll again at once, else back off 1, 2, 4 ... 60 s.
+        // (A real loop multiplies the wait by a random 0.5..1.5: jitter.)
+        String handle(Update u) {
+            String r = (u == null) ? "nothing new" : apply(u);
+            if (u == null || r.equals("applied")) {
+                backoff = 1;
+                nextWait = 0;
+            } else {
+                nextWait = backoff;
+                backoff = Math.min(backoff * 2, 60);
+            }
+            return r;
+        }
+    }
+
+    static Update make(long v, String text) { return new Update(v, text, checksum(text)); }
+
+    public static void main(String[] args) throws IOException {
+        Path lkg = Paths.get("lkg-java.txt");
+        Files.deleteIfExists(lkg);
+        ConfigClient c = new ConfigClient(lkg, Map.of("timeout_ms", "1000"));
+        System.out.println("start: v" + c.version() + " timeout_ms=" + c.get("timeout_ms"));
+
+        Update bad = new Update(43, "timeout_ms=700", 12345);   // wrong checksum
+        Update[] answers = {
+            make(42, "timeout_ms=800\nmax_retries=2"),
+            null,                                               // 304
+            make(41, "timeout_ms=600"),                         // lagging distributor
+            bad,
+            make(44, "timeout_ms=80000"),                       // fails the rule
+            make(45, "timeout_ms=900\nmax_retries=3"),
+        };
+        for (Update u : answers) {
+            String what = (u == null) ? "304" : "v" + u.version();
+            String r = c.handle(u);
+            System.out.printf("%-4s -&gt; %-18s now v%d timeout_ms=%s, wait %.0f s%n",
+                    what, r, c.version(), c.get("timeout_ms"), c.nextWait);
+        }
+        ConfigClient restarted = new ConfigClient(lkg, Map.of("timeout_ms", "1000"));
+        System.out.println("restart from LKG: v" + restarted.version()
+                + " timeout_ms=" + restarted.get("timeout_ms"));
+        Files.deleteIfExists(lkg);
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"sync/atomic"
+)
+
+// Update is one answer from the distributor (nil means "304: nothing newer").
+type Update struct {
+	Version  int64
+	Text     string
+	Checksum uint32
+}
+
+// Snapshot is never changed after it is made.
+type Snapshot struct {
+	Version int64
+	Values  map[string]string
+}
+
+// Checksum is FNV-1a: tiny, so the demo needs no library.
+// A real system would use SHA-256.
+func Checksum(s string) uint32 {
+	h := uint32(2166136261)
+	for i := 0; i &lt; len(s); i++ {
+		h ^= uint32(s[i])
+		h *= 16777619
+	}
+	return h
+}
+
+// Parse turns "timeout_ms=800\nmax_retries=2" into a map (nil if a line is bad).
+func Parse(text string) map[string]string {
+	m := map[string]string{}
+	for _, line := range strings.Split(text, "\n") {
+		eq := strings.Index(line, "=")
+		if eq &lt;= 0 {
+			return nil
+		}
+		m[line[:eq]] = line[eq+1:]
+	}
+	return m
+}
+
+// Valid is the owning team's rule: timeout_ms must be 50..5000.
+func Valid(m map[string]string) bool {
+	t, err := strconv.Atoi(m["timeout_ms"])
+	return err == nil &amp;&amp; t &gt;= 50 &amp;&amp; t &lt;= 5000
+}
+
+type ConfigClient struct {
+	snap     atomic.Pointer[Snapshot] // swapped in one step
+	lkgFile  string                   // last-known-good on disk
+	backoff  float64                  // seconds to wait after a problem
+	NextWait float64                  // wait before the next poll (s)
+}
+
+func NewConfigClient(lkgFile string, defaults map[string]string) *ConfigClient {
+	c := &amp;ConfigClient{lkgFile: lkgFile, backoff: 1}
+	c.snap.Store(&amp;Snapshot{0, defaults})
+	c.loadLkg()
+	return c
+}
+
+// Get is the request path: no network, no lock.
+func (c *ConfigClient) Get(name string) string { return c.snap.Load().Values[name] }
+func (c *ConfigClient) Version() int64         { return c.snap.Load().Version }
+
+func (c *ConfigClient) loadLkg() {
+	data, err := os.ReadFile(c.lkgFile)
+	if err != nil {
+		return // no file: keep the built-in defaults
+	}
+	parts := strings.SplitN(string(data), "\n", 2)
+	if len(parts) != 2 {
+		return
+	}
+	v, err := strconv.ParseInt(parts[0], 10, 64)
+	if m := Parse(parts[1]); err == nil &amp;&amp; m != nil {
+		c.snap.Store(&amp;Snapshot{v, m})
+	}
+}
+
+// Apply checks an update; returns "applied" or why it was refused.
+func (c *ConfigClient) Apply(u *Update) string {
+	if Checksum(u.Text) != u.Checksum {
+		return "rejected: corrupt"
+	}
+	if u.Version &lt;= c.Version() {
+		return "rejected: stale"
+	}
+	m := Parse(u.Text)
+	if m == nil || !Valid(m) {
+		return "rejected: invalid"
+	}
+	c.snap.Store(&amp;Snapshot{u.Version, m}) // atomic swap
+	tmp := c.lkgFile + ".tmp"             // save LKG: temp file, then rename
+	if os.WriteFile(tmp, []byte(fmt.Sprintf("%d\n%s", u.Version, u.Text)), 0o644) == nil {
+		os.Rename(tmp, c.lkgFile)
+	}
+	return "applied"
+}
+
+// Handle takes one long-poll answer (nil = 304) and sets NextWait:
+// 0 = poll again at once, else back off 1, 2, 4 ... 60 s.
+// (A real loop multiplies the wait by a random 0.5..1.5: jitter.)
+func (c *ConfigClient) Handle(u *Update) string {
+	r := "nothing new"
+	if u != nil {
+		r = c.Apply(u)
+	}
+	if u == nil || r == "applied" {
+		c.backoff, c.NextWait = 1, 0
+	} else {
+		c.NextWait = c.backoff
+		c.backoff = min(c.backoff*2, 60)
+	}
+	return r
+}
+
+// newUpdate builds a correct update (checksum filled in).
+func newUpdate(v int64, text string) *Update { return &amp;Update{v, text, Checksum(text)} }
+
+func main() {
+	lkg := "lkg-go.txt"
+	os.Remove(lkg)
+	c := NewConfigClient(lkg, map[string]string{"timeout_ms": "1000"})
+	fmt.Printf("start: v%d timeout_ms=%s\n", c.Version(), c.Get("timeout_ms"))
+
+	answers := []*Update{
+		newUpdate(42, "timeout_ms=800\nmax_retries=2"),
+		nil,                               // 304
+		newUpdate(41, "timeout_ms=600"),   // lagging distributor
+		{43, "timeout_ms=700", 12345},     // wrong checksum
+		newUpdate(44, "timeout_ms=80000"), // fails the rule
+		newUpdate(45, "timeout_ms=900\nmax_retries=3"),
+	}
+	for _, u := range answers {
+		what := "304"
+		if u != nil {
+			what = fmt.Sprintf("v%d", u.Version)
+		}
+		r := c.Handle(u)
+		fmt.Printf("%-4s -&gt; %-18s now v%d timeout_ms=%s, wait %.0f s\n",
+			what, r, c.Version(), c.Get("timeout_ms"), c.NextWait)
+	}
+	restarted := NewConfigClient(lkg, map[string]string{"timeout_ms": "1000"})
+	fmt.Printf("restart from LKG: v%d timeout_ms=%s\n", restarted.Version(), restarted.Get("timeout_ms"))
+	os.Remove(lkg)
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Build: g++ -std=c++14 config_client.cpp
+#include &lt;algorithm&gt;
+#include &lt;cstdint&gt;
+#include &lt;cstdio&gt;
+#include &lt;fstream&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;sstream&gt;
+#include &lt;string&gt;
+
+typedef std::map&lt;std::string, std::string&gt; Values;
+
+// One answer from the distributor (has == false means "304: nothing newer").
+struct Update {
+    bool has;
+    long long version;
+    std::string text;
+    uint32_t checksum;
+};
+
+// A snapshot is never changed after it is made.
+struct Snapshot {
+    long long version;
+    Values values;
+};
+
+// FNV-1a: a tiny checksum, so the demo needs no library.
+// A real system would use SHA-256.
+uint32_t checksum(const std::string&amp; s) {
+    uint32_t h = 2166136261u;
+    for (unsigned char ch : s) {
+        h ^= ch;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+// "timeout_ms=800\nmax_retries=2" -&gt; map. Returns false if a line is bad.
+bool parse(const std::string&amp; text, Values&amp; out) {
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) {
+        size_t eq = line.find('=');
+        if (eq == std::string::npos || eq == 0) return false;
+        out[line.substr(0, eq)] = line.substr(eq + 1);
+    }
+    return true;
+}
+
+// The owning team's rule: timeout_ms must be 50..5000.
+bool valid(const Values&amp; m) {
+    auto it = m.find("timeout_ms");
+    if (it == m.end()) return false;
+    try {
+        size_t used = 0;
+        int t = std::stoi(it-&gt;second, &amp;used);
+        return used == it-&gt;second.size() &amp;&amp; t &gt;= 50 &amp;&amp; t &lt;= 5000;
+    } catch (...) {
+        return false;
+    }
+}
+
+class ConfigClient {
+    // Swapped in one step. With threads, read and write it with
+    // std::atomic_load / std::atomic_store (C++11) so readers never block.
+    std::shared_ptr&lt;const Snapshot&gt; snap;
+    std::string lkgFile;   // last-known-good on disk
+    double backoff = 1;    // seconds to wait after a problem
+
+    void loadLkg() {
+        std::ifstream in(lkgFile);
+        std::string first, rest, line;
+        if (!std::getline(in, first)) return;   // no file: keep the defaults
+        bool firstLine = true;
+        while (std::getline(in, line)) {
+            if (!firstLine) rest += "\n";
+            rest += line;
+            firstLine = false;
+        }
+        Values m;
+        try {
+            long long v = std::stoll(first);
+            if (parse(rest, m)) snap = std::make_shared&lt;const Snapshot&gt;(Snapshot{v, m});
+        } catch (...) {
+            // broken file: keep the defaults
+        }
+    }
+
+public:
+    double nextWait = 0;   // wait before the next poll (s)
+
+    ConfigClient(const std::string&amp; file, const Values&amp; defaults) : lkgFile(file) {
+        snap = std::make_shared&lt;const Snapshot&gt;(Snapshot{0, defaults});
+        loadLkg();
+    }
+
+    // Request path: no network, no lock.
+    std::string get(const std::string&amp; name) const {
+        auto it = snap-&gt;values.find(name);
+        return it == snap-&gt;values.end() ? "" : it-&gt;second;
+    }
+    long long version() const { return snap-&gt;version; }
+
+    // Check an update; returns "applied" or why it was refused.
+    std::string apply(const Update&amp; u) {
+        if (checksum(u.text) != u.checksum) return "rejected: corrupt";
+        if (u.version &lt;= snap-&gt;version) return "rejected: stale";
+        Values m;
+        if (!parse(u.text, m) || !valid(m)) return "rejected: invalid";
+        snap = std::make_shared&lt;const Snapshot&gt;(Snapshot{u.version, m});  // atomic swap
+        std::string tmp = lkgFile + ".tmp";      // save LKG: temp file, then rename
+        {
+            std::ofstream out(tmp);
+            out &lt;&lt; u.version &lt;&lt; "\n" &lt;&lt; u.text;
+        }
+        std::remove(lkgFile.c_str());            // Windows rename will not overwrite
+        std::rename(tmp.c_str(), lkgFile.c_str());
+        return "applied";
+    }
+
+    // Handle one long-poll answer and set nextWait:
+    // 0 = poll again at once, else back off 1, 2, 4 ... 60 s.
+    // (A real loop multiplies the wait by a random 0.5..1.5: jitter.)
+    std::string handle(const Update&amp; u) {
+        std::string r = u.has ? apply(u) : "nothing new";
+        if (!u.has || r == "applied") {
+            backoff = 1;
+            nextWait = 0;
+        } else {
+            nextWait = backoff;
+            backoff = std::min(backoff * 2, 60.0);
+        }
+        return r;
+    }
+};
+
+// Builds a correct update (checksum filled in).
+Update make(long long v, const std::string&amp; text) { return Update{true, v, text, checksum(text)}; }
+
+int main() {
+    const std::string lkg = "lkg-cpp.txt";
+    std::remove(lkg.c_str());
+    ConfigClient c(lkg, Values{{"timeout_ms", "1000"}});
+    std::printf("start: v%s timeout_ms=%s\n", std::to_string(c.version()).c_str(),
+                c.get("timeout_ms").c_str());
+
+    Update answers[] = {
+        make(42, "timeout_ms=800\nmax_retries=2"),
+        Update{false, 0, "", 0},                 // 304
+        make(41, "timeout_ms=600"),              // lagging distributor
+        Update{true, 43, "timeout_ms=700", 12345},  // wrong checksum
+        make(44, "timeout_ms=80000"),            // fails the rule
+        make(45, "timeout_ms=900\nmax_retries=3"),
+    };
+    for (const Update&amp; u : answers) {
+        std::string what = u.has ? "v" + std::to_string(u.version) : "304";
+        std::string r = c.handle(u);
+        std::printf("%-4s -&gt; %-18s now v%s timeout_ms=%s, wait %.0f s\n",
+                    what.c_str(), r.c_str(), std::to_string(c.version()).c_str(),
+                    c.get("timeout_ms").c_str(), c.nextWait);
+    }
+    ConfigClient restarted(lkg, Values{{"timeout_ms", "1000"}});
+    std::printf("restart from LKG: v%s timeout_ms=%s\n",
+                std::to_string(restarted.version()).c_str(), restarted.get("timeout_ms").c_str());
+    std::remove(lkg.c_str());
+}</code></pre>
+  </div>
+</div>
+        <p>Output (the same from all three):</p>
+        <pre><code class="language-text">start: v0 timeout_ms=1000
+v42  -&gt; applied            now v42 timeout_ms=800, wait 0 s
+304  -&gt; nothing new        now v42 timeout_ms=800, wait 0 s
+v41  -&gt; rejected: stale    now v42 timeout_ms=800, wait 1 s
+v43  -&gt; rejected: corrupt  now v42 timeout_ms=800, wait 2 s
+v44  -&gt; rejected: invalid  now v42 timeout_ms=800, wait 4 s
+v45  -&gt; applied            now v45 timeout_ms=900, wait 0 s
+restart from LKG: v45 timeout_ms=900</code></pre>
+        <ul>
+          <li><b>The snapshot</b> is never changed. A new one replaces it in one step: <code>volatile</code> in Java, <code>atomic.Pointer</code> in Go, a <code>shared_ptr</code> in C++. Readers never take a lock.</li>
+          <li><b><code>apply</code></b> checks in a fixed order: checksum (broken download), version (never go backwards, for example from a distributor that is behind), then the team rule (<code>timeout_ms</code> must be 50-5,000). Only then does it swap.</li>
+          <li><b>Last-known-good</b> is written to a temporary file and then renamed over the real file, so a crash in the middle never leaves a half-written file.</li>
+          <li><b><code>handle</code></b> is one step of the long-poll loop. A 304 or a good update means "poll again now"; a rejected update means "wait 1 s, then 2 s, then 4 s ...". A background thread calls the poll in a loop, sleeping for that wait times a random 0.5-1.5 (jitter).</li>
+          <li>The last line shows a restart: the new client has no network, but it starts on v45 from the file.</li>
+        </ul>
+
+        <h3>3. Staged rollout and automatic rollback</h3>
+        <p>Everyday example: a cook trying a new recipe gives one small plate to a few regular customers, waits to see their faces, and only then puts it on the menu. If they frown, the old recipe stays. Config changes deserve the same care as code changes.</p>
+        <p>AWS AppConfig (Amazon's managed config service) is a good public model. A <b>deployment strategy</b> has a growth rate (how much more each step), a step interval, and a <b>bake time</b>. During the bake time, even after reaching 100%, AppConfig keeps watching CloudWatch alarms (Amazon's monitoring alerts) and rolls back automatically if one fires. Its ready-made strategies include <code>AppConfig.Canary10Percent20Minutes</code> and <code>AppConfig.Linear20PercentEvery6Minutes</code>, and AWS says its fastest one is only for testing.</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 860 230" role="img" aria-label="Share of machines on v42 over time: canary 10%, wave 50%, 100% with bake time, and a rollback when an alarm fires">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <path class="arrow" d="M60 200 L840 200"/><text class="label small" x="800" y="220">time</text>
+            <path class="arrow" d="M60 200 L60 20"/><text class="label small start" x="68" y="30">% of machines on v42</text>
+            <path class="arrow ok" d="M60 190 L140 190 L140 170 L300 170 L300 120 L460 120 L460 40 L700 40"/>
+            <text class="label small" x="220" y="160">canary 10%</text>
+            <text class="label small" x="380" y="110">wave 2: 50%</text>
+            <text class="label small" x="580" y="32">100% + bake</text>
+            <path class="arrow bad dashed" d="M520 40 L520 190 L700 190"/>
+            <text class="label small bad start" x="530" y="150">alarm: back to v41</text>
+            <rect class="box queue" x="460" y="50" width="240" height="20"/>
+            <text class="label small" x="580" y="65">bake time (alarms watched)</text>
+            <circle class="packet ok" r="6"><animateMotion dur="5s" repeatCount="indefinite" path="M60 190 L140 190 L140 170 L300 170 L300 120 L460 120 L460 40 L520 40"/></circle>
+          </svg>
+          <figcaption>Each step waits while alarms are watched, and one alarm sends every machine back to the old version.</figcaption>
+        </figure>
+        <ul>
+          <li><b>Who is in the canary?</b> Pick machines by a stable <b>hash</b> (a function that turns an id into a fixed number): "instance id hash mod 100 &lt; 10" picks the same 10% every time. Include every region and every service that reads the config. For feature flags, hash the <i>user</i> id instead, so one user always sees the same thing.</li>
+          <li><b>What does "healthy" mean?</b> The service's own <a href="{{BASE}}interview/glossary#sla-slo">SLO</a> alarms (SLO = service level objective, a target like "99.9% of requests succeed"), such as error rate and latency (response time), plus config signals: SDK "rejected" reports and crashes right after applying. Compare canary with control (machines still on v41), not with yesterday.</li>
+          <li><b>Rollback is a forward move of the pointer to an old version</b>, saved as a new revision. Nothing is deleted or edited.</li>
+          <li><b>Emergency path:</b> a <b>kill switch</b> (a flag that turns a feature off) may skip the waves, with extra approval, because sometimes "turn it off everywhere now" is the safe action.</li>
+          <li><b>Mixed versions are normal.</b> During a rollout, some machines run v41 and some v42. Every change must be safe to run mixed. If two services must agree, change the reader first, or put both values in one config with a switch-over time.</li>
+        </ul>
+
+        <h3>4. Consistency: strong at write, eventual at read</h3>
+        <p>Everyday example: a bank passbook. Every deposit is written in one book in one order (strong). But the balance shown on your phone app may lag by a few seconds (eventual). Nobody minds, as long as the balance never jumps backwards.</p>
+        <ul>
+          <li><b>Writes</b> go through one linearizable path (the Raft <a href="{{BASE}}interview/glossary#leader">leader</a> or one primary database) with compare-and-set on the version. No lost edits, one total order of revisions. Two edits never mix.</li>
+          <li><b>Reads</b> come from distributor caches and client memory, so different machines can be a few seconds apart. That is fine because the system is built for mixed versions.</li>
+          <li><b>Monotonic reads per client</b> ("monotonic" = only moves forward): the client sends its version. A distributor that is behind (it has only v41) must not "downgrade" a client from v42 to v41. It holds the request until it catches up, or sends the client elsewhere.</li>
+          <li><b>Read-your-writes for the author:</b> the admin page reads from the store's leader (or waits for its revision), so the engineer sees v42 right after saving.</li>
+          <li><b>Multi-region:</b> one writer region (or one consensus group per region for configs that only apply to that region), with versions copied to other regions in the background, each with its own distributors. Global configs roll out region by region anyway, so the copy delay is hidden by the rollout plan.</li>
+        </ul>
+
+        <h3>5. Security, access control and audit</h3>
+        <p>Everyday example: a school office. Only the head teacher may change the timetable, a second teacher signs big changes, and the visitors' book records who came in and why.</p>
+        <ul>
+          <li><b><a href="{{BASE}}interview/glossary#rbac">RBAC</a></b> (role-based access control: rights given by role) per namespace and environment. The payments team can edit <code>payments/*</code>; prod needs a second approver. Each service can only read the configs it subscribes to. Clients prove who they are with <a href="{{BASE}}interview/glossary#mtls">mTLS</a> (mutual TLS: both sides show a certificate) or a workload identity issued by the platform.</li>
+          <li><b>Secrets are not configs.</b> Store a reference (<code>secret://payments/db-password</code>) and let the SDK fetch the real value from a secrets manager (Azure Key Vault, AWS Secrets Manager, HashiCorp Vault), which has its own audit and rotation (regular password change).</li>
+          <li><b>Audit</b> every write and every read of sensitive configs: who, what changed, why, which ticket, which deployment. Add-only, copied to write-once storage.</li>
+          <li><b>Validation as code:</b> rules live next to the config and run in CI (continuous integration: automatic checks on every change) and again at publish time. Facebook's Configerator compiles configs from code and runs validators before they can be committed.</li>
+        </ul>
+      

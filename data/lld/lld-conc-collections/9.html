@@ -1,0 +1,176 @@
+
+  <h2>Code review drill: a "thread-safe" rate limiter</h2>
+  <p>A <b>rate limiter</b> allows at most N requests per time window (here: 1,000 per minute per user). A <a href="https://leetcode.com/discuss/post/5847847/" target="_blank" rel="noopener">LeetCode Discuss post</a> asked the community to check a fixed-window rate limiter that mixed a thread-safe map, an atomic number and a "check, lock, check again" block. Interviewers like handing you code of this shape. Here is our own version of the pattern. Find the bugs before reading on.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// A "thread-safe" fixed-window rate limiter, as often posted for review. It has bugs.
+static final class BuggyLimiter {
+    static final class Window {
+        final AtomicInteger left = new AtomicInteger();
+        long start;                                  // a plain field, read without the lock
+    }
+    final ConcurrentHashMap&lt;String, Window&gt; windows = new ConcurrentHashMap&lt;&gt;();
+    final int limit;
+    final long windowMs;
+    BuggyLimiter(int limit, long windowMs) { this.limit = limit; this.windowMs = windowMs; }
+
+    boolean allow(String key) {
+        Window w = windows.computeIfAbsent(key, k -&gt; new Window());
+        long now = System.currentTimeMillis();
+        if (now - w.start &gt;= windowMs) {             // (a) read outside the lock
+            synchronized (w) {
+                if (now - w.start &gt;= windowMs) { w.start = now; w.left.set(limit); }
+            }
+        }
+        return w.left.getAndDecrement() &gt;= 0;        // (b) lets limit + 1 through
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// A "thread-safe" fixed-window rate limiter, as often posted for review. It has bugs.
+type buggyWindow struct {
+	mu    sync.Mutex
+	left  atomic.Int32
+	start int64 // a plain field, read without the lock (a data race: go run -race reports it)
+}
+
+type BuggyLimiter struct {
+	windows  *SafeMap[string, *buggyWindow]
+	limit    int32
+	windowMs int64
+}
+
+func (l *BuggyLimiter) Allow(key string) bool {
+	w := l.windows.ComputeIfAbsent(key, func() *buggyWindow { return &amp;buggyWindow{} })
+	now := time.Now().UnixMilli()
+	if now-w.start &gt;= l.windowMs { // (a) read outside the lock
+		w.mu.Lock()
+		if now-w.start &gt;= l.windowMs {
+			w.start = now
+			w.left.Store(l.limit)
+		}
+		w.mu.Unlock()
+	}
+	return w.left.Add(-1)+1 &gt;= 0 // (b) "old value &gt;= 0" lets limit + 1 through
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// A "thread-safe" fixed-window rate limiter, as often posted for review. It has bugs.
+struct BuggyWindow {
+    std::mutex mu;
+    std::atomic&lt;int&gt; left{0};
+    long long start = 0;          // a plain field, read without the lock (a data race)
+};
+class BuggyLimiter {
+public:
+    BuggyLimiter(int limit, long long window_ms) : limit_(limit), window_ms_(window_ms) {}
+    bool allow(const std::string&amp; key) {
+        std::shared_ptr&lt;BuggyWindow&gt; w = windows_.compute_if_absent(
+            key, [] { return std::make_shared&lt;BuggyWindow&gt;(); });
+        long long now = now_ms();
+        if (now - w-&gt;start &gt;= window_ms_) {              // (a) read outside the lock
+            std::lock_guard&lt;std::mutex&gt; lock(w-&gt;mu);
+            if (now - w-&gt;start &gt;= window_ms_) { w-&gt;start = now; w-&gt;left = limit_; }
+        }
+        return w-&gt;left.fetch_sub(1) &gt;= 0;                // (b) "old value &gt;= 0" lets limit + 1 through
+    }
+private:
+    SafeMap&lt;std::string, std::shared_ptr&lt;BuggyWindow&gt;&gt; windows_;
+    int limit_;
+    long long window_ms_;
+};</code></pre>
+  </div>
+</div>
+  <ol class="steps">
+    <li><strong>Off by one at (b).</strong> The counter starts at <code>limit</code>, and "old value &gt;= 0" passes for <code>limit</code>, <code>limit-1</code>, ..., <code>0</code>. That is <code>limit + 1</code> requests. Our demo, limit 1,000, let <b>1,001</b> through in all three languages.</li>
+    <li><strong>A data race at (a).</strong> <code>start</code> is a plain field read outside the lock while another thread may be writing it. In Java, without <code>volatile</code>, another thread may see an old value. In Go it is a data race that <code>go run -race</code> reports. In C++ a data race is <b>undefined behaviour</b>: the program may do anything.</li>
+    <li><strong>The two fields are not one unit.</strong> A thread can pass check (a) in the old window, get delayed, then take a slot after another thread reset the window. The old request spends the new window's budget.</li>
+    <li><strong>The counter drifts without limit.</strong> Rejected calls keep subtracting, so a flood of requests pushes <code>left</code> far below zero.</li>
+  </ol>
+  <p>The fix is the idea from this whole page: make the state <b>one value</b> and replace it in one atomic step for each key.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// The fix: the whole window is ONE value, replaced in one atomic step per key.
+static final class FixedLimiter {
+    record Window(long start, int used) {}           // immutable: never changed, only replaced
+    final ConcurrentHashMap&lt;String, Window&gt; windows = new ConcurrentHashMap&lt;&gt;();
+    final int limit;
+    final long windowMs;
+    FixedLimiter(int limit, long windowMs) { this.limit = limit; this.windowMs = windowMs; }
+
+    boolean allow(String key) {
+        long now = System.currentTimeMillis();
+        boolean[] ok = new boolean[1];
+        windows.compute(key, (k, w) -&gt; {             // runs while holding this key
+            if (w == null || now - w.start() &gt;= windowMs) w = new Window(now, 0);
+            ok[0] = w.used() &lt; limit;
+            return ok[0] ? new Window(w.start(), w.used() + 1) : w;
+        });
+        return ok[0];
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// The fix: the whole window is ONE value, read and replaced under one lock.
+type window struct {
+	start int64
+	used  int32
+}
+
+type FixedLimiter struct {
+	mu       sync.Mutex
+	windows  map[string]window
+	limit    int32
+	windowMs int64
+}
+
+func (l *FixedLimiter) Allow(key string) bool {
+	now := time.Now().UnixMilli()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	w, ok := l.windows[key]
+	if !ok || now-w.start &gt;= l.windowMs {
+		w = window{start: now} // a new window
+	}
+	if w.used &gt;= l.limit {
+		return false
+	}
+	w.used++
+	l.windows[key] = w
+	return true
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// The fix: the whole window is ONE value, read and replaced under one lock.
+struct Window {
+    long long start;
+    int used;
+};
+class FixedLimiter {
+public:
+    FixedLimiter(int limit, long long window_ms) : limit_(limit), window_ms_(window_ms) {}
+    bool allow(const std::string&amp; key) {
+        long long now = now_ms();
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+        auto it = windows_.find(key);
+        Window w = (it == windows_.end() || now - it-&gt;second.start &gt;= window_ms_)
+                       ? Window{now, 0}                  // a new window
+                       : it-&gt;second;
+        if (w.used &gt;= limit_) return false;
+        w.used++;
+        windows_[key] = w;
+        return true;
+    }
+private:
+    std::mutex mu_;
+    std::unordered_map&lt;std::string, Window&gt; windows_;
+    int limit_;
+    long long window_ms_;
+};</code></pre>
+  </div>
+</div>
+  <ul>
+    <li>Java keeps an immutable <code>record Window(start, used)</code> per key and replaces it inside <code>compute</code>, which is atomic for that key.</li>
+    <li>Go and C++ use one plain lock around a map of small window values. Simple, obviously correct, and fast enough for most services.</li>
+    <li>The fixed version let exactly 1,000 through under the same 800,000-call race. In an interview, say that a single lock is also correct, and pick CAS only when measurements show the lock is busy. More rate limiters (token bucket, sliding window) are in the <a href="{{BASE}}hld/d02">Distributed Rate Limiter</a> design.</li>
+  </ul>

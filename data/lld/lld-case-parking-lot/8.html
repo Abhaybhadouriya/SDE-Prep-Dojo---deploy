@@ -1,0 +1,606 @@
+
+  <h2>Full code</h2>
+  <p>Complete and runnable. These are the same files that sit in <code>lld-code/lld-case-parking-lot/</code>, and all three print the same 24 lines. Each language is split into four files the same way, shown in two parts below. Java needs no packages, so <code>javac *.java</code> just works; Go is one package (<code>go run .</code>); C++ has three headers and <code>main.cpp</code> (compile only <code>main.cpp</code>).</p>
+  <div class="callout tip"><p><b>Read in this order</b> (the files are long; this is the 10-minute path):</p><ol><li><code>main</code>: run it first and match the output to the car park picture at the top.</li><li><code>ParkingLot.park</code> and <code>unpark</code> (about 40 lines): the front desk and the heart of the design. Note how <code>park</code> first claims the plate, and undoes the claim if no spot is free.</li><li><code>Level.tryTake</code> and <code>release</code>: "find and take a spot" in one safe step.</li><li><code>NearestFirst</code> and <code>HourlyFee</code>: the two simplest strategies; then <code>BestFit</code> and <code>PeakHourFee</code>.</li><li>Skip on first read: the enums, value objects and error types at the top.</li></ol></div>
+  <div class="callout note">
+    <p><b>Language words you will meet in this code</b></p>
+    <ul>
+      <li><b>Java:</b> <code>record Vehicle(String plate, VehicleType type)</code> is a small data class; Java writes its constructor, getters, <code>equals</code> and <code>toString</code> for you. <code>Optional&lt;T&gt;</code> is "a value or nothing". <code>x -&gt; ...</code> is a <b>lambda</b>: a small function without a name. <code>final</code> means "set once, never changed". <code>volatile</code> makes a new value of a field visible to all threads at once.</li>
+      <li><b>Go:</b> a <b>struct</b> holds data, and methods are attached to it; there are no classes and no inheritance. A type satisfies an interface just by having its methods. Errors are normal return values (<code>ticket, err := lot.Park(...)</code>). A <b>goroutine</b> (<code>go func() {...}()</code>) is a very light thread. <code>defer</code> runs a line when the function ends (we use it to unlock).</li>
+      <li><b>C++:</b> an interface is a class whose methods are <code>virtual ... = 0</code>. <code>std::unique_ptr</code> owns an object and deletes it automatically; <code>std::shared_ptr</code> lets several places share one object. <code>std::lock_guard</code> locks a mutex and unlocks it automatically at the end of the block. <code>std::set</code> is a sorted set: <code>begin()</code> is the smallest element.</li>
+    </ul>
+  </div>
+
+  <h3>Part 1: the model and the rules</h3>
+  <p>The fixed words of the problem (enums), the small data objects, the error types, and the two kinds of rules (spot choice and pricing) with their factory.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p><b>Model.java</b> - enums, value objects, the vehicle factory, error types (exceptions).</p>
+<pre><code class="language-java">import java.time.LocalDateTime;
+import java.util.List;
+
+// ---------- enums: the fixed vocabulary of the problem ----------
+enum SpotSize { SMALL, MEDIUM, LARGE }
+
+enum VehicleType {
+    // which spot sizes a vehicle may use, smallest first
+    MOTORCYCLE(List.of(SpotSize.SMALL, SpotSize.MEDIUM, SpotSize.LARGE)),
+    CAR(List.of(SpotSize.MEDIUM, SpotSize.LARGE)),
+    TRUCK(List.of(SpotSize.LARGE));
+
+    private final List&lt;SpotSize&gt; fits;
+    VehicleType(List&lt;SpotSize&gt; fits) { this.fits = fits; }
+    List&lt;SpotSize&gt; fits() { return fits; }
+}
+
+// ---------- value objects (immutable) ----------
+record Vehicle(String plate, VehicleType type) {}
+
+record Ticket(String id, Vehicle vehicle, ParkingSpot spot, LocalDateTime entry) {}
+
+record Receipt(Ticket ticket, LocalDateTime exit, long minutes, long feeRupees) {}
+
+// ---------- Factory: turns raw input ("car", "ka01ab1234") into a valid Vehicle ----------
+final class VehicleFactory {
+    private VehicleFactory() {}
+
+    static Vehicle create(String type, String plate) {
+        if (plate == null || plate.isBlank()) throw new IllegalArgumentException("plate is required");
+        if (type == null) throw new IllegalArgumentException("vehicle type is required");
+        VehicleType t;
+        try {
+            t = VehicleType.valueOf(type.trim().toUpperCase());
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("unknown vehicle type: " + type);
+        }
+        return new Vehicle(plate.trim().toUpperCase(), t);
+    }
+}
+
+// ---------- a spot is identity + size; "free or taken" lives in Level's free sets ----------
+final class ParkingSpot implements Comparable&lt;ParkingSpot&gt; {
+    private final int level;
+    private final int number;
+    private final SpotSize size;
+
+    ParkingSpot(int level, int number, SpotSize size) {
+        this.level = level;
+        this.number = number;
+        this.size = size;
+    }
+
+    int level() { return level; }
+    int number() { return number; }
+    SpotSize size() { return size; }
+    String id() { return "L" + level + "-" + number; }
+
+    // lower number = nearer the entry gate of that level
+    @Override public int compareTo(ParkingSpot o) { return Integer.compare(number, o.number); }
+    @Override public String toString() { return id() + "(" + size + ")"; }
+}
+
+// ---------- domain exceptions: callers can tell "full" from "bad ticket" ----------
+class LotFullException extends RuntimeException {
+    LotFullException(String msg) { super(msg); }
+}
+
+class InvalidTicketException extends RuntimeException {
+    InvalidTicketException(String msg) { super(msg); }
+}</code></pre>
+      <p><b>Strategies.java</b> - the spot rules and pricing rules, the pricing factory, the listener interface.</p>
+<pre><code class="language-java">import java.time.Duration;
+import java.time.LocalDateTime;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+// ---------- Strategy 1: which spot does a vehicle get? ----------
+interface SpotAllocationStrategy {
+    String name();
+    Optional&lt;ParkingSpot&gt; allocate(List&lt;Level&gt; levels, Vehicle vehicle);
+}
+
+// lowest level first; inside a level, the smallest size that fits
+final class NearestFirstAllocation implements SpotAllocationStrategy {
+    public String name() { return "nearest-first"; }
+
+    public Optional&lt;ParkingSpot&gt; allocate(List&lt;Level&gt; levels, Vehicle v) {
+        for (Level level : levels)
+            for (SpotSize size : v.type().fits()) {
+                Optional&lt;ParkingSpot&gt; spot = level.tryTake(size);
+                if (spot.isPresent()) return spot;
+            }
+        return Optional.empty();
+    }
+}
+
+// smallest size that fits anywhere in the lot first, so big spots stay free for trucks
+final class BestFitAllocation implements SpotAllocationStrategy {
+    public String name() { return "best-fit"; }
+
+    public Optional&lt;ParkingSpot&gt; allocate(List&lt;Level&gt; levels, Vehicle v) {
+        for (SpotSize size : v.type().fits())
+            for (Level level : levels) {
+                Optional&lt;ParkingSpot&gt; spot = level.tryTake(size);
+                if (spot.isPresent()) return spot;
+            }
+        return Optional.empty();
+    }
+}
+
+// ---------- Strategy 2: how much does a stay cost? ----------
+interface FeeStrategy {
+    String name();
+    long fee(VehicleType type, LocalDateTime entry, LocalDateTime exit);
+
+    // every started hour is billed, minimum one hour
+    static long billableHours(LocalDateTime entry, LocalDateTime exit) {
+        long minutes = Duration.between(entry, exit).toMinutes();
+        return Math.max(1, (minutes + 59) / 60);
+    }
+}
+
+final class HourlyFee implements FeeStrategy {
+    private final Map&lt;VehicleType, Long&gt; ratePerHour;
+    HourlyFee(Map&lt;VehicleType, Long&gt; ratePerHour) { this.ratePerHour = Map.copyOf(ratePerHour); }
+
+    public String name() { return "hourly"; }
+
+    public long fee(VehicleType type, LocalDateTime entry, LocalDateTime exit) {
+        return FeeStrategy.billableHours(entry, exit) * ratePerHour.get(type);
+    }
+}
+
+// each billed hour that STARTS inside [peakStart, peakEnd) costs peakPercent% of the base rate
+final class PeakHourFee implements FeeStrategy {
+    private final Map&lt;VehicleType, Long&gt; ratePerHour;
+    private final int peakStartHour, peakEndHour, peakPercent;
+
+    PeakHourFee(Map&lt;VehicleType, Long&gt; ratePerHour, int peakStartHour, int peakEndHour, int peakPercent) {
+        this.ratePerHour = Map.copyOf(ratePerHour);
+        this.peakStartHour = peakStartHour;
+        this.peakEndHour = peakEndHour;
+        this.peakPercent = peakPercent;
+    }
+
+    public String name() { return "peak " + peakStartHour + "-" + peakEndHour + "h x" + peakPercent + "%"; }
+
+    public long fee(VehicleType type, LocalDateTime entry, LocalDateTime exit) {
+        long hours = FeeStrategy.billableHours(entry, exit);
+        long base = ratePerHour.get(type), total = 0;
+        for (long h = 0; h &lt; hours; h++) {
+            int hourOfDay = entry.plusHours(h).getHour();
+            boolean peak = hourOfDay &gt;= peakStartHour &amp;&amp; hourOfDay &lt; peakEndHour;
+            total += peak ? base * peakPercent / 100 : base;
+        }
+        return total;
+    }
+}
+
+// ---------- Factory: build a pricing strategy from a config string ----------
+final class FeeStrategyFactory {
+    private FeeStrategyFactory() {}
+
+    static FeeStrategy create(String name, Map&lt;VehicleType, Long&gt; rates) {
+        return switch (name.trim().toLowerCase()) {
+            case "hourly" -&gt; new HourlyFee(rates);
+            case "peak" -&gt; new PeakHourFee(rates, 17, 21, 150);
+            default -&gt; throw new IllegalArgumentException("unknown pricing: " + name);
+        };
+    }
+}
+
+// ---------- Observer: anyone who wants to hear about entries and exits ----------
+interface ParkingEventListener {
+    void onParked(Ticket ticket);
+    void onLeft(Receipt receipt);
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p><b>model.go</b> - enums (Go uses typed constants with <code>iota</code>, which counts 0, 1, 2), value objects, error values, the vehicle factory.</p>
+<pre><code class="language-go">// model.go: enums, value objects, errors and the vehicle factory.
+// Go has no classes: a struct holds the data, methods hang off the struct,
+// and an interface is a list of methods that any type can satisfy.
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// ---------- enums: the fixed vocabulary of the problem ----------
+type SpotSize int
+
+const (
+	Small SpotSize = iota
+	Medium
+	Large
+)
+
+var allSizes = []SpotSize{Small, Medium, Large}
+
+func (s SpotSize) String() string { return [...]string{"SMALL", "MEDIUM", "LARGE"}[s] }
+
+type VehicleType int
+
+const (
+	Motorcycle VehicleType = iota
+	Car
+	Truck
+)
+
+func (t VehicleType) String() string { return [...]string{"MOTORCYCLE", "CAR", "TRUCK"}[t] }
+
+// Fits lists the spot sizes a vehicle may use, smallest first.
+func (t VehicleType) Fits() []SpotSize {
+	switch t {
+	case Motorcycle:
+		return []SpotSize{Small, Medium, Large}
+	case Car:
+		return []SpotSize{Medium, Large}
+	default:
+		return []SpotSize{Large}
+	}
+}
+
+// ---------- value objects (never changed after they are made) ----------
+type Vehicle struct {
+	Plate string
+	Type  VehicleType
+}
+
+// A spot is identity + size; "free or taken" lives in the Level's free lists.
+type ParkingSpot struct {
+	Level, Number int
+	Size          SpotSize
+}
+
+func (p ParkingSpot) ID() string     { return fmt.Sprintf("L%d-%d", p.Level, p.Number) }
+func (p ParkingSpot) String() string { return p.ID() + "(" + p.Size.String() + ")" }
+
+type Ticket struct {
+	ID      string
+	Vehicle Vehicle
+	Spot    ParkingSpot
+	Entry   time.Time
+}
+
+type Receipt struct {
+	Ticket    Ticket
+	Exit      time.Time
+	Minutes   int64
+	FeeRupees int64
+}
+
+// ---------- errors: callers can tell "full" from "bad ticket" with errors.Is ----------
+var (
+	ErrLotFull       = errors.New("lot full")
+	ErrInvalidTicket = errors.New("invalid ticket")
+	ErrAlreadyParked = errors.New("already parked")
+	ErrBadInput      = errors.New("bad input")
+)
+
+type parkError struct {
+	kind error  // one of the Err... values above
+	msg  string // the message a person reads
+}
+
+func (e *parkError) Error() string { return e.msg }
+func (e *parkError) Unwrap() error { return e.kind }
+
+func fail(kind error, format string, args ...any) error {
+	return &amp;parkError{kind, fmt.Sprintf(format, args...)}
+}
+
+// ---------- Factory: turns raw input ("car", "ka01-c1") into a valid Vehicle ----------
+func NewVehicle(typ, plate string) (Vehicle, error) {
+	plate = strings.ToUpper(strings.TrimSpace(plate))
+	if plate == "" {
+		return Vehicle{}, fail(ErrBadInput, "plate is required")
+	}
+	switch strings.ToUpper(strings.TrimSpace(typ)) {
+	case "MOTORCYCLE":
+		return Vehicle{plate, Motorcycle}, nil
+	case "CAR":
+		return Vehicle{plate, Car}, nil
+	case "TRUCK":
+		return Vehicle{plate, Truck}, nil
+	}
+	return Vehicle{}, fail(ErrBadInput, "unknown vehicle type: %s", typ)
+}</code></pre>
+      <p><b>strategies.go</b> - the spot rules and pricing rules, the pricing factory, the listener interface.</p>
+<pre><code class="language-go">// strategies.go: the spot rules, the pricing rules, the pricing factory and the listener interface.
+package main
+
+import (
+	"fmt"
+	"strings"
+	"time"
+)
+
+// ---------- Strategy 1: which spot does a vehicle get? ----------
+type SpotAllocationStrategy interface {
+	Name() string
+	Allocate(levels []*Level, v Vehicle) (ParkingSpot, bool)
+}
+
+// NearestFirst: lowest level first; inside a level, the smallest size that fits.
+type NearestFirst struct{}
+
+func (NearestFirst) Name() string { return "nearest-first" }
+func (NearestFirst) Allocate(levels []*Level, v Vehicle) (ParkingSpot, bool) {
+	for _, level := range levels {
+		for _, size := range v.Type.Fits() {
+			if spot, ok := level.TryTake(size); ok {
+				return spot, true
+			}
+		}
+	}
+	return ParkingSpot{}, false
+}
+
+// BestFit: smallest size that fits anywhere in the lot first, so big spots stay free for trucks.
+type BestFit struct{}
+
+func (BestFit) Name() string { return "best-fit" }
+func (BestFit) Allocate(levels []*Level, v Vehicle) (ParkingSpot, bool) {
+	for _, size := range v.Type.Fits() {
+		for _, level := range levels {
+			if spot, ok := level.TryTake(size); ok {
+				return spot, true
+			}
+		}
+	}
+	return ParkingSpot{}, false
+}
+
+// ---------- Strategy 2: how much does a stay cost? ----------
+type FeeStrategy interface {
+	Name() string
+	Fee(t VehicleType, entry, exit time.Time) int64
+}
+
+// BillableHours: every started hour is billed, minimum one hour.
+func BillableHours(entry, exit time.Time) int64 {
+	minutes := int64(exit.Sub(entry) / time.Minute)
+	return max(1, (minutes+59)/60)
+}
+
+type HourlyFee struct{ rates map[VehicleType]int64 }
+
+func (HourlyFee) Name() string { return "hourly" }
+func (f HourlyFee) Fee(t VehicleType, entry, exit time.Time) int64 {
+	return BillableHours(entry, exit) * f.rates[t]
+}
+
+// PeakHourFee: each billed hour that STARTS inside [startHour, endHour) costs percent% of the base rate.
+type PeakHourFee struct {
+	rates                       map[VehicleType]int64
+	startHour, endHour, percent int
+}
+
+func (f PeakHourFee) Name() string {
+	return fmt.Sprintf("peak %d-%dh x%d%%", f.startHour, f.endHour, f.percent)
+}
+func (f PeakHourFee) Fee(t VehicleType, entry, exit time.Time) int64 {
+	base, total := f.rates[t], int64(0)
+	for h := int64(0); h &lt; BillableHours(entry, exit); h++ {
+		hourOfDay := entry.Add(time.Duration(h) * time.Hour).Hour()
+		if hourOfDay &gt;= f.startHour &amp;&amp; hourOfDay &lt; f.endHour {
+			total += base * int64(f.percent) / 100
+		} else {
+			total += base
+		}
+	}
+	return total
+}
+
+// ---------- Factory: build a pricing strategy from a config string ----------
+func NewFeeStrategy(name string, rates map[VehicleType]int64) (FeeStrategy, error) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "hourly":
+		return HourlyFee{rates}, nil
+	case "peak":
+		return PeakHourFee{rates, 17, 21, 150}, nil
+	}
+	return nil, fail(ErrBadInput, "unknown pricing: %s", name)
+}
+
+// ---------- Observer: anyone who wants to hear about entries and exits ----------
+type ParkingEventListener interface {
+	OnParked(t Ticket)
+	OnLeft(r Receipt)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p><b>model.h</b> - the lock type, enums, value objects, error types, the vehicle factory, and <code>Level</code> (the strategies below need it, so it lives here in C++).</p>
+<pre><code class="language-cpp">// model.h: enums, value objects, errors, the vehicle factory, and Level (one floor's free spots).
+// An "interface" in C++ is a class with only pure virtual methods (= 0); a class that inherits it fills them in.
+#pragma once
+#include &lt;cctype&gt;
+#include &lt;map&gt;
+#include &lt;mutex&gt;   // std::lock_guard (MinGW has it even without std::mutex)
+#include &lt;set&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+
+#ifdef HAVE_STD_MUTEX
+typedef std::mutex Mutex;
+#else
+// MinGW g++ 6.3 has no std::mutex. This do-nothing Mutex has the same lock()/unlock(),
+// so the same code compiles both ways and runs single-threaded here.
+struct Mutex { void lock() {} void unlock() {} };
+#endif
+typedef std::lock_guard&lt;Mutex&gt; Lock;   // locks in the constructor, unlocks when it goes out of scope
+
+// ---------- enums: the fixed vocabulary of the problem ----------
+enum class SpotSize { SMALL, MEDIUM, LARGE };
+enum class VehicleType { MOTORCYCLE, CAR, TRUCK };
+static const SpotSize ALL_SIZES[] = {SpotSize::SMALL, SpotSize::MEDIUM, SpotSize::LARGE};
+
+inline std::string sizeName(SpotSize s) {
+    switch (s) { case SpotSize::SMALL: return "SMALL"; case SpotSize::MEDIUM: return "MEDIUM"; default: return "LARGE"; }
+}
+inline std::string typeName(VehicleType t) {
+    switch (t) { case VehicleType::MOTORCYCLE: return "MOTORCYCLE"; case VehicleType::CAR: return "CAR"; default: return "TRUCK"; }
+}
+
+// which spot sizes a vehicle may use, smallest first
+inline std::vector&lt;SpotSize&gt; fits(VehicleType t) {
+    switch (t) {
+        case VehicleType::MOTORCYCLE: return {SpotSize::SMALL, SpotSize::MEDIUM, SpotSize::LARGE};
+        case VehicleType::CAR: return {SpotSize::MEDIUM, SpotSize::LARGE};
+        default: return {SpotSize::LARGE};
+    }
+}
+
+// ---------- value objects (never changed after they are made) ----------
+struct Vehicle { std::string plate; VehicleType type; };
+
+// a spot is identity + size; "free or taken" lives in Level's free sets
+struct ParkingSpot {
+    int level, number; SpotSize size;
+    std::string id() const { return "L" + std::to_string(level) + "-" + std::to_string(number); }
+    std::string str() const { return id() + "(" + sizeName(size) + ")"; }
+    bool operator&lt;(const ParkingSpot&amp; o) const { return number &lt; o.number; }   // lower number = nearer the gate
+};
+
+struct Ticket { std::string id; Vehicle vehicle; ParkingSpot spot; int entryMin; };   // time = minutes since 00:00
+struct Receipt { Ticket ticket; int exitMin; long minutes; long feeRupees; };
+
+// ---------- domain exceptions: callers can tell "full" from "bad ticket" ----------
+struct LotFull : std::runtime_error { using std::runtime_error::runtime_error; };
+struct InvalidTicket : std::runtime_error { using std::runtime_error::runtime_error; };
+struct AlreadyParked : std::runtime_error { using std::runtime_error::runtime_error; };
+struct BadInput : std::invalid_argument { using std::invalid_argument::invalid_argument; };
+
+inline std::string upper(std::string s) { for (char&amp; c : s) c = (char)toupper((unsigned char)c); return s; }
+
+// ---------- Factory: turns raw input ("car", "ka01-c1") into a valid Vehicle ----------
+inline Vehicle makeVehicle(const std::string&amp; type, const std::string&amp; plate) {
+    if (plate.empty()) throw BadInput("plate is required");
+    std::string t = upper(type);
+    if (t == "MOTORCYCLE") return {upper(plate), VehicleType::MOTORCYCLE};
+    if (t == "CAR") return {upper(plate), VehicleType::CAR};
+    if (t == "TRUCK") return {upper(plate), VehicleType::TRUCK};
+    throw BadInput("unknown vehicle type: " + type);
+}
+
+// ---------- Level: one floor. Free spots per size in a sorted set; one mutex per level ----------
+class Level {
+    int number_;
+    std::map&lt;SpotSize, std::set&lt;ParkingSpot&gt;&gt; free_;   // begin() = nearest free spot
+    Mutex mu_;
+public:
+    Level(int number, int small, int medium, int large) : number_(number) {
+        int n = 1;
+        for (int i = 0; i &lt; small; i++) free_[SpotSize::SMALL].insert({number, n++, SpotSize::SMALL});
+        for (int i = 0; i &lt; medium; i++) free_[SpotSize::MEDIUM].insert({number, n++, SpotSize::MEDIUM});
+        for (int i = 0; i &lt; large; i++) free_[SpotSize::LARGE].insert({number, n++, SpotSize::LARGE});
+    }
+    // find and take the nearest free spot as ONE step under the level's lock
+    bool tryTake(SpotSize s, ParkingSpot&amp; out) {
+        Lock lock(mu_);
+        std::set&lt;ParkingSpot&gt;&amp; set = free_[s];
+        if (set.empty()) return false;
+        out = *set.begin();
+        set.erase(set.begin());
+        return true;
+    }
+    void release(const ParkingSpot&amp; p) {
+        Lock lock(mu_);
+        if (!free_[p.size].insert(p).second) throw std::logic_error("spot released twice: " + p.id());
+    }
+    int freeCount(SpotSize s) { Lock lock(mu_); return (int)free_[s].size(); }
+};</code></pre>
+      <p><b>strategies.h</b> - the spot rules and pricing rules, the pricing factory, the listener interface.</p>
+<pre><code class="language-cpp">// strategies.h: the spot rules, the pricing rules, the pricing factory and the listener interface.
+#pragma once
+#include &lt;memory&gt;
+#include "model.h"
+
+// ---------- Strategy 1: which spot does a vehicle get? ----------
+struct SpotAllocationStrategy {
+    virtual ~SpotAllocationStrategy() {}
+    virtual std::string name() const = 0;
+    virtual bool allocate(std::vector&lt;std::unique_ptr&lt;Level&gt;&gt;&amp; levels, const Vehicle&amp; v, ParkingSpot&amp; out) = 0;
+};
+
+// lowest level first; inside a level, the smallest size that fits
+struct NearestFirst : SpotAllocationStrategy {
+    std::string name() const override { return "nearest-first"; }
+    bool allocate(std::vector&lt;std::unique_ptr&lt;Level&gt;&gt;&amp; levels, const Vehicle&amp; v, ParkingSpot&amp; out) override {
+        for (auto&amp; level : levels)
+            for (SpotSize s : fits(v.type))
+                if (level-&gt;tryTake(s, out)) return true;
+        return false;
+    }
+};
+
+// smallest size that fits anywhere in the lot first, so big spots stay free for trucks
+struct BestFit : SpotAllocationStrategy {
+    std::string name() const override { return "best-fit"; }
+    bool allocate(std::vector&lt;std::unique_ptr&lt;Level&gt;&gt;&amp; levels, const Vehicle&amp; v, ParkingSpot&amp; out) override {
+        for (SpotSize s : fits(v.type))
+            for (auto&amp; level : levels)
+                if (level-&gt;tryTake(s, out)) return true;
+        return false;
+    }
+};
+
+// ---------- Strategy 2: how much does a stay cost? ----------
+struct FeeStrategy {
+    virtual ~FeeStrategy() {}
+    virtual std::string name() const = 0;
+    virtual long fee(VehicleType t, int entryMin, int exitMin) const = 0;
+    // every started hour is billed, minimum one hour
+    static long billableHours(int entryMin, int exitMin) {
+        long minutes = exitMin - entryMin;
+        long hours = (minutes + 59) / 60;
+        return hours &lt; 1 ? 1 : hours;
+    }
+};
+
+struct HourlyFee : FeeStrategy {
+    std::map&lt;VehicleType, long&gt; rate;
+    explicit HourlyFee(std::map&lt;VehicleType, long&gt; r) : rate(r) {}
+    std::string name() const override { return "hourly"; }
+    long fee(VehicleType t, int in, int out) const override { return billableHours(in, out) * rate.at(t); }
+};
+
+// each billed hour that STARTS inside [startH, endH) costs pct% of the base rate
+struct PeakHourFee : FeeStrategy {
+    std::map&lt;VehicleType, long&gt; rate; int startH, endH, pct;
+    PeakHourFee(std::map&lt;VehicleType, long&gt; r, int s, int e, int p) : rate(r), startH(s), endH(e), pct(p) {}
+    std::string name() const override {
+        return "peak " + std::to_string(startH) + "-" + std::to_string(endH) + "h x" + std::to_string(pct) + "%";
+    }
+    long fee(VehicleType t, int in, int out) const override {
+        long total = 0, base = rate.at(t);
+        for (long h = 0; h &lt; billableHours(in, out); h++) {
+            int hourOfDay = (int)((in + h * 60) / 60) % 24;
+            total += (hourOfDay &gt;= startH &amp;&amp; hourOfDay &lt; endH) ? base * pct / 100 : base;
+        }
+        return total;
+    }
+};
+
+// ---------- Factory: build a pricing strategy from a config string ----------
+inline std::unique_ptr&lt;FeeStrategy&gt; makeFeeStrategy(const std::string&amp; name, const std::map&lt;VehicleType, long&gt;&amp; rates) {
+    if (name == "hourly") return std::unique_ptr&lt;FeeStrategy&gt;(new HourlyFee(rates));
+    if (name == "peak") return std::unique_ptr&lt;FeeStrategy&gt;(new PeakHourFee(rates, 17, 21, 150));
+    throw BadInput("unknown pricing: " + name);
+}
+
+// ---------- Observer: anyone who wants to hear about entries and exits ----------
+struct ParkingEventListener {
+    virtual ~ParkingEventListener() {}
+    virtual void onParked(const Ticket&amp; t) = 0;
+    virtual void onLeft(const Receipt&amp; r) = 0;
+};</code></pre>
+    </div>
+  </div>
+  

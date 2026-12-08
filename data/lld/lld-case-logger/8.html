@@ -1,0 +1,1421 @@
+
+  <h2>Full code</h2>
+  <p>The same design in three languages, one file each. Each program ends with a demo that also checks itself: if any check fails, it stops with an error. All three print exactly the same output.</p>
+  <ul>
+    <li><b>Java</b>: <code>javac -d out Main.java &amp;&amp; java -cp out Main</code> (Java 21).</li>
+    <li><b>Go</b>: <code>go run .</code> (Go 1.22 or newer).</li>
+    <li><b>C++</b>: C++14. On Linux, build with <code>-pthread -DHAVE_STD_MUTEX</code> to get a real background writer thread. The old MinGW 6.3 compiler on Windows has no <code>std::thread</code>, so without that flag the async sink keeps lines in its queue until <code>close()</code> writes them, and the demo "threads" run one after another. The output is the same.</li>
+  </ul>
+  <div class="callout tip"><p><b>Read in this order</b> (the files are long; this is the 10-minute path):</p><ol><li>The demo at the bottom (<code>main</code>): the steps it runs.</li><li><code>Logger.log</code> and <code>LogHandler.handle</code>: the cheap level check, then the chain of handlers.</li><li><code>AsyncSink</code>: bounded queue, writer thread, stop signal, drop counter, and the lock on close. This is the heart.</li><li>The formatters and sinks: small, one job each.</li><li>Skip on first read: <code>LogLevel</code>, <code>LogMessage</code>, the builder.</li></ol></div>
+  <div class="callout info">
+    <p><b>How the three versions differ</b> (same design, different tools):</p>
+    <ul>
+      <li><b>Interfaces.</b> Java writes <code>implements LogSink</code>. Go has no such word: any type with <code>Write</code> and <code>Close</code> methods is a <code>LogSink</code>. C++ uses a class with only <code>virtual ... = 0</code> methods.</li>
+      <li><b>No classes in Go.</b> Go has structs and methods but no inheritance. So Java's abstract <code>LogHandler</code> plus <code>SinkHandler</code> become one <code>LogHandler</code> struct in Go.</li>
+      <li><b>Lambdas.</b> In Java, <code>x -&gt; expr</code> is a small function with no name (a <a href="{{BASE}}interview/glossary#lambda">lambda</a>). <code>fakeTime::incrementAndGet</code> is a "method reference": a short way to pass an existing method as a function. Go writes <code>func() int64 { ... }</code>; C++ writes <code>[&amp;] { ... }</code>.</li>
+      <li><b>The queue.</b> Java uses <code>ArrayBlockingQueue</code>. Go uses a buffered channel (a built-in queue between goroutines, Go's light threads). C++ uses a <code>std::deque</code> guarded by a <a href="{{BASE}}interview/glossary#mutex">mutex</a> (a lock only one thread can hold at a time) and a <a href="{{BASE}}interview/glossary#condition-variable">condition variable</a> (lets the writer thread sleep until there is work).</li>
+      <li><b>Thread names.</b> Java's <code>LogMessage</code> also stores the thread name. Go has no thread names, and the C++ version skips it to stay short.</li>
+    </ul>
+    <p>Coming from C? See <a href="{{BASE}}lld/lld-oop-from-c">OOP for C programmers</a>.</p>
+  </div>
+
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// Logging framework in Java: levels, a chain of handlers, formatter and sink strategies,
+// an async sink (decorator) and one shared LogManager (singleton).
+// Run: javac -d out Main.java &amp;&amp; java -cp out Main
+import java.io.*;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.LongSupplier;
+
+// ---------- model ----------
+enum LogLevel {
+    DEBUG(10), INFO(20), WARN(30), ERROR(40), FATAL(50);
+    final int weight;
+    LogLevel(int weight) { this.weight = weight; }
+    boolean atLeast(LogLevel other) { return weight &gt;= other.weight; }
+}
+
+final class LogMessage {                       // immutable: safe to hand to another thread
+    final long epochMillis;
+    final LogLevel level;
+    final String logger, thread, text;
+    LogMessage(long epochMillis, LogLevel level, String logger, String thread, String text) {
+        this.epochMillis = epochMillis; this.level = level;
+        this.logger = logger; this.thread = thread; this.text = text;
+    }
+}
+
+// ---------- Strategy 1: how a line looks ----------
+interface LogFormatter { String format(LogMessage m); }
+
+final class PlainFormatter implements LogFormatter {
+    public String format(LogMessage m) {
+        return String.format("%d [%-5s] %s - %s", m.epochMillis, m.level, m.logger, m.text);
+    }
+}
+
+final class JsonFormatter implements LogFormatter {
+    private static String esc(String s) { return s.replace("\\", "\\\\").replace("\"", "\\\""); }
+    public String format(LogMessage m) {
+        return "{\"ts\":" + m.epochMillis + ",\"level\":\"" + m.level + "\",\"logger\":\""
+                + esc(m.logger) + "\",\"msg\":\"" + esc(m.text) + "\"}";
+    }
+}
+
+// ---------- Strategy 2: where a line goes ----------
+interface LogSink extends Closeable {
+    void write(String line);
+    default void close() {}
+}
+
+final class ConsoleSink implements LogSink {
+    public synchronized void write(String line) { System.out.println(line); }
+}
+
+final class MemorySink implements LogSink {      // keeps lines in memory: handy in tests
+    private final List&lt;String&gt; lines = new ArrayList&lt;&gt;();
+    public synchronized void write(String line) { lines.add(line); }
+    public synchronized List&lt;String&gt; lines() { return new ArrayList&lt;&gt;(lines); }
+}
+
+final class FileSink implements LogSink {
+    private final BufferedWriter out;
+    FileSink(Path path) throws IOException {
+        out = Files.newBufferedWriter(path, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+    }
+    public synchronized void write(String line) {
+        try { out.write(line); out.newLine(); } catch (IOException e) { System.err.println("log write failed: " + e); }
+    }
+    public synchronized void close() {
+        try { out.close(); } catch (IOException e) { System.err.println("log close failed: " + e); }
+    }
+}
+
+// Follow-up sink (Swiggy asked "search logs by a word"): an inverted index word -&gt; line numbers.
+final class SearchIndexSink implements LogSink {
+    private final List&lt;String&gt; lines = new ArrayList&lt;&gt;();
+    private final Map&lt;String, Set&lt;Integer&gt;&gt; index = new HashMap&lt;&gt;();
+    public synchronized void write(String line) {
+        int no = lines.size();
+        lines.add(line);
+        for (String w : line.toLowerCase().split("[^a-z0-9]+"))
+            if (!w.isEmpty()) index.computeIfAbsent(w, k -&gt; new TreeSet&lt;&gt;()).add(no);
+    }
+    public synchronized List&lt;String&gt; search(String word) {
+        List&lt;String&gt; hits = new ArrayList&lt;&gt;();
+        for (int no : index.getOrDefault(word.toLowerCase(), Collections.emptySet())) hits.add(lines.get(no));
+        return hits;
+    }
+}
+
+// Decorator: same LogSink interface, but writes happen on a background thread.
+final class AsyncSink implements LogSink {
+    private static final String POISON = "\u0000STOP";
+    private final LogSink target;
+    private final BlockingQueue&lt;String&gt; queue;
+    private final AtomicLong dropped = new AtomicLong();
+    private final Thread worker;
+    private volatile boolean closed;
+    // write() holds the read side, close() the write side: close cannot slip in between a writer's
+    // "closed?" check and its offer(), so no line can land behind the POISON pill and vanish.
+    private final ReentrantReadWriteLock gate = new ReentrantReadWriteLock();
+
+    AsyncSink(LogSink target, int capacity) {
+        this.target = target;
+        this.queue = new ArrayBlockingQueue&lt;&gt;(capacity);
+        this.worker = new Thread(this::drain, "log-writer");
+        this.worker.setDaemon(true);
+        this.worker.start();
+    }
+    public void write(String line) {
+        gate.readLock().lock();                 // shared: writers never wait for each other
+        try {
+            if (closed || !queue.offer(line)) dropped.incrementAndGet();   // never block on a full queue
+        } finally { gate.readLock().unlock(); }
+    }
+    private void drain() {
+        try {
+            while (true) {
+                String line = queue.take();
+                if (line == POISON) break;
+                target.write(line);
+            }
+        } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+    }
+    public synchronized void close() {
+        if (closed) return;                      // idempotent: safe to close twice
+        gate.writeLock().lock();                 // waits only for writers already inside write()
+        try { closed = true; } finally { gate.writeLock().unlock(); }
+        try {
+            queue.put(POISON);          // everything queued before this is written first
+            worker.join();
+        } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        target.close();
+    }
+    long dropped() { return dropped.get(); }
+}
+
+// ---------- Chain of Responsibility: one handler per destination ----------
+abstract class LogHandler {
+    private final LogLevel threshold;
+    private LogHandler next;
+    protected LogHandler(LogLevel threshold) { this.threshold = threshold; }
+    LogHandler setNext(LogHandler next) { this.next = next; return next; }   // returns next for chaining
+    final void handle(LogMessage m) {
+        if (m.level.atLeast(threshold)) emit(m);
+        if (next != null) next.handle(m);       // pass-through chain: later handlers also see it
+    }
+    protected abstract void emit(LogMessage m);
+    void closeAll() { close(); if (next != null) next.closeAll(); }
+    protected void close() {}
+}
+
+final class SinkHandler extends LogHandler {
+    private final LogFormatter formatter;
+    private final LogSink sink;
+    SinkHandler(LogLevel threshold, LogFormatter formatter, LogSink sink) {
+        super(threshold); this.formatter = formatter; this.sink = sink;
+    }
+    protected void emit(LogMessage m) { sink.write(formatter.format(m)); }
+    protected void close() { sink.close(); }
+}
+
+// ---------- configuration (Builder) ----------
+final class LoggerConfig {
+    final LogLevel minLevel;
+    final LogHandler head;
+    final LongSupplier clock;
+    private LoggerConfig(Builder b) { minLevel = b.minLevel; head = b.head; clock = b.clock; }
+
+    static Builder builder() { return new Builder(); }
+    static final class Builder {
+        private LogLevel minLevel = LogLevel.INFO;
+        private LogHandler head, tail;
+        private LongSupplier clock = System::currentTimeMillis;
+        Builder minLevel(LogLevel l) { minLevel = l; return this; }
+        Builder clock(LongSupplier c) { clock = c; return this; }
+        Builder handler(LogLevel threshold, LogFormatter f, LogSink s) {
+            LogHandler h = new SinkHandler(threshold, f, s);
+            if (head == null) head = tail = h; else tail = tail.setNext(h);
+            return this;
+        }
+        LoggerConfig build() {
+            if (head == null) throw new IllegalStateException("at least one handler needed");
+            return new LoggerConfig(this);
+        }
+    }
+}
+
+// ---------- the API callers see ----------
+final class Logger {
+    private final String name;
+    private final LogManager manager;
+    Logger(String name, LogManager manager) { this.name = name; this.manager = manager; }
+
+    void log(LogLevel level, String text) {
+        LoggerConfig cfg = manager.config();               // one volatile read per call
+        if (!level.atLeast(cfg.minLevel)) return;          // cheap early exit, no allocation
+        cfg.head.handle(new LogMessage(cfg.clock.getAsLong(), level, name,
+                Thread.currentThread().getName(), text));
+    }
+    void debug(String t) { log(LogLevel.DEBUG, t); }
+    void info(String t)  { log(LogLevel.INFO, t); }
+    void warn(String t)  { log(LogLevel.WARN, t); }
+    void error(String t) { log(LogLevel.ERROR, t); }
+}
+
+// Singleton + registry of named loggers (a "multiton").
+final class LogManager {
+    private static final LogManager INSTANCE = new LogManager();   // eager: JVM class init is thread-safe
+    private final ConcurrentHashMap&lt;String, Logger&gt; loggers = new ConcurrentHashMap&lt;&gt;();
+    private volatile LoggerConfig config = LoggerConfig.builder()
+            .handler(LogLevel.INFO, new PlainFormatter(), new ConsoleSink()).build();
+
+    private LogManager() {}
+    static LogManager get() { return INSTANCE; }
+
+    Logger getLogger(String name) { return loggers.computeIfAbsent(name, n -&gt; new Logger(n, this)); }
+    LoggerConfig config() { return config; }
+    void configure(LoggerConfig next) {                   // swap atomically; old chain is closed
+        LoggerConfig old = config;
+        config = next;
+        if (old != next) old.head.closeAll();
+    }
+    void shutdown() { config.head.closeAll(); }
+}
+
+// ---------- demo + checks ----------
+public class Main {
+    static int checks = 0;
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError("FAILED: " + what);
+        checks++;
+    }
+
+    public static void main(String[] args) throws Exception {
+        AtomicLong fakeTime = new AtomicLong(1_700_000_000_000L);
+        MemorySink all = new MemorySink();
+        MemorySink alerts = new MemorySink();
+
+        LogManager lm = LogManager.get();                 // the one shared manager
+        lm.configure(LoggerConfig.builder()
+                .minLevel(LogLevel.DEBUG)
+                .clock(fakeTime::incrementAndGet)                         // deterministic timestamps
+                .handler(LogLevel.INFO,  new PlainFormatter(), new ConsoleSink())
+                .handler(LogLevel.DEBUG, new JsonFormatter(),  all)
+                .handler(LogLevel.ERROR, new PlainFormatter(), alerts)
+                .build());
+
+        Logger pay = lm.getLogger("payments");
+        check(pay == lm.getLogger("payments"), "same name gives same logger");
+
+        System.out.println("== 1. levels walk the chain ==");
+        pay.debug("cache warm");
+        pay.info("charge started id=42");
+        pay.warn("retrying gateway");
+        pay.error("gateway timeout id=42");
+        check(all.lines().size() == 4, "json sink saw all 4");
+        check(alerts.lines().size() == 1, "alert sink saw only ERROR");
+        check(alerts.lines().get(0).contains("[ERROR] payments - gateway timeout"), "alert text");
+        System.out.println("json sink line 1: " + all.lines().get(0));
+
+        System.out.println("== 2. raise the level at runtime ==");
+        MemorySink quiet = new MemorySink();
+        lm.configure(LoggerConfig.builder().minLevel(LogLevel.WARN)
+                .clock(fakeTime::incrementAndGet)
+                .handler(LogLevel.DEBUG, new PlainFormatter(), quiet).build());
+        pay.info("hidden");
+        pay.warn("shown");
+        check(quiet.lines().size() == 1 &amp;&amp; quiet.lines().get(0).contains("shown"), "min level filter");
+        System.out.println("after WARN filter: " + quiet.lines());
+
+        System.out.println("== 3. async sink, 4 threads x 2500 lines ==");
+        MemorySink slow = new MemorySink();
+        AsyncSink async = new AsyncSink(slow, 20_000);
+        lm.configure(LoggerConfig.builder().minLevel(LogLevel.INFO)
+                .clock(fakeTime::incrementAndGet)
+                .handler(LogLevel.INFO, new PlainFormatter(), async).build());
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        for (int t = 0; t &lt; 4; t++) {
+            final int id = t;
+            pool.submit(() -&gt; {
+                Logger l = lm.getLogger("worker-" + id);
+                for (int i = 0; i &lt; 2500; i++) l.info("job " + i);
+            });
+        }
+        pool.shutdown();
+        check(pool.awaitTermination(10, TimeUnit.SECONDS), "workers finished");
+        lm.shutdown();                                   // drains the queue before returning
+        check(slow.lines().size() + async.dropped() == 10_000, "every line written or counted as dropped");
+        check(async.dropped() == 0, "queue was big enough: nothing dropped");
+        System.out.println("async lines written: " + slow.lines().size() + ", dropped: " + async.dropped());
+
+        System.out.println("== 4. tiny queue drops instead of blocking ==");
+        MemorySink sink2 = new MemorySink();
+        AsyncSink tiny = new AsyncSink(line -&gt; { sleepQuietly(1); sink2.write(line); }, 4);
+        for (int i = 0; i &lt; 200; i++) tiny.write("burst " + i);
+        tiny.close();
+        check(sink2.lines().size() + tiny.dropped() == 200, "written + dropped == sent");
+        check(tiny.dropped() &gt; 0, "some lines dropped under burst");
+        System.out.println("burst of 200: written + dropped = " + (sink2.lines().size() + tiny.dropped()) + ", some dropped = " + (tiny.dropped() &gt; 0));
+
+        System.out.println("== 4b. close() races with writers ==");
+        MemorySink sink3 = new MemorySink();
+        AsyncSink racing = new AsyncSink(sink3, 1_000);
+        AtomicLong attempted = new AtomicLong();
+        ExecutorService writers = Executors.newFixedThreadPool(4);
+        CountDownLatch started = new CountDownLatch(4);
+        for (int t = 0; t &lt; 4; t++) writers.submit(() -&gt; {
+            started.countDown();
+            for (int i = 0; i &lt; 5_000; i++) { racing.write("w " + i); attempted.incrementAndGet(); }
+        });
+        started.await();
+        racing.close();                                  // lands in the middle of the writes
+        writers.shutdown();
+        check(writers.awaitTermination(10, TimeUnit.SECONDS), "racing writers finished");
+        check(sink3.lines().size() + racing.dropped() == attempted.get(), "close during writes: written + dropped == attempted");
+        System.out.println("close during writes: written + dropped == attempted (" + attempted.get() + "): "
+                + (sink3.lines().size() + racing.dropped() == attempted.get()));
+
+        System.out.println("== 5. file sink ==");
+        Path tmp = Files.createTempFile("lld-logger", ".log");
+        lm.configure(LoggerConfig.builder().clock(fakeTime::incrementAndGet)
+                .handler(LogLevel.INFO, new PlainFormatter(), new FileSink(tmp)).build());
+        lm.getLogger("orders").info("order placed");
+        lm.getLogger("orders").error("order failed");
+        lm.shutdown();
+        List&lt;String&gt; fileLines = Files.readAllLines(tmp);
+        check(fileLines.size() == 2, "two lines in file");
+        Files.delete(tmp);
+        System.out.println("file had " + fileLines.size() + " lines");
+
+        System.out.println("== 6. follow-up: search logs by word ==");
+        SearchIndexSink idx = new SearchIndexSink();
+        lm.configure(LoggerConfig.builder().clock(fakeTime::incrementAndGet)
+                .handler(LogLevel.INFO, new PlainFormatter(), idx).build());
+        Logger api = lm.getLogger("api");
+        api.info("user 7 login ok");
+        api.error("user 9 login failed");
+        api.info("cart updated");
+        check(idx.search("login").size() == 2, "two lines contain login");
+        check(idx.search("FAILED").size() == 1, "search ignores case");
+        System.out.println("search 'login' -&gt; " + idx.search("login").size() + " hits; 'failed' -&gt; " + idx.search("failed"));
+
+        System.out.println("All " + checks + " checks passed");
+    }
+
+    static void sleepQuietly(long ms) {
+        try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// Logging framework in Go: levels, a chain of handlers, formatter and sink strategies,
+// an async sink (decorator) and one shared LogManager (singleton).
+// Run: go run .
+// Go has no classes and no inheritance. We use structs, interfaces and plain functions instead.
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// ---------- model ----------
+
+// LogLevel is a number: a bigger number means a more serious message.
+type LogLevel int
+
+const (
+	DEBUG LogLevel = 10
+	INFO  LogLevel = 20
+	WARN  LogLevel = 30
+	ERROR LogLevel = 40
+	FATAL LogLevel = 50
+)
+
+func (l LogLevel) String() string {
+	switch l {
+	case DEBUG:
+		return "DEBUG"
+	case INFO:
+		return "INFO"
+	case WARN:
+		return "WARN"
+	case ERROR:
+		return "ERROR"
+	default:
+		return "FATAL"
+	}
+}
+
+func (l LogLevel) AtLeast(other LogLevel) bool { return l &gt;= other }
+
+// LogMessage is never changed after it is made, so it is safe to hand to another goroutine.
+// (Go has no thread names, so unlike the Java version there is no thread field.)
+type LogMessage struct {
+	EpochMillis int64
+	Level       LogLevel
+	Logger      string
+	Text        string
+}
+
+// ---------- Strategy 1: how a line looks ----------
+
+type LogFormatter interface {
+	Format(m LogMessage) string
+}
+
+type PlainFormatter struct{}
+
+func (PlainFormatter) Format(m LogMessage) string {
+	return fmt.Sprintf("%d [%-5s] %s - %s", m.EpochMillis, m.Level, m.Logger, m.Text)
+}
+
+type JSONFormatter struct{}
+
+func esc(s string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), `"`, `\"`)
+}
+
+func (JSONFormatter) Format(m LogMessage) string {
+	return fmt.Sprintf(`{"ts":%d,"level":"%s","logger":"%s","msg":"%s"}`,
+		m.EpochMillis, m.Level, esc(m.Logger), esc(m.Text))
+}
+
+// ---------- Strategy 2: where a line goes ----------
+
+type LogSink interface {
+	Write(line string)
+	Close()
+}
+
+type ConsoleSink struct{ mu sync.Mutex }
+
+func (s *ConsoleSink) Write(line string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fmt.Println(line)
+}
+func (s *ConsoleSink) Close() {}
+
+// MemorySink keeps lines in a slice: handy in tests.
+type MemorySink struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (s *MemorySink) Write(line string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lines = append(s.lines, line)
+}
+func (s *MemorySink) Close() {}
+func (s *MemorySink) Lines() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.lines...) // a copy, so the caller cannot change ours
+}
+
+type FileSink struct {
+	mu  sync.Mutex
+	f   *os.File
+	out *bufio.Writer
+}
+
+func NewFileSink(path string) (*FileSink, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	return &amp;FileSink{f: f, out: bufio.NewWriter(f)}, nil
+}
+
+func (s *FileSink) Write(line string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.out.WriteString(line + "\n"); err != nil {
+		fmt.Fprintln(os.Stderr, "log write failed:", err)
+	}
+}
+
+func (s *FileSink) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.out.Flush()
+	s.f.Close()
+}
+
+// SearchIndexSink is the follow-up "search logs by a word": word -&gt; line numbers.
+type SearchIndexSink struct {
+	mu    sync.Mutex
+	lines []string
+	index map[string][]int
+}
+
+func NewSearchIndexSink() *SearchIndexSink { return &amp;SearchIndexSink{index: map[string][]int{}} }
+
+func (s *SearchIndexSink) Write(line string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	no := len(s.lines)
+	s.lines = append(s.lines, line)
+	words := strings.FieldsFunc(strings.ToLower(line), func(r rune) bool {
+		return !(r &gt;= 'a' &amp;&amp; r &lt;= 'z' || r &gt;= '0' &amp;&amp; r &lt;= '9')
+	})
+	for _, w := range words {
+		ids := s.index[w]
+		if len(ids) == 0 || ids[len(ids)-1] != no { // a word twice in one line counts once
+			s.index[w] = append(ids, no)
+		}
+	}
+}
+func (s *SearchIndexSink) Close() {}
+
+func (s *SearchIndexSink) Search(word string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var hits []string
+	for _, no := range s.index[strings.ToLower(word)] {
+		hits = append(hits, s.lines[no])
+	}
+	return hits
+}
+
+// AsyncSink is a decorator: same LogSink interface, but the slow write happens on a
+// background goroutine. The buffered channel is the bounded queue.
+type AsyncSink struct {
+	target  LogSink
+	queue   chan string
+	dropped atomic.Int64
+	gate    sync.RWMutex // Write holds the read side, Close the write side
+	closed  bool
+	done    chan struct{}
+	once    sync.Once
+}
+
+func NewAsyncSink(target LogSink, capacity int) *AsyncSink {
+	a := &amp;AsyncSink{target: target, queue: make(chan string, capacity), done: make(chan struct{})}
+	go a.drain()
+	return a
+}
+
+func (a *AsyncSink) Write(line string) {
+	a.gate.RLock() // shared: writers never wait for each other
+	defer a.gate.RUnlock()
+	if a.closed {
+		a.dropped.Add(1)
+		return
+	}
+	select {
+	case a.queue &lt;- line: // room in the queue
+	default: // queue full: never block the caller, count the drop
+		a.dropped.Add(1)
+	}
+}
+
+func (a *AsyncSink) drain() {
+	for line := range a.queue { // ends when the channel is closed and empty
+		a.target.Write(line)
+	}
+	close(a.done)
+}
+
+func (a *AsyncSink) Close() {
+	a.once.Do(func() { // safe to call Close twice
+		a.gate.Lock() // waits only for writers already inside Write
+		a.closed = true
+		a.gate.Unlock()
+		close(a.queue) // Go's "poison pill": lines already queued are still written
+		&lt;-a.done       // wait for the writer goroutine to finish
+		a.target.Close()
+	})
+}
+
+func (a *AsyncSink) Dropped() int64 { return a.dropped.Load() }
+
+// ---------- Chain of Responsibility: one handler per destination ----------
+
+// Go has no abstract classes, so one struct does the job of LogHandler + SinkHandler.
+type LogHandler struct {
+	threshold LogLevel
+	formatter LogFormatter
+	sink      LogSink
+	next      *LogHandler
+}
+
+func (h *LogHandler) Handle(m LogMessage) {
+	if m.Level.AtLeast(h.threshold) {
+		h.sink.Write(h.formatter.Format(m))
+	}
+	if h.next != nil {
+		h.next.Handle(m) // pass-through chain: later handlers also see it
+	}
+}
+
+func (h *LogHandler) CloseAll() {
+	h.sink.Close()
+	if h.next != nil {
+		h.next.CloseAll()
+	}
+}
+
+// ---------- configuration (Builder) ----------
+
+type LoggerConfig struct {
+	MinLevel LogLevel
+	Head     *LogHandler
+	Clock    func() int64
+}
+
+type ConfigBuilder struct {
+	minLevel   LogLevel
+	head, tail *LogHandler
+	clock      func() int64
+}
+
+func NewConfig() *ConfigBuilder {
+	return &amp;ConfigBuilder{minLevel: INFO, clock: func() int64 { return time.Now().UnixMilli() }}
+}
+
+func (b *ConfigBuilder) MinLevel(l LogLevel) *ConfigBuilder  { b.minLevel = l; return b }
+func (b *ConfigBuilder) Clock(c func() int64) *ConfigBuilder { b.clock = c; return b }
+
+func (b *ConfigBuilder) Handler(threshold LogLevel, f LogFormatter, s LogSink) *ConfigBuilder {
+	h := &amp;LogHandler{threshold: threshold, formatter: f, sink: s}
+	if b.head == nil {
+		b.head, b.tail = h, h
+	} else {
+		b.tail.next = h
+		b.tail = h
+	}
+	return b
+}
+
+func (b *ConfigBuilder) Build() *LoggerConfig {
+	if b.head == nil {
+		panic("at least one handler needed")
+	}
+	return &amp;LoggerConfig{MinLevel: b.minLevel, Head: b.head, Clock: b.clock}
+}
+
+// ---------- the API callers see ----------
+
+type Logger struct {
+	name    string
+	manager *LogManager
+}
+
+func (l *Logger) Log(level LogLevel, text string) {
+	cfg := l.manager.Config()         // one atomic read per call
+	if !level.AtLeast(cfg.MinLevel) { // cheap early exit, nothing built
+		return
+	}
+	cfg.Head.Handle(LogMessage{cfg.Clock(), level, l.name, text})
+}
+func (l *Logger) Debug(t string) { l.Log(DEBUG, t) }
+func (l *Logger) Info(t string)  { l.Log(INFO, t) }
+func (l *Logger) Warn(t string)  { l.Log(WARN, t) }
+func (l *Logger) Error(t string) { l.Log(ERROR, t) }
+
+// LogManager: one per program (singleton) + a registry of named loggers.
+type LogManager struct {
+	mu      sync.Mutex
+	loggers map[string]*Logger
+	config  atomic.Pointer[LoggerConfig] // swapped as a whole; readers take no lock
+}
+
+var instance = newLogManager() // made once when the program starts (eager, like Java)
+
+func newLogManager() *LogManager {
+	m := &amp;LogManager{loggers: map[string]*Logger{}}
+	m.config.Store(NewConfig().Handler(INFO, PlainFormatter{}, &amp;ConsoleSink{}).Build())
+	return m
+}
+
+func GetLogManager() *LogManager { return instance }
+
+func (m *LogManager) GetLogger(name string) *Logger {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l, ok := m.loggers[name]; ok {
+		return l
+	}
+	l := &amp;Logger{name: name, manager: m}
+	m.loggers[name] = l
+	return l
+}
+
+func (m *LogManager) Config() *LoggerConfig { return m.config.Load() }
+
+func (m *LogManager) Configure(next *LoggerConfig) { // swap in one step; close the old chain
+	old := m.config.Swap(next)
+	if old != next {
+		old.Head.CloseAll()
+	}
+}
+
+func (m *LogManager) Shutdown() { m.Config().Head.CloseAll() }
+
+// ---------- demo + checks ----------
+
+var checks = 0
+
+func check(ok bool, what string) {
+	if !ok {
+		panic("FAILED: " + what)
+	}
+	checks++
+}
+
+// list prints lines like Java's List.toString: [a, b]
+func list(lines []string) string { return "[" + strings.Join(lines, ", ") + "]" }
+
+func main() {
+	var fakeTime atomic.Int64
+	fakeTime.Store(1_700_000_000_000)
+	tick := func() int64 { return fakeTime.Add(1) } // deterministic timestamps
+	all := &amp;MemorySink{}
+	alerts := &amp;MemorySink{}
+
+	lm := GetLogManager() // the one shared manager
+	lm.Configure(NewConfig().MinLevel(DEBUG).Clock(tick).
+		Handler(INFO, PlainFormatter{}, &amp;ConsoleSink{}).
+		Handler(DEBUG, JSONFormatter{}, all).
+		Handler(ERROR, PlainFormatter{}, alerts).
+		Build())
+
+	pay := lm.GetLogger("payments")
+	check(pay == lm.GetLogger("payments"), "same name gives same logger")
+
+	fmt.Println("== 1. levels walk the chain ==")
+	pay.Debug("cache warm")
+	pay.Info("charge started id=42")
+	pay.Warn("retrying gateway")
+	pay.Error("gateway timeout id=42")
+	check(len(all.Lines()) == 4, "json sink saw all 4")
+	check(len(alerts.Lines()) == 1, "alert sink saw only ERROR")
+	check(strings.Contains(alerts.Lines()[0], "[ERROR] payments - gateway timeout"), "alert text")
+	fmt.Println("json sink line 1: " + all.Lines()[0])
+
+	fmt.Println("== 2. raise the level at runtime ==")
+	quiet := &amp;MemorySink{}
+	lm.Configure(NewConfig().MinLevel(WARN).Clock(tick).
+		Handler(DEBUG, PlainFormatter{}, quiet).Build())
+	pay.Info("hidden")
+	pay.Warn("shown")
+	check(len(quiet.Lines()) == 1 &amp;&amp; strings.Contains(quiet.Lines()[0], "shown"), "min level filter")
+	fmt.Println("after WARN filter: " + list(quiet.Lines()))
+
+	fmt.Println("== 3. async sink, 4 threads x 2500 lines ==")
+	slow := &amp;MemorySink{}
+	async := NewAsyncSink(slow, 20_000)
+	lm.Configure(NewConfig().MinLevel(INFO).Clock(tick).
+		Handler(INFO, PlainFormatter{}, async).Build())
+	var wg sync.WaitGroup
+	for t := 0; t &lt; 4; t++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			l := lm.GetLogger(fmt.Sprintf("worker-%d", id))
+			for i := 0; i &lt; 2500; i++ {
+				l.Info(fmt.Sprintf("job %d", i))
+			}
+		}(t)
+	}
+	wg.Wait()
+	check(true, "workers finished")
+	lm.Shutdown() // drains the queue before returning
+	check(int64(len(slow.Lines()))+async.Dropped() == 10_000, "every line written or counted as dropped")
+	check(async.Dropped() == 0, "queue was big enough: nothing dropped")
+	fmt.Printf("async lines written: %d, dropped: %d\n", len(slow.Lines()), async.Dropped())
+
+	fmt.Println("== 4. tiny queue drops instead of blocking ==")
+	sink2 := &amp;MemorySink{}
+	tiny := NewAsyncSink(&amp;slowSink{sink2}, 4)
+	for i := 0; i &lt; 200; i++ {
+		tiny.Write(fmt.Sprintf("burst %d", i))
+	}
+	tiny.Close()
+	check(int64(len(sink2.Lines()))+tiny.Dropped() == 200, "written + dropped == sent")
+	check(tiny.Dropped() &gt; 0, "some lines dropped under burst")
+	fmt.Printf("burst of 200: written + dropped = %d, some dropped = %t\n",
+		int64(len(sink2.Lines()))+tiny.Dropped(), tiny.Dropped() &gt; 0)
+
+	fmt.Println("== 4b. close() races with writers ==")
+	sink3 := &amp;MemorySink{}
+	racing := NewAsyncSink(sink3, 1_000)
+	var attempted atomic.Int64
+	var started sync.WaitGroup
+	var writers sync.WaitGroup
+	started.Add(4)
+	for t := 0; t &lt; 4; t++ {
+		writers.Add(1)
+		go func() {
+			defer writers.Done()
+			started.Done()
+			for i := 0; i &lt; 5_000; i++ {
+				racing.Write(fmt.Sprintf("w %d", i))
+				attempted.Add(1)
+			}
+		}()
+	}
+	started.Wait()
+	racing.Close() // lands in the middle of the writes
+	writers.Wait()
+	check(true, "racing writers finished")
+	ok := int64(len(sink3.Lines()))+racing.Dropped() == attempted.Load()
+	check(ok, "close during writes: written + dropped == attempted")
+	fmt.Printf("close during writes: written + dropped == attempted (%d): %t\n", attempted.Load(), ok)
+
+	fmt.Println("== 5. file sink ==")
+	tmp, err := os.CreateTemp("", "lld-logger-*.log")
+	if err != nil {
+		panic(err)
+	}
+	tmp.Close()
+	fileSink, err := NewFileSink(tmp.Name())
+	if err != nil {
+		panic(err)
+	}
+	lm.Configure(NewConfig().Clock(tick).Handler(INFO, PlainFormatter{}, fileSink).Build())
+	lm.GetLogger("orders").Info("order placed")
+	lm.GetLogger("orders").Error("order failed")
+	lm.Shutdown()
+	data, err := os.ReadFile(tmp.Name())
+	if err != nil {
+		panic(err)
+	}
+	fileLines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	check(len(fileLines) == 2, "two lines in file")
+	os.Remove(tmp.Name())
+	fmt.Printf("file had %d lines\n", len(fileLines))
+
+	fmt.Println("== 6. follow-up: search logs by word ==")
+	idx := NewSearchIndexSink()
+	lm.Configure(NewConfig().Clock(tick).Handler(INFO, PlainFormatter{}, idx).Build())
+	api := lm.GetLogger("api")
+	api.Info("user 7 login ok")
+	api.Error("user 9 login failed")
+	api.Info("cart updated")
+	check(len(idx.Search("login")) == 2, "two lines contain login")
+	check(len(idx.Search("FAILED")) == 1, "search ignores case")
+	fmt.Printf("search 'login' -&gt; %d hits; 'failed' -&gt; %s\n", len(idx.Search("login")), list(idx.Search("failed")))
+
+	fmt.Printf("All %d checks passed\n", checks)
+}
+
+// slowSink takes 1 ms per line, so a burst fills the tiny queue.
+type slowSink struct{ inner *MemorySink }
+
+func (s *slowSink) Write(line string) { time.Sleep(time.Millisecond); s.inner.Write(line) }
+func (s *slowSink) Close()            {}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Logging framework in C++14: levels, a chain of handlers, formatter and sink strategies,
+// an async sink (decorator) and one shared LogManager (singleton).
+// Windows (MinGW g++ 6.3, no std::thread): g++ -std=c++14 -Wall -O2 main.cpp -o logger &amp;&amp; ./logger
+// Linux (real background thread):           g++ -std=c++14 -Wall -O2 -pthread -DHAVE_STD_MUTEX main.cpp -o logger &amp;&amp; ./logger
+// Without HAVE_STD_MUTEX the async sink has no writer thread: lines wait in the queue until
+// close() writes them, and the "threads" in the demo run one after another. Same output.
+#include &lt;atomic&gt;
+#include &lt;cctype&gt;
+#include &lt;ctime&gt;
+#include &lt;cstdio&gt;
+#include &lt;deque&gt;
+#include &lt;fstream&gt;
+#include &lt;functional&gt;
+#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;mutex&gt;   // std::lock_guard (MinGW has it even without std::mutex)
+#include &lt;set&gt;
+#include &lt;sstream&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+#ifdef HAVE_STD_MUTEX
+#include &lt;chrono&gt;
+#include &lt;condition_variable&gt;
+#include &lt;thread&gt;
+typedef std::mutex Mutex;
+#else
+// MinGW g++ 6.3 has no std::mutex. This do-nothing Mutex has the same lock()/unlock(),
+// so the same code compiles both ways and runs single-threaded here.
+struct Mutex { void lock() {} void unlock() {} };
+#endif
+typedef std::lock_guard&lt;Mutex&gt; Lock;   // locks now, unlocks at the end of the block
+
+// ---------- model ----------
+enum class LogLevel { DEBUG = 10, INFO = 20, WARN = 30, ERROR = 40, FATAL = 50 };
+
+std::string levelName(LogLevel l) {
+    switch (l) {
+        case LogLevel::DEBUG: return "DEBUG";
+        case LogLevel::INFO: return "INFO";
+        case LogLevel::WARN: return "WARN";
+        case LogLevel::ERROR: return "ERROR";
+        default: return "FATAL";
+    }
+}
+bool atLeast(LogLevel a, LogLevel b) { return static_cast&lt;int&gt;(a) &gt;= static_cast&lt;int&gt;(b); }
+
+struct LogMessage {                       // never changed after it is made: safe to share
+    const long long epochMillis;
+    const LogLevel level;
+    const std::string logger, text;
+};
+
+// ---------- Strategy 1: how a line looks ----------
+struct LogFormatter {                     // an interface: only pure virtual methods
+    virtual ~LogFormatter() {}
+    virtual std::string format(const LogMessage&amp; m) const = 0;
+};
+
+struct PlainFormatter : LogFormatter {
+    std::string format(const LogMessage&amp; m) const override {
+        char lvl[8];
+        std::snprintf(lvl, sizeof lvl, "%-5s", levelName(m.level).c_str());
+        return std::to_string(m.epochMillis) + " [" + lvl + "] " + m.logger + " - " + m.text;
+    }
+};
+
+struct JsonFormatter : LogFormatter {
+    static std::string esc(const std::string&amp; s) {
+        std::string out;
+        for (char c : s) { if (c == '\\' || c == '"') out += '\\'; out += c; }
+        return out;
+    }
+    std::string format(const LogMessage&amp; m) const override {
+        return "{\"ts\":" + std::to_string(m.epochMillis) + ",\"level\":\"" + levelName(m.level)
+             + "\",\"logger\":\"" + esc(m.logger) + "\",\"msg\":\"" + esc(m.text) + "\"}";
+    }
+};
+
+// ---------- Strategy 2: where a line goes ----------
+struct LogSink {
+    virtual ~LogSink() {}
+    virtual void write(const std::string&amp; line) = 0;
+    virtual void close() {}
+};
+
+struct ConsoleSink : LogSink {
+    Mutex mu;
+    void write(const std::string&amp; line) override { Lock g(mu); std::cout &lt;&lt; line &lt;&lt; "\n"; }
+};
+
+struct MemorySink : LogSink {             // keeps lines in memory: handy in tests
+    Mutex mu;
+    std::vector&lt;std::string&gt; data;
+    void write(const std::string&amp; line) override { Lock g(mu); data.push_back(line); }
+    std::vector&lt;std::string&gt; lines() { Lock g(mu); return data; }   // a copy
+};
+
+struct FileSink : LogSink {
+    Mutex mu;
+    std::ofstream out;
+    explicit FileSink(const std::string&amp; path) : out(path, std::ios::app) {
+        if (!out) throw std::runtime_error("cannot open " + path);
+    }
+    void write(const std::string&amp; line) override {
+        Lock g(mu);
+        out &lt;&lt; line &lt;&lt; "\n";
+        if (!out) std::cerr &lt;&lt; "log write failed\n";
+    }
+    void close() override { Lock g(mu); if (out.is_open()) out.close(); }
+};
+
+// Follow-up "search logs by a word": word -&gt; line numbers.
+struct SearchIndexSink : LogSink {
+    Mutex mu;
+    std::vector&lt;std::string&gt; data;
+    std::map&lt;std::string, std::set&lt;int&gt;&gt; index;
+    void write(const std::string&amp; line) override {
+        Lock g(mu);
+        int no = static_cast&lt;int&gt;(data.size());
+        data.push_back(line);
+        std::string word;
+        for (size_t i = 0; i &lt;= line.size(); i++) {
+            char c = i &lt; line.size() ? static_cast&lt;char&gt;(std::tolower(line[i])) : ' ';
+            if ((c &gt;= 'a' &amp;&amp; c &lt;= 'z') || (c &gt;= '0' &amp;&amp; c &lt;= '9')) word += c;
+            else if (!word.empty()) { index[word].insert(no); word.clear(); }
+        }
+    }
+    std::vector&lt;std::string&gt; search(std::string word) {
+        Lock g(mu);
+        for (auto&amp; c : word) c = static_cast&lt;char&gt;(std::tolower(c));
+        std::vector&lt;std::string&gt; hits;
+        auto it = index.find(word);
+        if (it != index.end()) for (int no : it-&gt;second) hits.push_back(data[no]);
+        return hits;
+    }
+};
+
+// Decorator: same LogSink interface; the slow write happens on a background thread.
+class AsyncSink : public LogSink {
+    std::shared_ptr&lt;LogSink&gt; target_;
+    size_t capacity_;
+    std::deque&lt;std::string&gt; queue_;
+    std::atomic&lt;long&gt; dropped_{0};
+    bool closed_ = false;
+    Mutex mu_;                            // guards queue_ and closed_
+#ifdef HAVE_STD_MUTEX
+    std::condition_variable cv_;
+    std::thread worker_;
+    void drain() {
+        while (true) {
+            std::unique_lock&lt;std::mutex&gt; g(mu_);
+            cv_.wait(g, [this] { return !queue_.empty() || closed_; });
+            if (queue_.empty()) return;   // closed and nothing left: stop
+            std::string line = queue_.front();
+            queue_.pop_front();
+            g.unlock();                   // never hold the queue lock during slow I/O
+            target_-&gt;write(line);
+        }
+    }
+#endif
+public:
+    AsyncSink(std::shared_ptr&lt;LogSink&gt; target, size_t capacity)
+        : target_(std::move(target)), capacity_(capacity) {
+#ifdef HAVE_STD_MUTEX
+        worker_ = std::thread([this] { drain(); });
+#endif
+    }
+    void write(const std::string&amp; line) override {
+        {
+            Lock g(mu_);                  // "closed?" check and push happen under one lock
+            if (closed_ || queue_.size() &gt;= capacity_) { ++dropped_; return; }   // never wait
+            queue_.push_back(line);
+        }
+#ifdef HAVE_STD_MUTEX
+        cv_.notify_one();
+#endif
+    }
+    void close() override {
+        {
+            Lock g(mu_);
+            if (closed_) return;          // safe to close twice
+            closed_ = true;               // later writes are counted as dropped
+        }
+#ifdef HAVE_STD_MUTEX
+        cv_.notify_one();
+        worker_.join();                   // the worker writes every queued line first
+#else
+        while (!queue_.empty()) { target_-&gt;write(queue_.front()); queue_.pop_front(); }
+#endif
+        target_-&gt;close();
+    }
+    ~AsyncSink() { close(); }
+    long dropped() const { return dropped_.load(); }
+};
+
+// ---------- Chain of Responsibility: one handler per destination ----------
+class LogHandler {                        // abstract: emit() is filled in by a subclass
+    LogLevel threshold_;
+    std::shared_ptr&lt;LogHandler&gt; next_;
+protected:
+    virtual void emit(const LogMessage&amp; m) = 0;
+    virtual void close() {}
+public:
+    explicit LogHandler(LogLevel t) : threshold_(t) {}
+    virtual ~LogHandler() {}
+    void setNext(std::shared_ptr&lt;LogHandler&gt; n) { next_ = std::move(n); }
+    void handle(const LogMessage&amp; m) {
+        if (atLeast(m.level, threshold_)) emit(m);
+        if (next_) next_-&gt;handle(m);      // pass-through chain: later handlers also see it
+    }
+    void closeAll() { close(); if (next_) next_-&gt;closeAll(); }
+};
+
+class SinkHandler : public LogHandler {
+    std::shared_ptr&lt;LogFormatter&gt; formatter_;
+    std::shared_ptr&lt;LogSink&gt; sink_;
+protected:
+    void emit(const LogMessage&amp; m) override { sink_-&gt;write(formatter_-&gt;format(m)); }
+    void close() override { sink_-&gt;close(); }
+public:
+    SinkHandler(LogLevel t, std::shared_ptr&lt;LogFormatter&gt; f, std::shared_ptr&lt;LogSink&gt; s)
+        : LogHandler(t), formatter_(std::move(f)), sink_(std::move(s)) {}
+};
+
+// ---------- configuration (Builder) ----------
+struct LoggerConfig {
+    LogLevel minLevel;
+    std::shared_ptr&lt;LogHandler&gt; head;
+    std::function&lt;long long()&gt; clock;
+
+    class Builder {
+        LogLevel minLevel_ = LogLevel::INFO;
+        std::shared_ptr&lt;LogHandler&gt; head_, tail_;
+        std::function&lt;long long()&gt; clock_ = [] {
+            return static_cast&lt;long long&gt;(std::time(nullptr)) * 1000;
+        };
+    public:
+        Builder&amp; minLevel(LogLevel l) { minLevel_ = l; return *this; }
+        Builder&amp; clock(std::function&lt;long long()&gt; c) { clock_ = std::move(c); return *this; }
+        Builder&amp; handler(LogLevel t, std::shared_ptr&lt;LogFormatter&gt; f, std::shared_ptr&lt;LogSink&gt; s) {
+            auto h = std::make_shared&lt;SinkHandler&gt;(t, std::move(f), std::move(s));
+            if (!head_) head_ = tail_ = h; else { tail_-&gt;setNext(h); tail_ = h; }
+            return *this;
+        }
+        std::shared_ptr&lt;const LoggerConfig&gt; build() {
+            if (!head_) throw std::logic_error("at least one handler needed");
+            return std::make_shared&lt;const LoggerConfig&gt;(LoggerConfig{minLevel_, head_, clock_});
+        }
+    };
+    static Builder builder() { return Builder(); }
+};
+
+// ---------- the API callers see ----------
+class LogManager;
+
+class Logger {
+    std::string name_;
+    LogManager&amp; manager_;
+public:
+    Logger(std::string name, LogManager&amp; m) : name_(std::move(name)), manager_(m) {}
+    void log(LogLevel level, const std::string&amp; text);
+    void debug(const std::string&amp; t) { log(LogLevel::DEBUG, t); }
+    void info(const std::string&amp; t) { log(LogLevel::INFO, t); }
+    void warn(const std::string&amp; t) { log(LogLevel::WARN, t); }
+    void error(const std::string&amp; t) { log(LogLevel::ERROR, t); }
+};
+
+// Singleton + registry of named loggers.
+class LogManager {
+    Mutex mu_;
+    std::map&lt;std::string, std::unique_ptr&lt;Logger&gt;&gt; loggers_;
+    std::shared_ptr&lt;const LoggerConfig&gt; config_;   // swapped as a whole, never edited
+    LogManager() {
+        config_ = LoggerConfig::builder()
+            .handler(LogLevel::INFO, std::make_shared&lt;PlainFormatter&gt;(), std::make_shared&lt;ConsoleSink&gt;())
+            .build();
+    }
+public:
+    static LogManager&amp; get() { static LogManager inst; return inst; }   // thread-safe since C++11
+    LogManager(const LogManager&amp;) = delete;
+    LogManager&amp; operator=(const LogManager&amp;) = delete;
+
+    Logger&amp; getLogger(const std::string&amp; name) {
+        Lock g(mu_);
+        std::unique_ptr&lt;Logger&gt;&amp; slot = loggers_[name];
+        if (!slot) slot.reset(new Logger(name, *this));
+        return *slot;
+    }
+    std::shared_ptr&lt;const LoggerConfig&gt; config() { return std::atomic_load(&amp;config_); }
+    void configure(std::shared_ptr&lt;const LoggerConfig&gt; next) {   // swap in one step
+        auto old = std::atomic_exchange(&amp;config_, next);
+        if (old != next) old-&gt;head-&gt;closeAll();
+    }
+    void shutdown() { config()-&gt;head-&gt;closeAll(); }
+};
+
+void Logger::log(LogLevel level, const std::string&amp; text) {
+    auto cfg = manager_.config();                  // one atomic read per call
+    if (!atLeast(level, cfg-&gt;minLevel)) return;    // cheap early exit, nothing built
+    cfg-&gt;head-&gt;handle(LogMessage{cfg-&gt;clock(), level, name_, text});
+}
+
+// ---------- demo + checks ----------
+static int checks = 0;
+void check(bool ok, const std::string&amp; what) {
+    if (!ok) throw std::runtime_error("FAILED: " + what);
+    checks++;
+}
+
+// list() prints lines like Java's List.toString: [a, b]
+std::string list(const std::vector&lt;std::string&gt;&amp; v) {
+    std::string s = "[";
+    for (size_t i = 0; i &lt; v.size(); i++) s += (i ? ", " : "") + v[i];
+    return s + "]";
+}
+
+// Runs n jobs on n threads, or one after another when there are no threads.
+void runJobs(int n, const std::function&lt;void(int)&gt;&amp; job) {
+#ifdef HAVE_STD_MUTEX
+    std::vector&lt;std::thread&gt; ts;
+    for (int i = 0; i &lt; n; i++) ts.emplace_back(job, i);
+    for (auto&amp; t : ts) t.join();
+#else
+    for (int i = 0; i &lt; n; i++) job(i);
+#endif
+}
+
+// SlowSink takes 1 ms per line (when threads exist), so a burst fills the tiny queue.
+struct SlowSink : LogSink {
+    std::shared_ptr&lt;MemorySink&gt; inner;
+    explicit SlowSink(std::shared_ptr&lt;MemorySink&gt; s) : inner(std::move(s)) {}
+    void write(const std::string&amp; line) override {
+#ifdef HAVE_STD_MUTEX
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#endif
+        inner-&gt;write(line);
+    }
+};
+
+int main() {
+    std::atomic&lt;long long&gt; fakeTime(1700000000000LL);
+    auto tick = [&amp;fakeTime] { return ++fakeTime; };   // deterministic timestamps
+    auto plain = std::make_shared&lt;PlainFormatter&gt;();
+    auto json = std::make_shared&lt;JsonFormatter&gt;();
+    auto all = std::make_shared&lt;MemorySink&gt;();
+    auto alerts = std::make_shared&lt;MemorySink&gt;();
+
+    LogManager&amp; lm = LogManager::get();            // the one shared manager
+    lm.configure(LoggerConfig::builder()
+        .minLevel(LogLevel::DEBUG)
+        .clock(tick)
+        .handler(LogLevel::INFO, plain, std::make_shared&lt;ConsoleSink&gt;())
+        .handler(LogLevel::DEBUG, json, all)
+        .handler(LogLevel::ERROR, plain, alerts)
+        .build());
+
+    Logger&amp; pay = lm.getLogger("payments");
+    check(&amp;pay == &amp;lm.getLogger("payments"), "same name gives same logger");
+
+    std::cout &lt;&lt; "== 1. levels walk the chain ==\n";
+    pay.debug("cache warm");
+    pay.info("charge started id=42");
+    pay.warn("retrying gateway");
+    pay.error("gateway timeout id=42");
+    check(all-&gt;lines().size() == 4, "json sink saw all 4");
+    check(alerts-&gt;lines().size() == 1, "alert sink saw only ERROR");
+    check(alerts-&gt;lines()[0].find("[ERROR] payments - gateway timeout") != std::string::npos, "alert text");
+    std::cout &lt;&lt; "json sink line 1: " &lt;&lt; all-&gt;lines()[0] &lt;&lt; "\n";
+
+    std::cout &lt;&lt; "== 2. raise the level at runtime ==\n";
+    auto quiet = std::make_shared&lt;MemorySink&gt;();
+    lm.configure(LoggerConfig::builder().minLevel(LogLevel::WARN).clock(tick)
+        .handler(LogLevel::DEBUG, plain, quiet).build());
+    pay.info("hidden");
+    pay.warn("shown");
+    check(quiet-&gt;lines().size() == 1 &amp;&amp; quiet-&gt;lines()[0].find("shown") != std::string::npos, "min level filter");
+    std::cout &lt;&lt; "after WARN filter: " &lt;&lt; list(quiet-&gt;lines()) &lt;&lt; "\n";
+
+    std::cout &lt;&lt; "== 3. async sink, 4 threads x 2500 lines ==\n";
+    auto slow = std::make_shared&lt;MemorySink&gt;();
+    auto async = std::make_shared&lt;AsyncSink&gt;(slow, 20000);
+    lm.configure(LoggerConfig::builder().minLevel(LogLevel::INFO).clock(tick)
+        .handler(LogLevel::INFO, plain, async).build());
+    runJobs(4, [&amp;lm](int id) {
+        Logger&amp; l = lm.getLogger("worker-" + std::to_string(id));
+        for (int i = 0; i &lt; 2500; i++) l.info("job " + std::to_string(i));
+    });
+    check(true, "workers finished");
+    lm.shutdown();                                 // drains the queue before returning
+    check(slow-&gt;lines().size() + async-&gt;dropped() == 10000, "every line written or counted as dropped");
+    check(async-&gt;dropped() == 0, "queue was big enough: nothing dropped");
+    std::cout &lt;&lt; "async lines written: " &lt;&lt; slow-&gt;lines().size() &lt;&lt; ", dropped: " &lt;&lt; async-&gt;dropped() &lt;&lt; "\n";
+
+    std::cout &lt;&lt; "== 4. tiny queue drops instead of blocking ==\n";
+    auto sink2 = std::make_shared&lt;MemorySink&gt;();
+    AsyncSink tiny(std::make_shared&lt;SlowSink&gt;(sink2), 4);
+    for (int i = 0; i &lt; 200; i++) tiny.write("burst " + std::to_string(i));
+    tiny.close();
+    check(sink2-&gt;lines().size() + tiny.dropped() == 200, "written + dropped == sent");
+    check(tiny.dropped() &gt; 0, "some lines dropped under burst");
+    std::cout &lt;&lt; "burst of 200: written + dropped = " &lt;&lt; sink2-&gt;lines().size() + tiny.dropped()
+              &lt;&lt; ", some dropped = " &lt;&lt; (tiny.dropped() &gt; 0 ? "true" : "false") &lt;&lt; "\n";
+
+    std::cout &lt;&lt; "== 4b. close() races with writers ==\n";
+    auto sink3 = std::make_shared&lt;MemorySink&gt;();
+    AsyncSink racing(sink3, 1000);
+    std::atomic&lt;long&gt; attempted(0);
+    auto writer = [&amp;](int) {
+        for (int i = 0; i &lt; 5000; i++) { racing.write("w " + std::to_string(i)); ++attempted; }
+    };
+#ifdef HAVE_STD_MUTEX
+    std::atomic&lt;int&gt; started(0);
+    std::vector&lt;std::thread&gt; writers;
+    for (int t = 0; t &lt; 4; t++) writers.emplace_back([&amp;, t] { ++started; writer(t); });
+    while (started.load() &lt; 4) std::this_thread::yield();
+    racing.close();                                // lands in the middle of the writes
+    for (auto&amp; t : writers) t.join();
+#else
+    writer(0); writer(1);                          // no threads: close between the writers
+    racing.close();
+    writer(2); writer(3);
+#endif
+    check(true, "racing writers finished");
+    bool ok = static_cast&lt;long&gt;(sink3-&gt;lines().size()) + racing.dropped() == attempted.load();
+    check(ok, "close during writes: written + dropped == attempted");
+    std::cout &lt;&lt; "close during writes: written + dropped == attempted (" &lt;&lt; attempted.load() &lt;&lt; "): "
+              &lt;&lt; (ok ? "true" : "false") &lt;&lt; "\n";
+
+    std::cout &lt;&lt; "== 5. file sink ==\n";
+    std::string path = "lld-logger-demo.log";
+    std::remove(path.c_str());
+    lm.configure(LoggerConfig::builder().clock(tick)
+        .handler(LogLevel::INFO, plain, std::make_shared&lt;FileSink&gt;(path)).build());
+    lm.getLogger("orders").info("order placed");
+    lm.getLogger("orders").error("order failed");
+    lm.shutdown();
+    std::ifstream in(path);
+    std::vector&lt;std::string&gt; fileLines;
+    for (std::string l; std::getline(in, l);) fileLines.push_back(l);
+    in.close();
+    check(fileLines.size() == 2, "two lines in file");
+    std::remove(path.c_str());
+    std::cout &lt;&lt; "file had " &lt;&lt; fileLines.size() &lt;&lt; " lines\n";
+
+    std::cout &lt;&lt; "== 6. follow-up: search logs by word ==\n";
+    auto idx = std::make_shared&lt;SearchIndexSink&gt;();
+    lm.configure(LoggerConfig::builder().clock(tick).handler(LogLevel::INFO, plain, idx).build());
+    Logger&amp; api = lm.getLogger("api");
+    api.info("user 7 login ok");
+    api.error("user 9 login failed");
+    api.info("cart updated");
+    check(idx-&gt;search("login").size() == 2, "two lines contain login");
+    check(idx-&gt;search("FAILED").size() == 1, "search ignores case");
+    std::cout &lt;&lt; "search 'login' -&gt; " &lt;&lt; idx-&gt;search("login").size() &lt;&lt; " hits; 'failed' -&gt; "
+              &lt;&lt; list(idx-&gt;search("failed")) &lt;&lt; "\n";
+
+    std::cout &lt;&lt; "All " &lt;&lt; checks &lt;&lt; " checks passed\n";
+    return 0;
+}</code></pre>
+    </div>
+  </div>
+  <h3>Demo output</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre class="terminal"><code>$ javac -d out Main.java &amp;&amp; java -cp out Main
+== 1. levels walk the chain ==
+1700000000002 [INFO ] payments - charge started id=42
+1700000000003 [WARN ] payments - retrying gateway
+1700000000004 [ERROR] payments - gateway timeout id=42
+json sink line 1: {"ts":1700000000001,"level":"DEBUG","logger":"payments","msg":"cache warm"}
+== 2. raise the level at runtime ==
+after WARN filter: [1700000000005 [WARN ] payments - shown]
+== 3. async sink, 4 threads x 2500 lines ==
+async lines written: 10000, dropped: 0
+== 4. tiny queue drops instead of blocking ==
+burst of 200: written + dropped = 200, some dropped = true
+== 4b. close() races with writers ==
+close during writes: written + dropped == attempted (20000): true
+== 5. file sink ==
+file had 2 lines
+== 6. follow-up: search logs by word ==
+search 'login' -&gt; 2 hits; 'failed' -&gt; [1700000010009 [ERROR] api - user 9 login failed]
+All 15 checks passed</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre class="terminal"><code>$ go run .
+== 1. levels walk the chain ==
+1700000000002 [INFO ] payments - charge started id=42
+1700000000003 [WARN ] payments - retrying gateway
+1700000000004 [ERROR] payments - gateway timeout id=42
+json sink line 1: {"ts":1700000000001,"level":"DEBUG","logger":"payments","msg":"cache warm"}
+== 2. raise the level at runtime ==
+after WARN filter: [1700000000005 [WARN ] payments - shown]
+== 3. async sink, 4 threads x 2500 lines ==
+async lines written: 10000, dropped: 0
+== 4. tiny queue drops instead of blocking ==
+burst of 200: written + dropped = 200, some dropped = true
+== 4b. close() races with writers ==
+close during writes: written + dropped == attempted (20000): true
+== 5. file sink ==
+file had 2 lines
+== 6. follow-up: search logs by word ==
+search 'login' -&gt; 2 hits; 'failed' -&gt; [1700000010009 [ERROR] api - user 9 login failed]
+All 15 checks passed</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre class="terminal"><code>$ g++ -std=c++14 -Wall -O2 -pthread -DHAVE_STD_MUTEX main.cpp -o logger &amp;&amp; ./logger    # Linux, g++ 13.3: real writer thread
+== 1. levels walk the chain ==
+1700000000002 [INFO ] payments - charge started id=42
+1700000000003 [WARN ] payments - retrying gateway
+1700000000004 [ERROR] payments - gateway timeout id=42
+json sink line 1: {"ts":1700000000001,"level":"DEBUG","logger":"payments","msg":"cache warm"}
+== 2. raise the level at runtime ==
+after WARN filter: [1700000000005 [WARN ] payments - shown]
+== 3. async sink, 4 threads x 2500 lines ==
+async lines written: 10000, dropped: 0
+== 4. tiny queue drops instead of blocking ==
+burst of 200: written + dropped = 200, some dropped = true
+== 4b. close() races with writers ==
+close during writes: written + dropped == attempted (20000): true
+== 5. file sink ==
+file had 2 lines
+== 6. follow-up: search logs by word ==
+search 'login' -&gt; 2 hits; 'failed' -&gt; [1700000010009 [ERROR] api - user 9 login failed]
+All 15 checks passed</code></pre>
+    </div>
+  </div>
+  <p>What the demo shows:</p>
+  <ul>
+    <li><b>Step 1</b>: DEBUG reaches only the JSON memory sink; INFO and WARN also reach the console; ERROR reaches all three.</li>
+    <li><b>Step 2</b>: after raising the global level to WARN, <code>info("hidden")</code> does nothing at all.</li>
+    <li><b>Step 3</b>: 4 threads write 2,500 lines each through the async sink. All 10,000 are written, none dropped.</li>
+    <li><b>Steps 4 and 4b</b>: a queue of 4 drops lines in a burst instead of making callers wait, and <code>close()</code> in the middle of writes loses nothing silently: every line is either written or counted as dropped.</li>
+    <li><b>Steps 5 and 6</b>: a real file sink, and the "search by word" follow-up.</li>
+  </ul>

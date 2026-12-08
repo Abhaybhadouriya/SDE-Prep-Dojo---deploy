@@ -1,0 +1,305 @@
+
+        <h2>Deep dives</h2>
+
+        <h3>1. Never match a player into two games</h3>
+        <p>Everyday example first: two shop assistants both see the last cake on the shelf and both promise it to a customer. Now two customers expect one cake. The fix: whoever <em>takes the cake off the shelf</em> first gets it; the other finds the shelf empty.</p>
+        <p>Matchmaking runs on several copies (instances) so it keeps working if one dies. At 3,400 waiting players per second, two matchmakers will sometimes pick the same waiting player at the same moment. This is a classic <strong>contention</strong> problem (many workers wanting the same thing at once; see <a href="{{BASE}}hld/p02">Dealing with Contention</a>) and a <a href="{{BASE}}interview/glossary#race-condition"><strong>race condition</strong></a> (the result depends on who is faster).</p>
+        <ol class="steps">
+          <li><strong>Naive</strong> Read the queue, pick two players, remove them, create the game. Two matchmakers can both read Bob before either removes him. Bob gets two games.</li>
+          <li><strong>Better: atomic claim</strong> Do the whole "find a neighbour + remove both" step in one Redis Lua script. Redis runs a script as one step on a single shard, with no other command in between, so only one script can remove Bob. <code>ZREM</code> (remove from a sorted set) reports a removal to exactly one caller.</li>
+          <li><strong>Extra guard: player status lock</strong> Before creating the game, change <code>player:{id}:status</code> from <code>searching</code> to <code>in_game:{gameId}</code> with a <a href="{{BASE}}interview/glossary#cas">compare-and-set</a> ("change it only if it still says searching"). If either change fails, undo and put the other player back in the queue.</li>
+          <li><strong>Scale out</strong> Split the queue by <b>time control + region</b> (blitz-EU, blitz-NA, bullet-EU). Each bucket is a separate sorted set with one owner, so no pairing across buckets is needed. Hello Interview asks what to do when matchmaking outgrows Postgres. This is the answer: an in-memory sorted structure per bucket, split so each bucket has a single writer.</li>
+        </ol>
+        <p>The caller must already be in the queue (the join API runs <code>ZADD mm:blitz:eu &lt;rating&gt; &lt;userId&gt;</code>). The script removes <b>the caller and the opponent together</b>, and it first checks that the caller is still waiting. Without that first check, a subtle bug remains: Bob's script removes Alice and Bob; then Alice's own matchmaker loop runs the script for Alice, finds Carol, and matches Alice a second time. Guarding only the opponent is not enough; you must guard both sides.</p>
+<pre><code class="language-lua">-- KEYS[1] = mm:blitz:eu   ARGV[1] = my userId  ARGV[2] = my rating  ARGV[3] = window
+if not redis.call('ZSCORE', KEYS[1], ARGV[1]) then
+  return 'ALREADY_MATCHED'                     -- someone else already paired me
+end
+local lo = tonumber(ARGV[2]) - tonumber(ARGV[3])
+local hi = tonumber(ARGV[2]) + tonumber(ARGV[3])
+local cands = redis.call('ZRANGEBYSCORE', KEYS[1], lo, hi, 'LIMIT', 0, 5)
+for _, c in ipairs(cands) do
+  if c ~= ARGV[1] then
+    if redis.call('ZREM', KEYS[1], c, ARGV[1]) == 2 then  -- both removed, atomically
+      return c                                   -- opponent found
+    end
+  end
+end
+return nil                                     -- keep waiting, widen window later</code></pre>
+        <p>What the script does, line by line:</p>
+        <ul>
+          <li><b><code>ZSCORE</code></b>: "am I still in the queue?" If not, someone already paired me, so stop.</li>
+          <li><b><code>lo</code> and <code>hi</code></b>: the rating window. Rating 1720 with window 50 gives 1670 to 1770.</li>
+          <li><b><code>ZRANGEBYSCORE ... LIMIT 0 5</code></b>: up to 5 waiting players with a rating in that window.</li>
+          <li><b><code>ZREM ... == 2</code></b>: remove both players at once; 2 means both were removed.</li>
+        </ul>
+        <p>Because Redis runs the whole script without mixing in other commands, the <code>== 2</code> check is only a safety net: inside one script it always holds once the caller passed the first check. The caller then sets both players' status keys (step 3 above) before creating the game.</p>
+        <p>The rating window should <b>widen with wait time</b>: start at +/- 50, add 25 every 3 seconds, and stop at +/- 400. Example: after 9 seconds, the window is 50 + 3 x 25 = +/- 125. That trades match quality for wait time, and it is a knob product owners love to tune.</p>
+
+        <h3>2. Scaling to 500K concurrent games on many servers</h3>
+        <p>Everyday example first: an exam hall with 50 invigilators. Each candidate's answer sheet is handled by exactly one invigilator, chosen by roll number. If two invigilators both collected the same sheet, marks could be added twice.</p>
+        <p>Each game must have exactly one owner, and every message about it must reach that owner. Options:</p>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Approach</th><th>How</th><th>Good</th><th>Bad</th></tr></thead>
+            <tbody>
+              <tr><td>Stateless servers + database lock per move</td><td>Any server loads the game from Redis, checks the move, writes back with a version check (<a href="{{BASE}}interview/glossary#optimistic-locking">optimistic locking</a>)</td><td>Simple failover (switching to another server)</td><td>An extra round trip and a fight over the same row on every move; clocks need a separate timer service</td></tr>
+              <tr><td><b>Sticky owner (one actor per game)</b></td><td>Consistent hashing on <code>gameId</code> picks the game server. It keeps the game in memory as an <strong>actor</strong> (a small object that handles its own messages one at a time) with its own timer</td><td>One writer, no locks, moves take microseconds, timers are local</td><td>Needs routing, ownership <a href="{{BASE}}interview/glossary#lease">leases</a> and journal-based failover</td></tr>
+              <tr><td>Connect players straight to the game server</td><td>The matchmaker returns the owner's address; phones open a socket to it</td><td>One less hop</td><td>A flood of reconnects when a server restarts; hard to put behind a normal load balancer; mixes connection and game jobs</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Pick the <b>sticky owner</b>. Now, how do we stop two servers both believing they own a game, for example after a network split (some servers cannot reach others)?</p>
+        <ul>
+          <li>The owner holds a <b>lease</b> for its part of the hash ring, stored in <a href="{{BASE}}interview/glossary#etcd">etcd</a> or <a href="{{BASE}}interview/glossary#zookeeper">ZooKeeper</a> (small, very reliable stores for shared settings and locks).</li>
+          <li>Each new lease gets a bigger number, the <b>epoch</b>. The owner writes this <b>fencing token</b> with every journal append. An old owner that lost its lease has a smaller number, so the journal refuses its writes.</li>
+          <li>Redis does not check epochs by itself, so the append is a Lua script: read the game's stored epoch, refuse if the writer's epoch is lower, otherwise <code>XADD</code> (add to the stream). The script is atomic, so the check and the append cannot be split.</li>
+        </ul>
+        <p>One more honest warning. Redis copies data to its replicas <strong>asynchronously</strong> (it replies "saved" before the copy is done). If the main Redis server dies and a replica takes over, the last few acknowledged moves can be lost. If that is not acceptable, call <code>WAIT 1 &lt;ms&gt;</code> (wait until one replica has the write) before replying, or use a <a href="{{BASE}}interview/glossary#quorum">quorum</a> log (a write counts only after most copies have it) such as a <a href="{{BASE}}interview/glossary#raft">Raft</a>-based store. This is the same idea as in <a href="{{BASE}}hld/d55">Distributed Lock Service</a> and <a href="{{BASE}}hld/hld-09">Replication, Consensus &amp; Coordination</a>.</p>
+        <div class="callout note"><p><b>Real-world check:</b> Chess.com ran its live server on literally one machine in Virginia for years, and its own help centre says so. Its January 2023 post describes rewriting the live server "from a single server to a distributed service". Its newer Realtime Chess Network now carries more than 99.7% of live games. Its Google Cloud post says gameplay servers are placed around the world, so each player connects to a nearby one. One machine goes very far; you split when you must.</p></div>
+
+        <h3>3. Fair clocks over an unfair network</h3>
+        <p>Everyday example first: a quiz on a video call. The host asks a question; your answer takes 1 second to reach the host because of a slow connection. It would be unfair to count that 1 second as thinking time. But if you claim your connection is 10 seconds slow, the host should not believe you.</p>
+        <p>The server owns both clocks. When a move arrives, it computes <code>elapsed = now - turnStartedAt</code> and subtracts that from the mover's clock. But part of that time was the move travelling over the network, not the player thinking. Someone on a 300 ms mobile link would lose time on every move. Example: 300 ms x 40 moves = 12,000 ms = 12 seconds lost in a 3-minute game.</p>
+        <p>So platforms add <b>lag compensation</b>. Chess.com documents its "lag forgiveness" in detail: travel time to and from the server is given back, up to a cap per move, plus a small "bank" of extra time that refills every two moves.</p>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Time control</th><th>Automatic forgiveness per move</th><th>Bank (refills every 2 moves)</th></tr></thead>
+            <tbody>
+              <tr><td>Rapid</td><td>500 ms</td><td>1000 ms</td></tr>
+              <tr><td>Blitz</td><td>300 ms</td><td>400 ms</td></tr>
+              <tr><td>Bullet</td><td>200 ms</td><td>100 ms</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>How do we measure lag? The gateway sends a small "ping" to the phone every few seconds and keeps a <strong>moving average</strong> (the average of the last few values) of the <strong>round-trip time</strong> (time to go there and back). Or the phone reports its own measured think time, and the server trusts it only up to the cap. The cap is the whole point: <b>you can forgive lag, but you cannot let a phone invent time</b>. Lichess similarly says its limits depend on the time control and on how much lag was already forgiven.</p>
+        <p>Below, a tiny referee in three languages. It checks the ply number and charges the clock with a simple 300 ms cap (the bank is left out to keep it short). All three print the same output.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// A tiny game referee: checks the ply number and charges the clock fairly.
+public class Referee {
+    static final long LAG_CAP_MS = 300;   // forgive at most 300 ms of travel per move
+    int nextPly = 1;                      // the ply we expect next (1 = White's first move)
+    long whiteMs = 180000, blackMs = 180000; // 3 minutes each
+
+    // elapsedMs = time the server saw pass; lagMs = measured network travel
+    String move(String color, int ply, long elapsedMs, long lagMs) {
+        if (ply &lt; nextPly) return "ply " + ply + ": duplicate, send the same answer again";
+        if (ply &gt; nextPly) return "ply " + ply + ": out of order, rejected";
+        String turn = (ply % 2 == 1) ? "white" : "black";
+        if (!color.equals(turn)) return "ply " + ply + ": not your turn, rejected";
+        long credit = Math.min(lagMs, LAG_CAP_MS); // give back travel time, up to the cap
+        long charged = elapsedMs - credit;
+        if (turn.equals("white")) whiteMs -= charged; else blackMs -= charged;
+        nextPly++;
+        return "ply " + ply + ": ok, charged " + charged + " ms, white " + whiteMs + " ms, black " + blackMs + " ms";
+    }
+
+    public static void main(String[] args) {
+        Referee r = new Referee();
+        System.out.println(r.move("white", 1, 2150, 150));   // small lag: all forgiven
+        System.out.println(r.move("black", 2, 11200, 1200)); // big lag: only 300 ms forgiven
+        System.out.println(r.move("black", 2, 11200, 1200)); // phone retried the same move
+        System.out.println(r.move("white", 4, 900, 50));     // a message from the future
+        System.out.println(r.move("black", 3, 900, 50));     // wrong player
+        System.out.println(r.move("white", 3, 4000, 0));
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// A tiny game referee: checks the ply number and charges the clock fairly.
+package main
+
+import "fmt"
+
+const lagCapMs = 300 // forgive at most 300 ms of travel per move
+
+type Referee struct {
+	nextPly          int   // the ply we expect next (1 = White's first move)
+	whiteMs, blackMs int64 // time left on each clock
+}
+
+// elapsedMs = time the server saw pass; lagMs = measured network travel
+func (r *Referee) Move(color string, ply int, elapsedMs, lagMs int64) string {
+	if ply &lt; r.nextPly {
+		return fmt.Sprintf("ply %d: duplicate, send the same answer again", ply)
+	}
+	if ply &gt; r.nextPly {
+		return fmt.Sprintf("ply %d: out of order, rejected", ply)
+	}
+	turn := "black"
+	if ply%2 == 1 {
+		turn = "white"
+	}
+	if color != turn {
+		return fmt.Sprintf("ply %d: not your turn, rejected", ply)
+	}
+	credit := lagMs // give back travel time, up to the cap
+	if credit &gt; lagCapMs {
+		credit = lagCapMs
+	}
+	charged := elapsedMs - credit
+	if turn == "white" {
+		r.whiteMs -= charged
+	} else {
+		r.blackMs -= charged
+	}
+	r.nextPly++
+	return fmt.Sprintf("ply %d: ok, charged %d ms, white %d ms, black %d ms", ply, charged, r.whiteMs, r.blackMs)
+}
+
+func main() {
+	r := &amp;Referee{nextPly: 1, whiteMs: 180000, blackMs: 180000} // 3 minutes each
+	fmt.Println(r.Move("white", 1, 2150, 150))                  // small lag: all forgiven
+	fmt.Println(r.Move("black", 2, 11200, 1200))                // big lag: only 300 ms forgiven
+	fmt.Println(r.Move("black", 2, 11200, 1200))                // phone retried the same move
+	fmt.Println(r.Move("white", 4, 900, 50))                    // a message from the future
+	fmt.Println(r.Move("black", 3, 900, 50))                    // wrong player
+	fmt.Println(r.Move("white", 3, 4000, 0))
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// A tiny game referee: checks the ply number and charges the clock fairly.
+#include &lt;iostream&gt;
+#include &lt;string&gt;
+
+const long LAG_CAP_MS = 300; // forgive at most 300 ms of travel per move
+
+class Referee {
+public:
+    int nextPly = 1;                       // the ply we expect next (1 = White's first move)
+    long whiteMs = 180000, blackMs = 180000; // 3 minutes each
+
+    // elapsedMs = time the server saw pass; lagMs = measured network travel
+    std::string move(const std::string&amp; color, int ply, long elapsedMs, long lagMs) {
+        std::string p = "ply " + std::to_string(ply);
+        if (ply &lt; nextPly) return p + ": duplicate, send the same answer again";
+        if (ply &gt; nextPly) return p + ": out of order, rejected";
+        std::string turn = (ply % 2 == 1) ? "white" : "black";
+        if (color != turn) return p + ": not your turn, rejected";
+        long credit = lagMs &lt; LAG_CAP_MS ? lagMs : LAG_CAP_MS; // give back travel, up to the cap
+        long charged = elapsedMs - credit;
+        if (turn == "white") whiteMs -= charged; else blackMs -= charged;
+        nextPly++;
+        return p + ": ok, charged " + std::to_string(charged) + " ms, white " +
+               std::to_string(whiteMs) + " ms, black " + std::to_string(blackMs) + " ms";
+    }
+};
+
+int main() {
+    Referee r;
+    std::cout &lt;&lt; r.move("white", 1, 2150, 150) &lt;&lt; "\n";   // small lag: all forgiven
+    std::cout &lt;&lt; r.move("black", 2, 11200, 1200) &lt;&lt; "\n"; // big lag: only 300 ms forgiven
+    std::cout &lt;&lt; r.move("black", 2, 11200, 1200) &lt;&lt; "\n"; // phone retried the same move
+    std::cout &lt;&lt; r.move("white", 4, 900, 50) &lt;&lt; "\n";     // a message from the future
+    std::cout &lt;&lt; r.move("black", 3, 900, 50) &lt;&lt; "\n";     // wrong player
+    std::cout &lt;&lt; r.move("white", 3, 4000, 0) &lt;&lt; "\n";
+    return 0;
+}</code></pre>
+  </div>
+</div>
+        <p>Output (identical for Java, Go and C++):</p>
+        <pre><code class="language-text">ply 1: ok, charged 2000 ms, white 178000 ms, black 180000 ms
+ply 2: ok, charged 10900 ms, white 178000 ms, black 169100 ms
+ply 2: duplicate, send the same answer again
+ply 4: out of order, rejected
+ply 3: not your turn, rejected
+ply 3: ok, charged 4000 ms, white 174000 ms, black 169100 ms</code></pre>
+        <p>What the important lines do:</p>
+        <ul>
+          <li><b><code>ply &lt; nextPly</code></b>: an old message (a retry). Send the same answer again and change nothing. This is what makes moves idempotent.</li>
+          <li><b><code>ply &gt; nextPly</code></b>: a message "from the future" (out of order). Reject it.</li>
+          <li><b>Odd ply = White, even ply = Black.</b> A player cannot move on the other player's turn.</li>
+          <li><b><code>min(lag, 300)</code></b>: Black's move took 11,200 ms on the server, of which 1,200 ms was travel. Only 300 ms is forgiven: 11,200 - 300 = 10,900 ms charged.</li>
+        </ul>
+        <p><b>Detecting a flag fall.</b> With 500K games there are up to 500K running clocks. Do not check them all in a loop. Each game actor sets one timer for the moment the player to move would hit zero (<code>turnStartedAt + remaining</code>). A move cancels it and sets the opponent's timer. Use a <strong>hashed timing wheel</strong>: a ring of time slots, like the slots on a clock face, where each timer sits in the slot of the second it should fire. Adding or cancelling a timer is <strong>O(1)</strong> (the same small amount of work, however many timers exist).</p>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>A busy kitchen puts a small egg timer next to each pot. The cook does not walk around checking every pot every second. When food is taken off the stove, its timer is simply switched off. Only a forgotten pot makes its timer ring. Chess clocks are the same: one timer per game, reset on each move, and it only rings if a player runs out of time.</p>
+        </div>
+
+        <figure class="diagram">
+          <svg viewBox="0 0 800 228" role="img" aria-label="Timeline of one move: the server sees thinking time plus travel time and gives back the travel time up to a cap">
+            <path class="arrow none" d="M40 60 L760 60"/>
+            <text class="label small left" x="40" y="16">Server time</text>
+            <path class="arrow none" d="M40 170 L760 170"/>
+            <text class="label small left" x="40" y="200">Bob's phone</text>
+            <path class="arrow" d="M120 60 L220 166"/>
+            <text class="label small left" x="40" y="140">Alice's move arrives</text>
+            <rect class="box svc" x="220" y="150" width="300" height="40"/>
+            <text class="label" x="370" y="170">Bob thinks 10 s</text>
+            <path class="arrow" d="M520 166 L640 64"/>
+            <text class="label small" x="640" y="120">travel 1.2 s</text>
+            <rect class="box cache" x="120" y="22" width="520" height="30"/>
+            <text class="label" x="380" y="38">server saw about 12.2 s pass</text>
+            <text class="label small ok" x="660" y="200">charge ~10 s: travel is</text>
+            <text class="label small ok" x="660" y="216">given back up to the cap</text>
+          </svg>
+          <figcaption>The server sees thinking time plus travel time, and it gives back travel time only up to a per-move cap (Chess.com blitz: 300 ms plus a 400 ms bank).</figcaption>
+        </figure>
+
+        <h3>4. Reconnection and server crashes</h3>
+        <p>Everyday example first: a teacher marks a long test and writes each mark in a register as she goes. If she falls ill, another teacher opens the register, sees where she stopped, and carries on. The journal is that register.</p>
+        <div class="stepper" data-stepper>
+          <svg viewBox="0 0 800 260" role="img" aria-label="Game server crash and recovery from the journal by a new owner">
+            <rect class="box client" x="20" y="100" width="120" height="56"/>
+            <text class="label" x="80" y="128">Players</text>
+            <rect class="box svc" x="190" y="100" width="120" height="56"/>
+            <text class="label" x="250" y="128">Gateways</text>
+            <rect class="box cache" x="380" y="190" width="200" height="56"/>
+            <text class="label" x="480" y="210">Redis journal</text>
+            <text class="label small" x="480" y="230">g_9c2: plies 1..22, epoch 4</text>
+            <path class="arrow both" d="M140 128 L184 128"/>
+            <g data-step-only="1">
+              <rect class="box k8s" x="380" y="30" width="200" height="60"/>
+              <text class="label" x="480" y="60">Server 7 (epoch 4)</text>
+              <path class="arrow both" d="M310 120 L374 70"/>
+              <path class="arrow" d="M480 90 L480 184"/>
+            </g>
+            <g data-step="2">
+              <rect class="box fail" x="380" y="30" width="200" height="60"/>
+              <text class="label bad" x="480" y="60">Server 7 crashed</text>
+            </g>
+            <g data-step="3">
+              <rect class="box k8s" x="620" y="100" width="160" height="60"/>
+              <text class="label" x="700" y="122">Server 9</text>
+              <text class="label small" x="700" y="142">new lease, epoch 5</text>
+              <path class="arrow dashed" d="M690 160 L590 210"/>
+              <text class="label small" x="690" y="196">replay</text>
+            </g>
+            <g data-step="4">
+              <path class="arrow both" d="M310 140 C420 170 520 150 614 132"/>
+              <text class="label small" x="460" y="150">sync lastPly=21</text>
+            </g>
+          </svg>
+          <ol class="stepper-captions">
+            <li>Normal play: server 7 owns game g_9c2 with lease epoch 4 and journals every move before replying.</li>
+            <li>Server 7 dies; its lease runs out after a few seconds, and the game's clocks are paused.</li>
+            <li>Server 9 takes over with epoch 5, replays the journal, and restarts the clock of the player to move.</li>
+            <li>Phones reconnect and send their last ply; server 9 sends what they missed, and play goes on.</li>
+          </ol>
+        </div>
+        <p>The details:</p>
+        <ul>
+          <li><b>Why a server dies:</b> it runs out of memory (<strong>OOM</strong>, out of memory), its machine is <strong>drained</strong> (emptied for maintenance), or the hardware fails.</li>
+          <li><b>Takeover:</b> the hash ring gives server 7's part to server 9. Server 9 reads the journal (22 plies and the clock values), rebuilds the board and restarts the timer. Any late write from server 7 carries epoch 4 and is refused.</li>
+          <li><b>Reconnect:</b> phones wait a short, slightly random time before reconnecting (<a href="{{BASE}}interview/glossary#backoff"><strong>jittered backoff</strong></a>), so a million phones do not all reconnect in the same millisecond.</li>
+        </ul>
+        <p>For a simple network drop on one side, nothing moves: the game stays on its owner, and that player's clock keeps running (fair: it is their turn). The opponent sees "Bob disconnected, you can claim a win in 30 s". The reconnect uses <code>sync</code> to catch up.</p>
+
+        <h3>5. The leaderboard at 10M players</h3>
+        <p>Everyday example first: a school sports day board lists runners by time. Adding one runner means sliding them into the right place, not rewriting the whole board. Finding "what place am I?" means counting who is above you, which a sorted list makes quick.</p>
+        <p>Use a Redis sorted set:</p>
+        <ul>
+          <li><code>ZADD lb:blitz 1734 u_42</code>: set player u_42's score to 1734 after each rating change.</li>
+          <li><code>ZREVRANGE lb:blitz 0 99 WITHSCORES</code>: the top 100, highest first. Cost O(log n + 100), because it also walks the 100 members it returns.</li>
+          <li><code>ZREVRANK lb:blitz u_42</code>: "my rank". Cost O(log n).</li>
+        </ul>
+        <p>systemdesign.one notes that computing a rank in a relational table needs a <code>COUNT(*) WHERE rating &gt; x</code> style query, which can take about 10 seconds on 10M rows even with indexes. That is why the sorted set wins.</p>
+        <p>Two traps:</p>
+        <ol>
+          <li><b>Update from the rating service</b>, after the rating transaction is saved, so the two never disagree for long.</li>
+          <li><b>Ties.</b> Many players share the same rating. Either accept "tied rank", or break ties: score = rating x 10<sup>10</sup> + (10<sup>10</sup> - epochSeconds), where epochSeconds is the time the player reached that rating. Whoever got there first ranks higher. Ratings are only a few thousand, so 3,000 x 10<sup>10</sup> = 3 x 10<sup>13</sup>, which stays well inside the range a double (Redis's score type) can store exactly (about 9 x 10<sup>15</sup>).</li>
+        </ol>
+        <p>Rebuild the set every night from PostgreSQL to fix any drift. More detail in <a href="{{BASE}}hld/d22">Real-time Leaderboard</a>.</p>
+      

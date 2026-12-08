@@ -1,0 +1,879 @@
+
+  <h2>Run it: the full program in Java, Go and C++</h2>
+  <p>Each tab is a complete file from <code>lld-code/lld-conc-producer-consumer/</code> (<code>java/</code>, <code>go/</code>, <code>cpp/</code>). Each program checks itself: 3 producers put known numbers, 2 consumers stop on poison pills, and the program compares the count and the exact sum.</p>
+  <p class="small"><b>How these were run.</b> Java 21 (<code>javac</code> + <code>java</code>) and Go 1.27 (<code>go run main.go</code>) on Windows. C++ needs a compiler with thread support: we built it with <code>g++ -std=c++14 -O2 -Wall -Wextra -pthread</code> (g++ 13.3) in WSL Ubuntu (WSL = Windows Subsystem for Linux, Linux running inside Windows). Any Linux or macOS compiler works. The old MinGW.org g++ 6.3 found on some Windows machines has no <code>std::thread</code> or <code>std::mutex</code>, so it fails with "<code>'mutex' in namespace 'std' does not name a type</code>".</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// Producer-consumer in Java 21: one bounded buffer built four ways, a clean shutdown with
+// "poison pills", backpressure with a timeout, and a lock-free ring for one producer + one consumer.
+// Build and run:  javac -d out BoundedBufferDemo.java &amp;&amp; java -cp out BoundedBufferDemo
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
+
+public class BoundedBufferDemo {
+
+    // The promise every version keeps. Producers and consumers only know this.
+    interface BoundedBuffer&lt;T&gt; {
+        void put(T item) throws InterruptedException; // waits while the buffer is full
+        T take() throws InterruptedException;         // waits while the buffer is empty
+        int size();
+    }
+
+    // Way 1: one lock and ONE waiting room (synchronized + wait/notifyAll).
+    static final class OneConditionBuffer&lt;T&gt; implements BoundedBuffer&lt;T&gt; {
+        private final Object[] items;
+        private int head = 0;  // where the next take() reads
+        private int tail = 0;  // where the next put() writes
+        private int count = 0; // how many items are inside
+
+        OneConditionBuffer(int capacity) { items = new Object[capacity]; }
+
+        public synchronized void put(T item) throws InterruptedException {
+            while (count == items.length) {
+                wait();                        // full: let go of the lock and sleep
+            }
+            items[tail] = item;
+            tail = (tail + 1) % items.length;  // after the last slot, go back to slot 0
+            count++;
+            notifyAll();                       // wake EVERY sleeper; each one checks again
+        }
+
+        @SuppressWarnings("unchecked")
+        public synchronized T take() throws InterruptedException {
+            while (count == 0) {
+                wait();                        // empty: let go of the lock and sleep
+            }
+            T item = (T) items[head];
+            items[head] = null;                // forget the item so memory can be freed
+            head = (head + 1) % items.length;
+            count--;
+            notifyAll();
+            return item;
+        }
+
+        public synchronized int size() { return count; }
+    }
+
+    // Way 2: one lock and TWO waiting rooms (ReentrantLock + two Conditions).
+    static final class TwoConditionBuffer&lt;T&gt; implements BoundedBuffer&lt;T&gt; {
+        private final Object[] items;
+        private int head = 0, tail = 0, count = 0;
+        private final ReentrantLock lock = new ReentrantLock();
+        private final Condition notFull = lock.newCondition();  // producers wait here
+        private final Condition notEmpty = lock.newCondition(); // consumers wait here
+
+        TwoConditionBuffer(int capacity) { items = new Object[capacity]; }
+
+        public void put(T item) throws InterruptedException {
+            lock.lock();
+            try {
+                while (count == items.length) {
+                    notFull.await();           // sleep in the producers' room
+                }
+                items[tail] = item;
+                tail = (tail + 1) % items.length;
+                count++;
+                notEmpty.signal();             // one item arrived: wake ONE consumer
+            } finally {
+                lock.unlock();                 // always unlock, even after an exception
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        public T take() throws InterruptedException {
+            lock.lock();
+            try {
+                while (count == 0) {
+                    notEmpty.await();          // sleep in the consumers' room
+                }
+                T item = (T) items[head];
+                items[head] = null;
+                head = (head + 1) % items.length;
+                count--;
+                notFull.signal();              // one slot is free: wake ONE producer
+                return item;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        public int size() {
+            lock.lock();
+            try { return count; } finally { lock.unlock(); }
+        }
+    }
+
+    // Way 3: two counters of "permits" (semaphores) plus a lock around the list.
+    static final class SemaphoreBuffer&lt;T&gt; implements BoundedBuffer&lt;T&gt; {
+        private final ArrayDeque&lt;T&gt; q = new ArrayDeque&lt;&gt;();
+        private final Semaphore freeSlots;                   // starts at capacity
+        private final Semaphore filledSlots = new Semaphore(0); // starts at 0
+        private final Object mutex = new Object();
+
+        SemaphoreBuffer(int capacity) { freeSlots = new Semaphore(capacity); }
+
+        public void put(T item) throws InterruptedException {
+            freeSlots.acquire();                    // wait for a free slot
+            synchronized (mutex) { q.addLast(item); }
+            filledSlots.release();                  // tell consumers: one more item
+        }
+
+        public T take() throws InterruptedException {
+            filledSlots.acquire();                  // wait for an item
+            T item;
+            synchronized (mutex) { item = q.removeFirst(); }
+            freeSlots.release();                    // tell producers: one more free slot
+            return item;
+        }
+
+        public int size() { synchronized (mutex) { return q.size(); } }
+    }
+
+    // Way 4: use the library. ArrayBlockingQueue is Way 2, already written and tested.
+    static final class LibraryBuffer&lt;T&gt; implements BoundedBuffer&lt;T&gt; {
+        private final BlockingQueue&lt;T&gt; q;
+        LibraryBuffer(int capacity) { q = new ArrayBlockingQueue&lt;&gt;(capacity); }
+        public void put(T item) throws InterruptedException { q.put(item); }
+        public T take() throws InterruptedException { return q.take(); }
+        public int size() { return q.size(); }
+    }
+
+    // Lock-free ring: correct ONLY with exactly one producer thread and one consumer thread.
+    static final class SpscRing {
+        private final long[] slots;
+        private final int mask;                          // size - 1 (size is a power of two)
+        private final AtomicLong head = new AtomicLong(); // only the consumer changes it
+        private final AtomicLong tail = new AtomicLong(); // only the producer changes it
+
+        SpscRing(int size) { slots = new long[size]; mask = size - 1; }
+
+        boolean push(long v) {                           // producer thread only
+            long t = tail.get();
+            if (t - head.getAcquire() == slots.length) return false; // full
+            slots[(int) (t &amp; mask)] = v;                 // 1. write the item
+            tail.setRelease(t + 1);                      // 2. then show the new tail
+            return true;
+        }
+
+        long pop() {                                     // consumer thread only; -1 = empty
+            long h = head.get();
+            if (h == tail.getAcquire()) return -1;       // empty
+            long v = slots[(int) (h &amp; mask)];            // read the item
+            head.setRelease(h + 1);                      // give the slot back
+            return v;
+        }
+    }
+
+    static final long POISON = -1L;  // the poison pill: "no more work". Real items are &gt; 0.
+
+    // 3 producers put 20,000 numbers each; 2 consumers add them up until they eat a pill.
+    static void run(String name, BoundedBuffer&lt;Long&gt; buf) throws InterruptedException {
+        int producers = 3, consumers = 2, perProducer = 20_000;
+        AtomicLong taken = new AtomicLong(), sum = new AtomicLong();
+        List&lt;Thread&gt; ps = new ArrayList&lt;&gt;(), cs = new ArrayList&lt;&gt;();
+        for (int c = 0; c &lt; consumers; c++) {
+            cs.add(Thread.ofPlatform().start(() -&gt; {
+                try {
+                    while (true) {
+                        long v = buf.take();
+                        if (v == POISON) return;          // pill: stop, nothing is lost
+                        taken.incrementAndGet();
+                        sum.addAndGet(v);
+                    }
+                } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }));
+        }
+        for (int p = 0; p &lt; producers; p++) {
+            long base = p * 1_000_000L;                   // producer p puts base+1 .. base+20000
+            ps.add(Thread.ofPlatform().start(() -&gt; {
+                try {
+                    for (int i = 1; i &lt;= perProducer; i++) buf.put(base + i);
+                } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }));
+        }
+        for (Thread t : ps) t.join();                     // 1. all real work is in the buffer
+        for (int c = 0; c &lt; consumers; c++) buf.put(POISON); // 2. one pill per consumer
+        for (Thread t : cs) t.join();                     // 3. every consumer has stopped
+        long want = 0;
+        for (int p = 0; p &lt; producers; p++)
+            for (int i = 1; i &lt;= perProducer; i++) want += p * 1_000_000L + i;
+        boolean ok = taken.get() == producers * perProducer &amp;&amp; sum.get() == want &amp;&amp; buf.size() == 0;
+        System.out.printf("%-14s taken=%d sum=%d %s%n", name, taken.get(), sum.get(), ok ? "OK" : "WRONG");
+    }
+
+    public static void main(String[] args) throws Exception {
+        run("one condition", new OneConditionBuffer&lt;&gt;(64));
+        run("two conditions", new TwoConditionBuffer&lt;&gt;(64));
+        run("semaphores", new SemaphoreBuffer&lt;&gt;(64));
+        run("library", new LibraryBuffer&lt;&gt;(64));
+
+        // Backpressure: a slow consumer (one item every 2 ms) and a producer that waits at most 1 ms.
+        BlockingQueue&lt;Integer&gt; small = new ArrayBlockingQueue&lt;&gt;(8);
+        Thread slow = Thread.ofPlatform().start(() -&gt; {
+            try {
+                for (int i = 0; i &lt; 50; i++) { small.take(); Thread.sleep(2); }
+            } catch (InterruptedException ignored) { }
+        });
+        int accepted = 0, rejected = 0;
+        for (int i = 0; accepted &lt; 50; i++) {
+            if (small.offer(i, 1, TimeUnit.MILLISECONDS)) accepted++;  // false = timed out
+            else rejected++;
+        }
+        slow.join();
+        System.out.println("backpressure: accepted=" + accepted + " some offers timed out=" + (rejected &gt; 0)
+                + " (the queue never held more than 8)");
+
+        SpscRing ring = new SpscRing(256);
+        int total = 1_000_000;
+        long[] ringSum = {0};
+        Thread rx = Thread.ofPlatform().start(() -&gt; {   // the one consumer
+            int got = 0;
+            while (got &lt; total) {
+                long v = ring.pop();
+                if (v &gt;= 0) { ringSum[0] += v; got++; }
+            }
+        });
+        for (int i = 1; i &lt;= total; i++) {               // the one producer
+            while (!ring.push(i)) Thread.onSpinWait();   // full: try again
+        }
+        rx.join();
+        long wantRing = (long) total * (total + 1) / 2;
+        System.out.println("lock-free ring: sum=" + ringSum[0] + " " + (ringSum[0] == wantRing ? "OK" : "WRONG"));
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// Producer-consumer in Go: one bounded buffer built four ways, a clean shutdown with
+// "poison pills", backpressure with a timeout, and a lock-free ring for one producer + one consumer.
+// Run:  go run main.go
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// The promise every version keeps. Producers and consumers only know this.
+type BoundedBuffer[T any] interface {
+	Put(item T) // waits while the buffer is full
+	Take() T    // waits while the buffer is empty
+	Size() int
+}
+
+
+// Way 1: one lock and ONE waiting room (sync.Mutex + one sync.Cond).
+type OneConditionBuffer[T any] struct {
+	mu    sync.Mutex
+	room  *sync.Cond // everybody waits here
+	items []T
+	head  int // where the next Take reads
+	tail  int // where the next Put writes
+	count int // how many items are inside
+}
+
+func NewOneConditionBuffer[T any](capacity int) *OneConditionBuffer[T] {
+	b := &amp;OneConditionBuffer[T]{items: make([]T, capacity)}
+	b.room = sync.NewCond(&amp;b.mu)
+	return b
+}
+
+func (b *OneConditionBuffer[T]) Put(item T) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for b.count == len(b.items) {
+		b.room.Wait() // full: let go of the lock and sleep
+	}
+	b.items[b.tail] = item
+	b.tail = (b.tail + 1) % len(b.items) // after the last slot, go back to slot 0
+	b.count++
+	b.room.Broadcast() // wake EVERY sleeper; each one checks again
+}
+
+func (b *OneConditionBuffer[T]) Take() T {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for b.count == 0 {
+		b.room.Wait() // empty: let go of the lock and sleep
+	}
+	item := b.items[b.head]
+	var zero T
+	b.items[b.head] = zero // forget the item so memory can be freed
+	b.head = (b.head + 1) % len(b.items)
+	b.count--
+	b.room.Broadcast()
+	return item
+}
+
+func (b *OneConditionBuffer[T]) Size() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.count
+}
+
+
+// Way 2: one lock and TWO waiting rooms (two sync.Cond values on the same mutex).
+type TwoConditionBuffer[T any] struct {
+	mu       sync.Mutex
+	notFull  *sync.Cond // producers wait here
+	notEmpty *sync.Cond // consumers wait here
+	items    []T
+	head     int
+	tail     int
+	count    int
+}
+
+func NewTwoConditionBuffer[T any](capacity int) *TwoConditionBuffer[T] {
+	b := &amp;TwoConditionBuffer[T]{items: make([]T, capacity)}
+	b.notFull = sync.NewCond(&amp;b.mu)
+	b.notEmpty = sync.NewCond(&amp;b.mu)
+	return b
+}
+
+func (b *TwoConditionBuffer[T]) Put(item T) {
+	b.mu.Lock()
+	defer b.mu.Unlock() // always unlock, even after a panic
+	for b.count == len(b.items) {
+		b.notFull.Wait() // sleep in the producers' room
+	}
+	b.items[b.tail] = item
+	b.tail = (b.tail + 1) % len(b.items)
+	b.count++
+	b.notEmpty.Signal() // one item arrived: wake ONE consumer
+}
+
+func (b *TwoConditionBuffer[T]) Take() T {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for b.count == 0 {
+		b.notEmpty.Wait() // sleep in the consumers' room
+	}
+	item := b.items[b.head]
+	var zero T
+	b.items[b.head] = zero
+	b.head = (b.head + 1) % len(b.items)
+	b.count--
+	b.notFull.Signal() // one slot is free: wake ONE producer
+	return item
+}
+
+func (b *TwoConditionBuffer[T]) Size() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.count
+}
+
+
+// Way 3: two counters of "permits" (semaphores) plus a lock around the list.
+// Go has no semaphore type in the standard library; a buffered channel works as one.
+type SemaphoreBuffer[T any] struct {
+	freeSlots   chan struct{} // holds one token per FREE slot
+	filledSlots chan struct{} // holds one token per item
+	mu          sync.Mutex
+	q           []T
+}
+
+func NewSemaphoreBuffer[T any](capacity int) *SemaphoreBuffer[T] {
+	b := &amp;SemaphoreBuffer[T]{
+		freeSlots:   make(chan struct{}, capacity),
+		filledSlots: make(chan struct{}, capacity),
+	}
+	for i := 0; i &lt; capacity; i++ {
+		b.freeSlots &lt;- struct{}{} // all slots start free
+	}
+	return b
+}
+
+func (b *SemaphoreBuffer[T]) Put(item T) {
+	&lt;-b.freeSlots // wait for a free slot
+	b.mu.Lock()
+	b.q = append(b.q, item)
+	b.mu.Unlock()
+	b.filledSlots &lt;- struct{}{} // tell consumers: one more item
+}
+
+func (b *SemaphoreBuffer[T]) Take() T {
+	&lt;-b.filledSlots // wait for an item
+	b.mu.Lock()
+	item := b.q[0]
+	b.q = b.q[1:]
+	b.mu.Unlock()
+	b.freeSlots &lt;- struct{}{} // tell producers: one more free slot
+	return item
+}
+
+func (b *SemaphoreBuffer[T]) Size() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.q)
+}
+
+
+// Way 4: use the language. A buffered channel IS a bounded blocking queue.
+type LibraryBuffer[T any] struct{ ch chan T }
+
+func NewLibraryBuffer[T any](capacity int) *LibraryBuffer[T] {
+	return &amp;LibraryBuffer[T]{ch: make(chan T, capacity)}
+}
+func (b *LibraryBuffer[T]) Put(item T) { b.ch &lt;- item }  // waits while full
+func (b *LibraryBuffer[T]) Take() T    { return &lt;-b.ch } // waits while empty
+func (b *LibraryBuffer[T]) Size() int  { return len(b.ch) }
+
+
+// Lock-free ring: correct ONLY with exactly one producer goroutine and one consumer goroutine.
+type SpscRing struct {
+	slots []int64
+	mask  uint64        // size - 1 (size is a power of two)
+	head  atomic.Uint64 // only the consumer changes it
+	tail  atomic.Uint64 // only the producer changes it
+}
+
+func NewSpscRing(size int) *SpscRing {
+	return &amp;SpscRing{slots: make([]int64, size), mask: uint64(size - 1)}
+}
+
+func (r *SpscRing) Push(v int64) bool { // producer only
+	t := r.tail.Load()
+	if t-r.head.Load() == uint64(len(r.slots)) {
+		return false // full
+	}
+	r.slots[t&amp;r.mask] = v // 1. write the item
+	r.tail.Store(t + 1)   // 2. then show the new tail
+	return true
+}
+
+func (r *SpscRing) Pop() (int64, bool) { // consumer only
+	h := r.head.Load()
+	if h == r.tail.Load() {
+		return 0, false // empty
+	}
+	v := r.slots[h&amp;r.mask] // read the item
+	r.head.Store(h + 1)    // give the slot back
+	return v, true
+}
+
+
+const Poison int64 = -1 // the poison pill: "no more work". Real items are &gt; 0.
+
+// 3 producers put 20,000 numbers each; 2 consumers add them up until they eat a pill.
+func run(name string, buf BoundedBuffer[int64]) {
+	const producers, consumers, perProducer = 3, 2, 20000
+	var taken, sum atomic.Int64
+	var ps, cs sync.WaitGroup
+	for c := 0; c &lt; consumers; c++ {
+		cs.Add(1)
+		go func() {
+			defer cs.Done()
+			for {
+				v := buf.Take()
+				if v == Poison {
+					return // pill: stop, nothing is lost
+				}
+				taken.Add(1)
+				sum.Add(v)
+			}
+		}()
+	}
+	for p := 0; p &lt; producers; p++ {
+		base := int64(p) * 1_000_000 // producer p puts base+1 .. base+20000
+		ps.Add(1)
+		go func() {
+			defer ps.Done()
+			for i := int64(1); i &lt;= perProducer; i++ {
+				buf.Put(base + i)
+			}
+		}()
+	}
+	ps.Wait() // 1. all real work is in the buffer
+	for c := 0; c &lt; consumers; c++ {
+		buf.Put(Poison) // 2. one pill per consumer
+	}
+	cs.Wait() // 3. every consumer has stopped
+	var want int64
+	for p := 0; p &lt; producers; p++ {
+		for i := int64(1); i &lt;= perProducer; i++ {
+			want += int64(p)*1_000_000 + i
+		}
+	}
+	ok := taken.Load() == producers*perProducer &amp;&amp; sum.Load() == want &amp;&amp; buf.Size() == 0
+	verdict := "WRONG"
+	if ok {
+		verdict = "OK"
+	}
+	fmt.Printf("%-14s taken=%d sum=%d %s\n", name, taken.Load(), sum.Load(), verdict)
+}
+
+
+func main() {
+	run("one condition", NewOneConditionBuffer[int64](64))
+	run("two conditions", NewTwoConditionBuffer[int64](64))
+	run("semaphores", NewSemaphoreBuffer[int64](64))
+	run("library", NewLibraryBuffer[int64](64))
+
+	// Backpressure: a slow consumer (one item every 2 ms) and a producer that waits at most 1 ms.
+	small := make(chan int, 8)
+	done := make(chan bool)
+	go func() {
+		for i := 0; i &lt; 50; i++ {
+			&lt;-small
+			time.Sleep(2 * time.Millisecond)
+		}
+		done &lt;- true
+	}()
+	accepted, rejected := 0, 0
+	for i := 0; accepted &lt; 50; i++ {
+		select {
+		case small &lt;- i: // there was room (or room appeared in time)
+			accepted++
+		case &lt;-time.After(1 * time.Millisecond): // timed out
+			rejected++
+		}
+	}
+	&lt;-done
+	fmt.Printf("backpressure: accepted=%d some offers timed out=%v (the queue never held more than 8)\n",
+		accepted, rejected &gt; 0)
+
+	ring := NewSpscRing(256)
+	const total = 1_000_000
+	var ringSum int64
+	rxDone := make(chan bool)
+	go func() { // the one consumer
+		got := 0
+		for got &lt; total {
+			if v, ok := ring.Pop(); ok {
+				ringSum += v
+				got++
+			}
+		}
+		rxDone &lt;- true
+	}()
+	for i := int64(1); i &lt;= total; i++ { // the one producer
+		for !ring.Push(i) {
+			runtime.Gosched() // full: let the consumer run, then try again
+		}
+	}
+	&lt;-rxDone
+	wantRing := int64(total) * (total + 1) / 2
+	verdict := "WRONG"
+	if ringSum == wantRing {
+		verdict = "OK"
+	}
+	fmt.Printf("lock-free ring: sum=%d %s\n", ringSum, verdict)
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Producer-consumer in C++14: one bounded buffer built three ways, a clean shutdown with
+// "poison pills", backpressure with a timeout, and a lock-free ring for one producer + one consumer.
+// C++ has no ready-made blocking queue in its standard library, so there is no "library" way here.
+// Build and run:  g++ -std=c++14 -O2 -Wall -pthread bounded_buffer.cpp -o bounded_buffer &amp;&amp; ./bounded_buffer
+#include &lt;atomic&gt;
+#include &lt;chrono&gt;
+#include &lt;condition_variable&gt;
+#include &lt;cstdio&gt;
+#include &lt;deque&gt;
+#include &lt;mutex&gt;
+#include &lt;thread&gt;
+#include &lt;vector&gt;
+
+// The promise every version keeps. Producers and consumers only know this.
+template &lt;typename T&gt;
+class BoundedBuffer {
+public:
+    virtual ~BoundedBuffer() {}
+    virtual void put(T item) = 0;  // waits while the buffer is full
+    virtual T take() = 0;          // waits while the buffer is empty
+    virtual size_t size() = 0;
+};
+
+// Way 1: one lock and ONE waiting room (std::mutex + one condition_variable).
+template &lt;typename T&gt;
+class OneConditionBuffer : public BoundedBuffer&lt;T&gt; {
+public:
+    explicit OneConditionBuffer(size_t capacity) : items_(capacity) {}
+
+    void put(T item) override {
+        std::unique_lock&lt;std::mutex&gt; lock(mu_);
+        while (count_ == items_.size()) {
+            room_.wait(lock);                   // full: let go of the lock and sleep
+        }
+        items_[tail_] = item;
+        tail_ = (tail_ + 1) % items_.size();    // after the last slot, go back to slot 0
+        ++count_;
+        room_.notify_all();                     // wake EVERY sleeper; each one checks again
+    }
+
+    T take() override {
+        std::unique_lock&lt;std::mutex&gt; lock(mu_);
+        while (count_ == 0) {
+            room_.wait(lock);                   // empty: let go of the lock and sleep
+        }
+        T item = items_[head_];
+        head_ = (head_ + 1) % items_.size();
+        --count_;
+        room_.notify_all();
+        return item;
+    }
+
+    size_t size() override {
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+        return count_;
+    }
+
+private:
+    std::vector&lt;T&gt; items_;
+    size_t head_ = 0;   // where the next take() reads
+    size_t tail_ = 0;   // where the next put() writes
+    size_t count_ = 0;  // how many items are inside
+    std::mutex mu_;
+    std::condition_variable room_;  // everybody waits here
+};
+
+// Way 2: one lock and TWO waiting rooms (two condition_variables on the same mutex).
+template &lt;typename T&gt;
+class TwoConditionBuffer : public BoundedBuffer&lt;T&gt; {
+public:
+    explicit TwoConditionBuffer(size_t capacity) : items_(capacity) {}
+
+    void put(T item) override {
+        std::unique_lock&lt;std::mutex&gt; lock(mu_);  // unlocks by itself at the end
+        while (count_ == items_.size()) {
+            not_full_.wait(lock);               // sleep in the producers' room
+        }
+        items_[tail_] = item;
+        tail_ = (tail_ + 1) % items_.size();
+        ++count_;
+        not_empty_.notify_one();                // one item arrived: wake ONE consumer
+    }
+
+    T take() override {
+        std::unique_lock&lt;std::mutex&gt; lock(mu_);
+        while (count_ == 0) {
+            not_empty_.wait(lock);              // sleep in the consumers' room
+        }
+        T item = items_[head_];
+        head_ = (head_ + 1) % items_.size();
+        --count_;
+        not_full_.notify_one();                 // one slot is free: wake ONE producer
+        return item;
+    }
+
+    size_t size() override {
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+        return count_;
+    }
+
+    bool offer_for(T item, std::chrono::milliseconds wait);  // put, but give up after "wait"
+
+private:
+    std::vector&lt;T&gt; items_;
+    size_t head_ = 0, tail_ = 0, count_ = 0;
+    std::mutex mu_;
+    std::condition_variable not_full_;   // producers wait here
+    std::condition_variable not_empty_;  // consumers wait here
+};
+
+// Backpressure: wait at most "wait" for a free slot; return false if none came.
+template &lt;typename T&gt;
+bool TwoConditionBuffer&lt;T&gt;::offer_for(T item, std::chrono::milliseconds wait) {
+    std::unique_lock&lt;std::mutex&gt; lock(mu_);
+    bool room = not_full_.wait_for(lock, wait, [this] { return count_ &lt; items_.size(); });
+    if (!room) return false;                    // timed out: the caller decides what to do
+    items_[tail_] = item;
+    tail_ = (tail_ + 1) % items_.size();
+    ++count_;
+    not_empty_.notify_one();
+    return true;
+}
+
+// C++14 has no semaphore type (C++20 added one), so here is a tiny one: a counter + mutex + condition.
+class Semaphore {
+public:
+    explicit Semaphore(int permits) : permits_(permits) {}
+    void acquire() {
+        std::unique_lock&lt;std::mutex&gt; lock(mu_);
+        while (permits_ == 0) cv_.wait(lock);   // no permit: wait
+        --permits_;
+    }
+    void release() {
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+        ++permits_;
+        cv_.notify_one();
+    }
+private:
+    int permits_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+};
+
+// Way 3: two counters of "permits" (semaphores) plus a lock around the list.
+template &lt;typename T&gt;
+class SemaphoreBuffer : public BoundedBuffer&lt;T&gt; {
+public:
+    explicit SemaphoreBuffer(int capacity) : free_slots_(capacity), filled_slots_(0) {}
+
+    void put(T item) override {
+        free_slots_.acquire();                  // wait for a free slot
+        {
+            std::lock_guard&lt;std::mutex&gt; lock(mu_);
+            q_.push_back(item);
+        }
+        filled_slots_.release();                // tell consumers: one more item
+    }
+
+    T take() override {
+        filled_slots_.acquire();                // wait for an item
+        T item;
+        {
+            std::lock_guard&lt;std::mutex&gt; lock(mu_);
+            item = q_.front();
+            q_.pop_front();
+        }
+        free_slots_.release();                  // tell producers: one more free slot
+        return item;
+    }
+
+    size_t size() override {
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+        return q_.size();
+    }
+
+private:
+    Semaphore free_slots_;    // starts at capacity
+    Semaphore filled_slots_;  // starts at 0
+    std::mutex mu_;
+    std::deque&lt;T&gt; q_;
+};
+
+// Lock-free ring: correct ONLY with exactly one producer thread and one consumer thread.
+template &lt;typename T, size_t N&gt;  // N must be a power of two
+class SpscRing {
+    static_assert((N &amp; (N - 1)) == 0, "N must be a power of two");
+public:
+    bool push(const T&amp; v) {                      // producer only
+        size_t t = tail_.load(std::memory_order_relaxed);
+        if (t - head_.load(std::memory_order_acquire) == N) return false;  // full
+        slots_[t &amp; (N - 1)] = v;                 // 1. write the item
+        tail_.store(t + 1, std::memory_order_release);  // 2. then show the new tail
+        return true;
+    }
+    bool pop(T&amp; out) {                           // consumer only
+        size_t h = head_.load(std::memory_order_relaxed);
+        if (h == tail_.load(std::memory_order_acquire)) return false;      // empty
+        out = slots_[h &amp; (N - 1)];               // read the item
+        head_.store(h + 1, std::memory_order_release);  // give the slot back
+        return true;
+    }
+private:
+    T slots_[N];
+    std::atomic&lt;size_t&gt; head_{0};  // only the consumer changes it
+    std::atomic&lt;size_t&gt; tail_{0};  // only the producer changes it
+};
+
+const long long POISON = -1;  // the poison pill: "no more work". Real items are &gt; 0.
+
+// 3 producers put 20,000 numbers each; 2 consumers add them up until they eat a pill.
+void run(const char* name, BoundedBuffer&lt;long long&gt;&amp; buf) {
+    const int producers = 3, consumers = 2, per_producer = 20000;
+    std::atomic&lt;long long&gt; taken(0), sum(0);
+    std::vector&lt;std::thread&gt; ps, cs;
+    for (int c = 0; c &lt; consumers; ++c) {
+        cs.emplace_back([&amp;] {
+            for (;;) {
+                long long v = buf.take();
+                if (v == POISON) return;         // pill: stop, nothing is lost
+                ++taken;
+                sum += v;
+            }
+        });
+    }
+    for (int p = 0; p &lt; producers; ++p) {
+        long long base = p * 1000000LL;             // producer p puts base+1 .. base+20000
+        ps.emplace_back([&amp;buf, base] {
+            for (int i = 1; i &lt;= per_producer; ++i) buf.put(base + i);
+        });
+    }
+    for (auto&amp; t : ps) t.join();                 // 1. all real work is in the buffer
+    for (int c = 0; c &lt; consumers; ++c) buf.put(POISON);  // 2. one pill per consumer
+    for (auto&amp; t : cs) t.join();                 // 3. every consumer has stopped
+    long long want = 0;
+    for (int p = 0; p &lt; producers; ++p)
+        for (int i = 1; i &lt;= per_producer; ++i) want += p * 1000000LL + i;
+    bool ok = taken == producers * per_producer &amp;&amp; sum == want &amp;&amp; buf.size() == 0;
+    std::printf("%-14s taken=%lld sum=%lld %s\n", name, taken.load(), sum.load(), ok ? "OK" : "WRONG");
+}
+
+int main() {
+    OneConditionBuffer&lt;long long&gt; b1(64);
+    run("one condition", b1);
+    TwoConditionBuffer&lt;long long&gt; b2(64);
+    run("two conditions", b2);
+    SemaphoreBuffer&lt;long long&gt; b3(64);
+    run("semaphores", b3);
+
+    // Backpressure: a slow consumer (one item every 2 ms) and a producer that waits at most 1 ms.
+    TwoConditionBuffer&lt;int&gt; small(8);
+    std::thread slow([&amp;small] {
+        for (int i = 0; i &lt; 50; ++i) {
+            small.take();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    });
+    int accepted = 0, rejected = 0;
+    for (int i = 0; accepted &lt; 50; ++i) {
+        if (small.offer_for(i, std::chrono::milliseconds(1))) ++accepted;  // false = timed out
+        else ++rejected;
+    }
+    slow.join();
+    std::printf("backpressure: accepted=%d some offers timed out=%s (the queue never held more than 8)\n",
+                accepted, rejected &gt; 0 ? "true" : "false");
+
+    static SpscRing&lt;long long, 256&gt; ring;
+    const long long total = 1000000;
+    long long ring_sum = 0;
+    std::thread rx([&amp;] {                         // the one consumer
+        long long got = 0, v;
+        while (got &lt; total) {
+            if (ring.pop(v)) { ring_sum += v; ++got; }
+        }
+    });
+    for (long long i = 1; i &lt;= total; ++i) {     // the one producer
+        while (!ring.push(i)) std::this_thread::yield();  // full: try again
+    }
+    rx.join();
+    long long want_ring = total * (total + 1) / 2;
+    std::printf("lock-free ring: sum=%lld %s\n", ring_sum, ring_sum == want_ring ? "OK" : "WRONG");
+    return 0;
+}</code></pre>
+  </div>
+</div>
+  <p>Output of Java and Go (the same):</p>
+<pre class="terminal"><code>one condition  taken=60000 sum=60600030000 OK
+two conditions taken=60000 sum=60600030000 OK
+semaphores     taken=60000 sum=60600030000 OK
+library        taken=60000 sum=60600030000 OK
+backpressure: accepted=50 some offers timed out=true (the queue never held more than 8)
+lock-free ring: sum=500000500000 OK</code></pre>
+  <p>Output of C++ (no "library" line, because C++ has no built-in blocking queue):</p>
+<pre class="terminal"><code>one condition  taken=60000 sum=60600030000 OK
+two conditions taken=60000 sum=60600030000 OK
+semaphores     taken=60000 sum=60600030000 OK
+backpressure: accepted=50 some offers timed out=true (the queue never held more than 8)
+lock-free ring: sum=500000500000 OK</code></pre>
+  <p>What this program does:</p>
+  <ul>
+    <li><code>run</code> starts 2 consumers and 3 producers on any <code>BoundedBuffer</code>. It joins the producers, puts one pill per consumer, and joins the consumers.</li>
+    <li>The same <code>run</code> works on every version because it only knows the interface. That is the design from the start of the page.</li>
+    <li>The 60,000 numbers and their sum prove that no item was lost or handled twice.</li>
+    <li>The backpressure part shows that a timed offer keeps the queue small when the consumer is slow.</li>
+    <li>The lock-free ring part moves 1,000,000 numbers between exactly two threads without any lock.</li>
+  </ul>

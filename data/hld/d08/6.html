@@ -1,0 +1,155 @@
+
+        <h2>Deep dives</h2>
+        <div class="callout tip"><p><b>Stop here for SDE-1.</b> (SDE-1 = entry-level software engineer; SDE-2 = the next level.) The stepper with an idempotency key, a reservation and an outbox is a strong SDE-1 answer. SDE-2 rounds dig into the topics below: exactly how idempotency works, the saga and its failure cases, overselling, and payments whose result is unknown.</p></div>
+
+        <h3>1. Making Place Order idempotent (for real)</h3>
+        <p>Everyday example first: in a lift, pressing the "5" button three times still takes you to floor 5 once. Place Order must behave like that button.</p>
+        <p>"Use an idempotency key" is the slogan. The interviewer wants to know how it works. There are four rules:</p>
+        <ol class="steps">
+          <li><strong>The app creates the key</strong> once per checkout attempt (when the review page opens), and sends the same key on every retry. A key made by the server when the request arrives is useless: the retry would get a new one.</li>
+          <li><strong>A UNIQUE rule in the database enforces it</strong>, not "SELECT first, then INSERT". Two requests at the same moment can both pass the SELECT, but only one can win the INSERT.</li>
+          <li><strong>Store the request hash.</strong> The same key with a different body is a bug in the app. Return an error instead of guessing (Stripe documents this behaviour).</li>
+          <li><strong>Store the final answer</strong> and send it again on a retry. If the first request is still running, return 202 "in progress", or let the retry wait a moment.</li>
+        </ol>
+<pre><code class="language-sql">INSERT INTO orders (order_id, customer_id, idempotency_key, request_hash, status, total_minor, currency, quote_id)
+VALUES (5001, 42, '0d5c3f0a-6b0e-4a39-9a51-2f1f8d0b6c11', 'sha256:ab12...', 'PENDING', 1899900, 'INR', 'q_9')
+ON CONFLICT (customer_id, idempotency_key) DO NOTHING;</code></pre>
+<pre class="terminal"><code>INSERT 0 1     -- first click: this checkout attempt is ours, run the saga
+INSERT 0 0     -- double click / retry: read the existing row and return its saved answer</code></pre>
+        <ul>
+          <li><code>ON CONFLICT ... DO NOTHING</code>: if a row with this key already exists, skip quietly instead of failing.</li>
+          <li><code>INSERT 0 1</code> means 1 row was added; <code>INSERT 0 0</code> means none was, so this is a repeat.</li>
+        </ul>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 250" role="img" aria-label="A double click sends two requests with the same key; only the first creates an order">
+            <rect class="box client" x="20" y="90" width="120" height="60"/><text class="label" x="80" y="114">Browser</text><text class="label small" x="80" y="134">key K</text>
+            <rect class="box svc" x="330" y="90" width="140" height="60"/><text class="label" x="400" y="114">Checkout</text><text class="label small" x="400" y="134">INSERT key K</text>
+            <rect class="box db" x="620" y="30" width="160" height="56"/><text class="label" x="700" y="52">INSERT 0 1</text><text class="label small ok" x="700" y="72">order o_5001 created</text>
+            <rect class="box fail" x="620" y="160" width="160" height="56"/><text class="label" x="700" y="182">INSERT 0 0</text><text class="label small" x="700" y="202">send saved answer</text>
+            <path class="arrow" d="M140 110 L322 110"/><path class="arrow" d="M140 130 L322 130"/>
+            <text class="label small" x="230" y="96">click 1</text><text class="label small" x="230" y="152">click 2 (same K)</text>
+            <path class="arrow ok" d="M470 110 L612 60"/><path class="arrow" d="M470 130 L612 185"/>
+            <circle class="packet ok" r="6"><animateMotion dur="2.4s" repeatCount="indefinite" path="M140 110 L400 110 L700 58"/></circle>
+            <circle class="packet alt" r="6"><animateMotion dur="2.4s" begin="0.4s" repeatCount="indefinite" path="M140 130 L400 130 L700 188"/></circle>
+          </svg>
+          <figcaption>Both clicks carry key K, and the database lets only one insert win, so there is exactly one order.</figcaption>
+        </figure>
+        <p>Amazon's Builders' Library describes the same idea for EC2 (Amazon's virtual servers): the caller passes a client request token, and the service returns the original result for repeats. Airbnb's payments team adds a lesson learned the hard way: read and write idempotency records on the <b>primary</b> database (the main copy that takes writes), never on a <a href="{{BASE}}interview/glossary#read-replica">replica</a> that lags behind. Otherwise a retry may not "see" the first attempt.</p>
+
+        <h3>2. The saga: orchestrated, with compensations</h3>
+        <p>Everyday example first: you plan a trip. You book a train ticket, then a hotel, then a taxi. If no taxi is free, you cancel the hotel, then the train ticket. Each booking was done on its own, and each has its own "cancel". That is a saga.</p>
+        <p>Inventory, payment and orders are separate services with separate databases. One ACID transaction across all of them would need <b><a href="{{BASE}}interview/glossary#two-phase-commit">two-phase commit (2PC)</a></b>. In 2PC, a <b>coordinator</b> asks every participant "ready?", each one locks its rows and waits, and then the coordinator says "commit" to all. If the coordinator dies at the wrong moment, the locks stay held. Across many services and an outside payment provider (which will never join your 2PC), this does not work.</p>
+        <p>A <b>saga</b> replaces one big transaction with a list of small local ones. Each step has a <b>compensating step</b> that undoes its effect in business terms (a release, a void, a refund):</p>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>#</th><th>Step (local transaction)</th><th>Compensation (undo)</th><th>Kind</th></tr></thead>
+            <tbody>
+              <tr><td>1</td><td>Create order PENDING</td><td>Mark order PAYMENT_FAILED</td><td>can be undone</td></tr>
+              <tr><td>2</td><td>Reserve stock (with TTL)</td><td>Release reservation</td><td>can be undone</td></tr>
+              <tr><td>3</td><td>Authorise payment</td><td>Void authorisation</td><td>can be undone</td></tr>
+              <tr><td>4</td><td>Confirm order + outbox</td><td>(none: this is the pivot)</td><td>pivot</td></tr>
+              <tr><td>5</td><td>Ship, capture at shipping, email</td><td>Retried until done; a cancel is a new refund flow</td><td>retried, never undone</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 250" role="img" aria-label="Saga forward steps and compensations running backwards">
+            <rect class="box client" x="20" y="40" width="130" height="50"/><text class="label small" x="85" y="65">1 order PENDING</text>
+            <rect class="box db" x="200" y="40" width="130" height="50"/><text class="label small" x="265" y="65">2 hold stock</text>
+            <rect class="box svc" x="380" y="40" width="130" height="50"/><text class="label small" x="445" y="65">3 hold money</text>
+            <rect class="box kafka" x="560" y="40" width="130" height="50"/><text class="label small" x="625" y="65">4 CONFIRM (pivot)</text>
+            <path class="arrow ok" d="M150 65 L192 65"/><path class="arrow ok" d="M330 65 L372 65"/><path class="arrow ok" d="M510 65 L552 65"/>
+            <rect class="box fail" x="20" y="170" width="130" height="50"/><text class="label small" x="85" y="195">PAYMENT_FAILED</text>
+            <rect class="box fail" x="200" y="170" width="130" height="50"/><text class="label small" x="265" y="195">release hold</text>
+            <rect class="box fail" x="380" y="170" width="130" height="50"/><text class="label small" x="445" y="195">void the hold</text>
+            <path class="arrow bad" d="M445 90 L445 162"/>
+            <path class="arrow bad" d="M380 195 L338 195"/><path class="arrow bad" d="M200 195 L158 195"/>
+            <text class="label small bad" x="560" y="130">step 3 fails: undo 2, then 1</text>
+            <text class="label small" x="690" y="200">after 4: only forward</text>
+            <circle class="packet bad" r="6"><animateMotion dur="3s" repeatCount="indefinite" path="M445 90 L445 195 L265 195 L85 195"/></circle>
+          </svg>
+          <figcaption>Steps run left to right, and when step 3 fails, the undo steps run right to left; after the pivot there is no going back.</figcaption>
+        </figure>
+        <p><b>Orchestration vs choreography.</b></p>
+        <ul>
+          <li><b>Choreography</b> (like dancers who react to each other): each service listens for events and reacts. "OrderCreated" -&gt; inventory reserves -&gt; "StockReserved" -&gt; payment authorises, and so on. Nobody owns the whole flow. With five or more steps, it is hard to see where an order is stuck.</li>
+          <li><b>Orchestration</b> (like a conductor): one component stores the saga state and calls each step. It can be the checkout orchestrator, or a <b>workflow engine</b> such as Temporal or AWS Step Functions (tools that run multi-step flows and remember progress).</li>
+        </ul>
+        <p>For checkout, pick orchestration. The flow is critical for the business, and you want one place that answers "where is order o_5001 right now?".</p>
+        <p><b>Saga rules that interviewers check:</b></p>
+        <ul>
+          <li><b>Save the saga state after every step</b>, so a crashed orchestrator continues where it stopped instead of starting again.</li>
+          <li><b>Every step and every undo is idempotent</b>, keyed by <code>(orderId, step)</code>, because continuing means sending some requests again.</li>
+          <li><b>Undo steps must succeed in the end.</b> Retry them with <a href="{{BASE}}interview/glossary#backoff">backoff</a> (wait longer after each failure: 1 s, 2 s, 4 s ...) and alert a person if they keep failing. "Void failed" can never be silently dropped.</li>
+          <li><b>Sagas are not isolated.</b> Between steps, other users can see the in-between state (stock looks lower because it is reserved). Plan for it with <a href="{{BASE}}interview/glossary#semantic-lock">semantic locks</a>: visible markers such as the PENDING status and the reservation itself, which tell everyone "this is not final yet".</li>
+        </ul>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>Booking a wedding: you pay an advance to the hall, then the caterer, then the band. If the band cancels and the date must change, you do not "un-happen" the hall booking. You call the hall and ask for your advance back. That is a new action, and the hall may already have turned other people away. A saga's undo works the same way: it is a new business action (a void, a refund), not time travel, and others may have seen the in-between state.</p>
+        </div>
+
+        <h3>3. Inventory: never oversell, and do not lock everything</h3>
+        <p>Everyday example first: one cake is left in the shop. Two people point at it at the same moment. If both shopkeepers say "yes!" without checking with each other, one customer will be let down. We need one quick, shared decision.</p>
+        <p>Three ways, from weakest to strongest:</p>
+        <ul>
+          <li><b>Check, then write</b> ("SELECT stock; if more than 0, UPDATE"): two buyers both see 1 and both buy. This is a <a href="{{BASE}}interview/glossary#race-condition">race condition</a> (the result depends on who is faster). Never do it.</li>
+          <li><b><a href="{{BASE}}interview/glossary#pessimistic-locking">Pessimistic lock</a></b> (<code>SELECT ... FOR UPDATE</code> locks the row, then update): correct, but every buyer of that SKU waits in line for one row lock. Fine for normal items, terrible for a very popular one.</li>
+          <li><b>Atomic conditional update</b>: one statement that checks and changes together. <b>Atomic</b> means nobody can sneak in between the check and the change. Correct, short, and the database holds its lock for only a few microseconds.</li>
+        </ul>
+<pre><code class="language-sql">UPDATE inventory
+   SET reserved = reserved + 1
+ WHERE sku = 'B0-PHONE-128' AND warehouse_id = 7
+   AND on_hand - reserved &gt;= 1;</code></pre>
+<pre class="terminal"><code>UPDATE 1     -- reserved: add the reservation row with expires_at = now() + interval '15 minutes'
+UPDATE 0     -- not enough stock in warehouse 7: try the next warehouse, or tell the customer</code></pre>
+        <p>Read the result: <code>UPDATE 1</code> means our update changed one row, so we got the item. <code>UPDATE 0</code> means the condition failed, so there was no stock left for us.</p>
+        <p><b>Reservations expire.</b> A <b>sweeper</b> job (a small program that runs every minute) finds expired <code>HELD</code> rows and releases them. Each release is the same idempotent undo step the saga uses. It must <b>skip</b> any reservation whose payment is still being decided. Otherwise a slow payment that later succeeds would find its stock sold to someone else:</p>
+<pre><code class="language-sql">SELECT r.reservation_id
+  FROM reservations r
+ WHERE r.status = 'HELD' AND r.expires_at &lt; now()
+   AND NOT EXISTS (SELECT 1 FROM payments p
+                    WHERE p.order_id = r.order_id
+                      AND p.status IN ('UNKNOWN', 'AUTH_PENDING'));   -- payment still being decided</code></pre>
+        <p>Choose the TTL with the payment flow in mind. It must be long enough for switching to a UPI app, or for a <b>3-D Secure</b> page (the extra bank check where you type an OTP for a card payment). It must be short enough that abandoned checkouts do not hide stock for long.</p>
+        <p><b>When to reserve: add-to-cart or checkout?</b> Amazon-style shops reserve at checkout, not at add-to-cart. Carts are wish lists and most are abandoned, so reserving at add-to-cart would hide stock from real buyers. The product page's "only 3 left" comes from a cache and is only a hint. The real decision is made by the conditional update.</p>
+        <p><b>Very popular SKUs.</b> When one SKU gets thousands of buyers per second (a lightning deal), its one row becomes the bottleneck (a <b>hot key</b>). That is the <a href="{{BASE}}hld/d09">flash sale</a> problem: let buyers in at a controlled speed, split the stock into several smaller counters, and move the counter into Redis (a very fast in-memory store). Normal checkout does not need those tricks, and adding them everywhere is over-engineering.</p>
+
+        <h3>4. Payment timeouts: the "unknown" state</h3>
+        <p>Everyday example first: you send money to a friend and the app shows a spinning wheel, then "network error". Did the money go? You do not send it again right away. You first check your bank balance or ask your friend.</p>
+        <p>The call to the payment provider times out. Did the bank hold the money or not? We do not know, and guessing either way is a bug:</p>
+        <ul>
+          <li>Assume it failed and let the user retry with a <em>new</em> key: we may charge twice.</li>
+          <li>Assume it worked and ship: we may give the goods away for free.</li>
+        </ul>
+        <p>The correct answer is to store the payment as <b>UNKNOWN</b>, keep the reservation, and <b>ask</b>:</p>
+        <ul>
+          <li>Query the provider's status API with the <em>same</em> payment reference.</li>
+          <li>Retry the authorisation with the <em>same</em> idempotency key. The provider spots the repeat and returns the first result.</li>
+          <li>Wait for the provider's webhook.</li>
+        </ul>
+        <p>A daily <b>reconciliation job</b> compares our payments table with the provider's <b>settlement report</b> (the provider's list of every payment it processed). It fixes any difference with clear, recorded actions. Meanwhile, the customer sees "We are confirming your payment", not an error.</p>
+        <p><b>Link this to the sweeper (deep dive 3).</b> "Keep the reservation" only works if the sweeper agrees. It skips reservations whose payment is <code>UNKNOWN</code> or <code>AUTH_PENDING</code>. When reconciliation finally decides, the saga either confirms the reservation or releases it. (Another design that works: push <code>expires_at</code> later whenever a payment becomes UNKNOWN.) Without this link, a 15-minute TTL plus a 20-minute UPI delay gives an oversell or a forced refund.</p>
+        <div class="callout warn"><p><b>Webhooks arrive more than once and out of order.</b> Check the provider's signature (proof that the message really came from them). Skip repeats by the provider's <code>eventId</code>. Only move the status forward (AUTHORIZED can never go back to AUTH_PENDING). Shopify's "Building resilient payment systems" post covers timeouts, <a href="{{BASE}}interview/glossary#circuit-breaker">circuit breakers</a>, idempotency keys and reconciliation together.</p></div>
+
+        <h3>5. The outbox: reliable events without dual writes</h3>
+        <p>Once the order is CONFIRMED, the warehouse must hear about it. The tempting code is "save to the database, then <code>kafka.send()</code>". If the program crashes between those two lines, the order exists but no warehouse ever ships it. Doing it the other way round (send, then save) is worse: the warehouse may ship an order whose save was undone. Writing to two systems separately like this is called a <a href="{{BASE}}interview/glossary#dual-write">dual write</a>.</p>
+        <p>The <b>transactional outbox</b> writes the event into an <code>outbox</code> table <em>in the same transaction</em> as the order change. A relay then publishes outbox rows to Kafka. The relay is either a poller (a loop that reads new rows every second) or <a href="{{BASE}}interview/glossary#debezium">Debezium</a> (a <a href="{{BASE}}interview/glossary#cdc">CDC</a> tool, change data capture, that reads the database's <a href="{{BASE}}interview/glossary#wal">write-ahead log</a>, the log where the database records every change before applying it), using its Outbox Event Router. The relay is <a href="{{BASE}}interview/glossary#at-least-once">at-least-once</a>: it may send an event twice, never zero times. So readers skip repeats by event ID. Full walk-through: <a href="{{BASE}}hld/hld-10">distributed transactions and events</a> and the <a href="{{BASE}}devops/pipeline-01">ShopStream pipeline</a>, which builds exactly this.</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 200" role="img" aria-label="Order and outbox rows commit together; a CDC relay publishes to Kafka">
+            <rect class="zone db" x="20" y="20" width="330" height="160"/>
+            <text class="zone-label" x="36" y="44">one DB transaction</text>
+            <rect class="box db" x="45" y="70" width="130" height="50"/><text class="label small" x="110" y="95">orders: CONFIRMED</text>
+            <rect class="box db" x="195" y="70" width="130" height="50"/><text class="label small" x="260" y="95">outbox: event row</text>
+            <rect class="box svc" x="400" y="70" width="140" height="50"/><text class="label" x="470" y="95">Relay (Debezium)</text>
+            <rect class="box kafka" x="590" y="70" width="190" height="50"/><text class="label" x="685" y="95">Kafka order-events</text>
+            <path class="arrow" d="M325 95 L392 95"/><path class="arrow" d="M540 95 L582 95"/>
+            <text class="label small" x="470" y="150">reads the DB change log; may send twice</text>
+            <circle class="packet alt" r="6"><animateMotion dur="3s" repeatCount="indefinite" path="M260 95 L470 95 L685 95"/></circle>
+          </svg>
+          <figcaption>The order row and the event row are saved together or not at all, and the relay turns saved event rows into Kafka messages.</figcaption>
+        </figure>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>A small shop writes each sale in its ledger, and on the same line writes "to deliver: 2 chairs to house 14". The delivery boy reads the ledger every few minutes and delivers whatever is not ticked yet. If the shop closes suddenly, the note is still in the ledger tomorrow, so no delivery is forgotten. If he forgets to tick a line, he may come twice, so the customer checks "did I already get these chairs?". That is the outbox: the note is written with the sale, delivered at least once, and the reader skips repeats.</p>
+        </div>
+      

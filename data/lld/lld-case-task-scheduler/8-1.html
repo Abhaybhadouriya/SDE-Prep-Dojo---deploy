@@ -1,0 +1,1325 @@
+<h3>Part 2: the worker pool and the scheduler</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.locks.*;
+
+/** A fixed set of worker threads fed by a queue. The scheduler never gives it more than n jobs at once. */
+final class WorkerPool {
+    private static final Runnable STOP = () -&gt; { };
+    private final BlockingQueue&lt;Runnable&gt; queue = new LinkedBlockingQueue&lt;&gt;();
+    private final List&lt;Thread&gt; threads = new ArrayList&lt;&gt;();
+
+    WorkerPool(int n, String name) {
+        for (int i = 1; i &lt;= n; i++) {
+            Thread t = new Thread(this::loop, name + "-" + i);   // this::loop = "run my loop() method"
+            threads.add(t);
+            t.start();
+        }
+    }
+
+    void execute(Runnable r) { queue.add(r); }
+
+    private void loop() {
+        try {
+            while (true) {
+                Runnable r = queue.take();
+                if (r == STOP) return;
+                r.run();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** FIFO queue: work already handed over finishes before the STOP markers are seen. */
+    void shutdownAndJoin() throws InterruptedException {
+        for (int i = 0; i &lt; threads.size(); i++) queue.add(STOP);
+        for (Thread t : threads) t.join();
+    }
+}
+
+/**
+ * In-memory task scheduler: delayed, periodic and dependent (DAG) jobs, priorities, retries,
+ * cancellation, a bounded worker pool. One lock guards all job state; one dispatcher thread
+ * moves due jobs from the time queue to the ready queue and hands them to free workers.
+ */
+final class TaskScheduler implements AutoCloseable {
+    /** Not yet due: earliest run time first. */
+    private static final Comparator&lt;Job&gt; BY_TIME =
+            Comparator.comparingLong((Job j) -&gt; j.runAt).thenComparingLong(j -&gt; j.seq);   // earlier runAt first, then earlier seq
+    /** Due: highest priority first, then the one that has waited longest, then submission order. */
+    private static final Comparator&lt;Job&gt; BY_PRIORITY =
+            Comparator.comparingInt((Job j) -&gt; -j.spec.priority)
+                      .thenComparingLong(j -&gt; j.runAt)
+                      .thenComparingLong(j -&gt; j.seq);
+
+    private final Clock clock;
+    private final ReentrantLock lock = new ReentrantLock();
+    private final Condition changed = lock.newCondition();   // dispatcher waits here
+    private final Condition settled = lock.newCondition();   // awaitTerminal waits here
+    private final PriorityQueue&lt;Job&gt; timeQueue = new PriorityQueue&lt;&gt;(BY_TIME);
+    private final PriorityQueue&lt;Job&gt; readyQueue = new PriorityQueue&lt;&gt;(BY_PRIORITY);
+    private final Map&lt;String, Job&gt; jobs = new HashMap&lt;&gt;();
+    private final List&lt;JobListener&gt; listeners = new CopyOnWriteArrayList&lt;&gt;();
+    private final Semaphore freeWorkers;
+    private final WorkerPool pool;
+    private final Thread dispatcher;
+    private boolean running = true;
+    private long nextSeq = 0;
+
+    TaskScheduler(int workers, Clock clock) {
+        if (workers &lt; 1) throw new IllegalArgumentException("need at least one worker");
+        this.clock = clock;
+        this.freeWorkers = new Semaphore(workers);
+        this.pool = new WorkerPool(workers, "worker");
+        this.dispatcher = new Thread(this::dispatchLoop, "dispatcher");
+        dispatcher.start();
+    }
+
+    TaskScheduler(int workers) { this(workers, Clock.SYSTEM); }
+
+    void addListener(JobListener l) { listeners.add(l); }
+
+    // ---------------------------------------------------------------- public API
+
+    /** Admit one job. Its dependencies must already be known to the scheduler. */
+    void submit(JobSpec spec) {
+        List&lt;Runnable&gt; events = new ArrayList&lt;&gt;();
+        lock.lock();
+        try {
+            checkOpen();
+            validate(spec, Set.of());
+            admit(spec, events);
+        } finally {   // finally always runs, even if an exception is thrown
+            lock.unlock();
+        }
+        fire(events);
+    }
+
+    /** Admit a whole graph, all or nothing. Rejects unknown ids, duplicates and cycles. */
+    void submitGraph(List&lt;JobSpec&gt; specs) {
+        List&lt;Runnable&gt; events = new ArrayList&lt;&gt;();
+        lock.lock();
+        try {
+            checkOpen();
+            Map&lt;String, JobSpec&gt; batch = new LinkedHashMap&lt;&gt;();
+            for (JobSpec s : specs) {
+                if (batch.put(s.id, s) != null) throw new IllegalArgumentException("duplicate job id " + s.id);
+            }
+            for (JobSpec s : specs) validate(s, batch.keySet());
+            for (JobSpec s : topologicalOrder(batch)) admit(s, events);
+        } finally {
+            lock.unlock();
+        }
+        fire(events);
+    }
+
+    /** True if the job will not run (again). A running one-shot job cannot be stopped. */
+    boolean cancel(String id) {
+        List&lt;Runnable&gt; events = new ArrayList&lt;&gt;();
+        boolean done;
+        lock.lock();
+        try {
+            Job job = jobs.get(id);
+            if (job == null || job.state.isTerminal()) {
+                done = false;
+            } else if (job.state == JobState.RUNNING &amp;&amp; !job.spec.schedule.isRecurring()) {
+                done = false;
+            } else {
+                move(job, JobState.CANCELLED, events);   // lazy removal: the queues skip it later
+                skipDependents(job, events);
+                changed.signal();
+                done = true;
+            }
+        } finally {
+            lock.unlock();
+        }
+        fire(events);
+        return done;
+    }
+
+    JobInfo info(String id) {
+        lock.lock();
+        try {
+            Job j = jobs.get(id);
+            if (j == null) throw new NoSuchElementException("unknown job " + id);
+            return new JobInfo(j.spec.id, j.state, j.runs, j.attempt, j.lastError);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Wait until every listed job is in a terminal state. */
+    boolean awaitTerminal(Collection&lt;String&gt; ids, long timeoutMs) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        lock.lock();
+        try {
+            while (true) {
+                boolean all = true;
+                for (String id : ids) {
+                    Job j = jobs.get(id);
+                    if (j == null || !j.state.isTerminal()) { all = false; break; }
+                }
+                if (all) return true;
+                long left = deadline - System.nanoTime();
+                if (left &lt;= 0) return false;
+                settled.awaitNanos(left);
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Stop dispatching, let running jobs finish, stop the workers. Queued jobs stay queued. */
+    void shutdown() throws InterruptedException {
+        lock.lock();
+        try {
+            running = false;
+            changed.signalAll();
+        } finally {
+            lock.unlock();
+        }
+        dispatcher.interrupt();          // it may be blocked waiting for a free worker
+        dispatcher.join();
+        pool.shutdownAndJoin();
+    }
+
+    @Override public void close() throws InterruptedException { shutdown(); }
+
+    // ---------------------------------------------------------------- admission (lock held)
+
+    private void checkOpen() {
+        if (!running) throw new IllegalStateException("scheduler is shut down");
+    }
+
+    private void validate(JobSpec s, Set&lt;String&gt; batchIds) {
+        if (jobs.containsKey(s.id)) throw new IllegalArgumentException("duplicate job id " + s.id);
+        if (s.schedule.isRecurring() &amp;&amp; !s.dependsOn.isEmpty())
+            throw new IllegalArgumentException("recurring job " + s.id + " cannot have dependencies");
+        for (String d : s.dependsOn) {
+            Job parent = jobs.get(d);
+            if (parent == null &amp;&amp; !batchIds.contains(d))
+                throw new IllegalArgumentException("unknown dependency " + d + " of " + s.id);
+            if (parent != null &amp;&amp; parent.spec.schedule.isRecurring())
+                throw new IllegalArgumentException(s.id + " cannot depend on recurring job " + d);
+        }
+    }
+
+    /** Kahn's algorithm over the batch; edges to already-admitted jobs are ignored here. */
+    private List&lt;JobSpec&gt; topologicalOrder(Map&lt;String, JobSpec&gt; batch) {
+        Map&lt;String, Integer&gt; indegree = new HashMap&lt;&gt;();
+        Map&lt;String, List&lt;String&gt;&gt; children = new HashMap&lt;&gt;();
+        for (JobSpec s : batch.values()) {
+            indegree.putIfAbsent(s.id, 0);
+            for (String d : s.dependsOn) {
+                if (!batch.containsKey(d)) continue;
+                indegree.merge(s.id, 1, Integer::sum);
+                children.computeIfAbsent(d, k -&gt; new ArrayList&lt;&gt;()).add(s.id);   // get the list for d, creating it if missing
+            }
+        }
+        Deque&lt;String&gt; ready = new ArrayDeque&lt;&gt;();
+        for (JobSpec s : batch.values()) if (indegree.get(s.id) == 0) ready.add(s.id);
+        List&lt;JobSpec&gt; order = new ArrayList&lt;&gt;();
+        while (!ready.isEmpty()) {
+            String id = ready.poll();
+            order.add(batch.get(id));
+            for (String c : children.getOrDefault(id, List.of())) {
+                if (indegree.merge(c, -1, Integer::sum) == 0) ready.add(c);
+            }
+        }
+        if (order.size() != batch.size()) {
+            List&lt;String&gt; stuck = new ArrayList&lt;&gt;();
+            for (String id : batch.keySet()) if (indegree.get(id) &gt; 0) stuck.add(id);
+            throw new IllegalArgumentException("cycle among " + stuck);
+        }
+        return order;
+    }
+
+    private void admit(JobSpec spec, List&lt;Runnable&gt; events) {
+        Job job = new Job(spec, ++nextSeq, clock.millis() + spec.delayMs);
+        jobs.put(spec.id, job);
+        boolean doomed = false;
+        for (String d : spec.dependsOn) {
+            JobState ps = jobs.get(d).state;
+            if (ps == JobState.FAILED || ps == JobState.CANCELLED || ps == JobState.SKIPPED) doomed = true;
+        }
+        if (doomed) { move(job, JobState.SKIPPED, events); return; }
+        for (String d : spec.dependsOn) {
+            Job parent = jobs.get(d);
+            if (parent.state != JobState.SUCCEEDED) { parent.dependents.add(job); job.pendingDeps++; }
+        }
+        if (job.pendingDeps &gt; 0) move(job, JobState.WAITING, events);
+        else schedule(job, job.notBefore, events);
+    }
+
+    // ---------------------------------------------------------------- state changes (lock held)
+
+    private void schedule(Job job, long at, List&lt;Runnable&gt; events) {
+        job.runAt = at;
+        move(job, JobState.SCHEDULED, events);
+        timeQueue.add(job);
+        changed.signal();
+    }
+
+    private void move(Job job, JobState to, List&lt;Runnable&gt; events) {
+        JobState from = job.state;
+        job.state = to;
+        if (to.isTerminal()) settled.signalAll();
+        String id = job.spec.id;
+        events.add(() -&gt; { for (JobListener l : listeners) l.onStateChange(id, from, to); });
+    }
+
+    private void releaseDependents(Job done, long now, List&lt;Runnable&gt; events) {
+        for (Job d : done.dependents) {
+            if (d.state == JobState.WAITING &amp;&amp; --d.pendingDeps == 0) {
+                schedule(d, Math.max(now, d.notBefore), events);
+            }
+        }
+    }
+
+    private void skipDependents(Job root, List&lt;Runnable&gt; events) {
+        for (Job d : root.dependents) {
+            if (d.state == JobState.WAITING) {
+                move(d, JobState.SKIPPED, events);
+                skipDependents(d, events);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- dispatch and execution
+
+    private void dispatchLoop() {
+        try {
+            while (true) {
+                freeWorkers.acquire();             // backpressure: only pick a job when a worker is free
+                Job job;
+                List&lt;Runnable&gt; events = new ArrayList&lt;&gt;();
+                lock.lock();
+                try {
+                    job = nextReadyJob();
+                    if (job == null) { freeWorkers.release(); return; }
+                    job.attempt++;
+                    move(job, JobState.RUNNING, events);
+                } finally {
+                    lock.unlock();
+                }
+                fire(events);
+                pool.execute(() -&gt; execute(job));
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();    // shutdown
+        }
+    }
+
+    /** Lock held. Blocks until a job is due and ready, or returns null on shutdown. */
+    private Job nextReadyJob() throws InterruptedException {
+        while (running) {
+            long now = clock.millis();
+            while (!timeQueue.isEmpty() &amp;&amp; timeQueue.peek().runAt &lt;= now) {
+                Job j = timeQueue.poll();
+                if (j.state == JobState.SCHEDULED) readyQueue.add(j);   // drop cancelled ones
+            }
+            Job j = readyQueue.poll();
+            if (j != null) {
+                if (j.state == JobState.SCHEDULED) return j;
+                continue;                                             // cancelled after it became ready
+            }
+            if (timeQueue.isEmpty()) changed.await();
+            else changed.await(timeQueue.peek().runAt - now, TimeUnit.MILLISECONDS);
+        }
+        return null;
+    }
+
+    /** Runs on a worker thread. The task body runs without the lock. */
+    private void execute(Job job) {
+        Exception error = null;
+        try {
+            job.spec.task.run();
+        } catch (Exception e) {
+            error = e;
+        }
+        List&lt;Runnable&gt; events = new ArrayList&lt;&gt;();
+        lock.lock();
+        try {
+            long now = clock.millis();
+            job.runs++;
+            if (job.state == JobState.CANCELLED) {
+                // cancelled while running: keep CANCELLED, do not reschedule
+            } else if (error == null) {
+                long next = job.spec.schedule.next(job.runAt, now);
+                job.attempt = 0;
+                if (next &gt;= 0) {
+                    schedule(job, next, events);
+                } else {
+                    move(job, JobState.SUCCEEDED, events);
+                    releaseDependents(job, now, events);
+                }
+            } else {
+                job.lastError = error.getMessage();
+                if (job.attempt &lt; job.spec.retry.maxAttempts()) {
+                    schedule(job, now + job.spec.retry.backoffMs(job.attempt), events);
+                } else {
+                    move(job, JobState.FAILED, events);
+                    skipDependents(job, events);
+                }
+            }
+        } finally {
+            lock.unlock();
+            freeWorkers.release();
+        }
+        fire(events);
+    }
+
+    private void fire(List&lt;Runnable&gt; events) {
+        for (Runnable e : events) e.run();
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"container/heap"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+)
+
+// jobHeap is a heap of jobs; less decides which job is on top.
+type jobHeap struct {
+	items []*Job
+	less  func(a, b *Job) bool
+}
+
+func (h jobHeap) Len() int           { return len(h.items) }
+func (h jobHeap) Less(i, j int) bool { return h.less(h.items[i], h.items[j]) }
+func (h jobHeap) Swap(i, j int)      { h.items[i], h.items[j] = h.items[j], h.items[i] }
+func (h *jobHeap) Push(x any)        { h.items = append(h.items, x.(*Job)) }
+func (h *jobHeap) Pop() any {
+	last := h.items[len(h.items)-1]
+	h.items = h.items[:len(h.items)-1]
+	return last
+}
+func (h *jobHeap) peek() *Job { return h.items[0] }
+
+// byTime: not yet due, earliest run time first.
+func byTime(a, b *Job) bool {
+	if a.runAt != b.runAt {
+		return a.runAt &lt; b.runAt
+	}
+	return a.seq &lt; b.seq
+}
+
+// byPriority: due, highest priority first, then the one that waited longest, then submit order.
+func byPriority(a, b *Job) bool {
+	if a.spec.Priority != b.spec.Priority {
+		return a.spec.Priority &gt; b.spec.Priority
+	}
+	if a.runAt != b.runAt {
+		return a.runAt &lt; b.runAt
+	}
+	return a.seq &lt; b.seq
+}
+
+// WorkerPool is a fixed set of goroutines fed by a channel.
+// The scheduler never gives it more than n jobs at once.
+type WorkerPool struct {
+	work chan func()
+	wg   sync.WaitGroup
+}
+
+func NewWorkerPool(n int) *WorkerPool {
+	p := &amp;WorkerPool{work: make(chan func(), n)}
+	for i := 0; i &lt; n; i++ {
+		p.wg.Add(1)
+		go func() {
+			defer p.wg.Done()
+			for f := range p.work { // ends when the channel is closed and empty
+				f()
+			}
+		}()
+	}
+	return p
+}
+
+func (p *WorkerPool) Execute(f func()) { p.work &lt;- f }
+
+// ShutdownAndJoin lets work already handed over finish, then waits for every worker.
+func (p *WorkerPool) ShutdownAndJoin() {
+	close(p.work)
+	p.wg.Wait()
+}
+
+type event struct {
+	id       string
+	from, to JobState
+}
+
+// TaskScheduler is an in-memory scheduler: delayed, periodic and dependent (DAG) jobs,
+// priorities, retries, cancellation, a bounded worker pool. One lock guards all job state;
+// one dispatcher goroutine moves due jobs to the ready queue and hands them to free workers.
+type TaskScheduler struct {
+	clock       Clock
+	mu          sync.Mutex
+	wake        chan struct{} // "something changed": holds 1 signal, so a signal is never lost
+	settled     chan struct{} // closed (and replaced) each time a job reaches an end state
+	timeQueue   *jobHeap      // not yet due
+	readyQueue  *jobHeap      // due, by priority
+	jobs        map[string]*Job
+	listeners   []JobListener
+	freeWorkers chan struct{} // a semaphore: one slot per worker
+	pool        *WorkerPool
+	quit        chan struct{}
+	stopped     chan struct{} // closed when the dispatcher has returned
+	running     bool
+	nextSeq     int64
+}
+
+func NewTaskScheduler(workers int, clock Clock) *TaskScheduler {
+	if workers &lt; 1 {
+		panic("need at least one worker")
+	}
+	s := &amp;TaskScheduler{
+		clock:       clock,
+		wake:        make(chan struct{}, 1),
+		settled:     make(chan struct{}),
+		timeQueue:   &amp;jobHeap{less: byTime},
+		readyQueue:  &amp;jobHeap{less: byPriority},
+		jobs:        map[string]*Job{},
+		freeWorkers: make(chan struct{}, workers),
+		pool:        NewWorkerPool(workers),
+		quit:        make(chan struct{}),
+		stopped:     make(chan struct{}),
+		running:     true,
+	}
+	go s.dispatchLoop()
+	return s
+}
+
+func (s *TaskScheduler) AddListener(l JobListener) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.listeners = append(s.listeners, l)
+}
+
+// ---------------------------------------------------------------- public API
+
+// Submit admits one job. Its dependencies must already be known to the scheduler.
+func (s *TaskScheduler) Submit(spec JobSpec) error {
+	var events []event
+	s.mu.Lock()
+	err := s.checkOpen()
+	if err == nil {
+		err = s.validate(spec, nil)
+	}
+	if err == nil {
+		s.admit(spec, &amp;events)
+	}
+	s.mu.Unlock()
+	s.fire(events)
+	return err
+}
+
+// SubmitGraph admits a whole graph, all or nothing. Rejects unknown ids, duplicates and cycles.
+func (s *TaskScheduler) SubmitGraph(specs []JobSpec) error {
+	var events []event
+	s.mu.Lock()
+	err := s.submitGraphLocked(specs, &amp;events)
+	s.mu.Unlock()
+	s.fire(events)
+	return err
+}
+
+func (s *TaskScheduler) submitGraphLocked(specs []JobSpec, events *[]event) error {
+	if err := s.checkOpen(); err != nil {
+		return err
+	}
+	batch := map[string]bool{}
+	for _, sp := range specs {
+		if batch[sp.ID] {
+			return errors.New("duplicate job id " + sp.ID)
+		}
+		batch[sp.ID] = true
+	}
+	for _, sp := range specs {
+		if err := s.validate(sp, batch); err != nil {
+			return err
+		}
+	}
+	order, err := topologicalOrder(specs)
+	if err != nil {
+		return err
+	}
+	for _, sp := range order {
+		s.admit(sp, events)
+	}
+	return nil
+}
+
+// Cancel returns true if the job will not run (again). A running one-shot job cannot be stopped.
+func (s *TaskScheduler) Cancel(id string) bool {
+	var events []event
+	done := false
+	s.mu.Lock()
+	job := s.jobs[id]
+	if job != nil &amp;&amp; !job.state.IsTerminal() &amp;&amp;
+		!(job.state == Running &amp;&amp; !job.spec.Schedule.IsRecurring()) {
+		s.move(job, Cancelled, &amp;events) // lazy removal: the queues skip it later
+		s.skipDependents(job, &amp;events)
+		s.signal()
+		done = true
+	}
+	s.mu.Unlock()
+	s.fire(events)
+	return done
+}
+
+// Info returns a snapshot of one job; ok is false for an unknown id.
+func (s *TaskScheduler) Info(id string) (JobInfo, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j := s.jobs[id]
+	if j == nil {
+		return JobInfo{}, false
+	}
+	return JobInfo{j.spec.ID, j.state, j.runs, j.attempt, j.lastError}, true
+}
+
+// AwaitTerminal waits until every listed job is in an end state, or the timeout passes.
+func (s *TaskScheduler) AwaitTerminal(ids []string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		s.mu.Lock()
+		all := true
+		for _, id := range ids {
+			if j := s.jobs[id]; j == nil || !j.state.IsTerminal() {
+				all = false
+				break
+			}
+		}
+		settled := s.settled // take the current channel while holding the lock
+		s.mu.Unlock()
+		if all {
+			return true
+		}
+		left := time.Until(deadline)
+		if left &lt;= 0 {
+			return false
+		}
+		t := time.NewTimer(left)
+		select {
+		case &lt;-settled:
+		case &lt;-t.C:
+		}
+		t.Stop()
+	}
+}
+
+// Shutdown stops dispatching, lets running jobs finish and stops the workers.
+// Queued jobs stay queued. Calling it twice is safe.
+func (s *TaskScheduler) Shutdown() {
+	s.mu.Lock()
+	if !s.running {
+		s.mu.Unlock()
+		return
+	}
+	s.running = false
+	s.mu.Unlock()
+	close(s.quit) // wakes the dispatcher wherever it waits
+	&lt;-s.stopped
+	s.pool.ShutdownAndJoin()
+}
+
+// ---------------------------------------------------------------- admission (lock held)
+
+func (s *TaskScheduler) checkOpen() error {
+	if !s.running {
+		return errors.New("scheduler is shut down")
+	}
+	return nil
+}
+
+func (s *TaskScheduler) validate(sp JobSpec, batch map[string]bool) error {
+	if s.jobs[sp.ID] != nil {
+		return errors.New("duplicate job id " + sp.ID)
+	}
+	if sp.Schedule.IsRecurring() &amp;&amp; len(sp.DependsOn) &gt; 0 {
+		return fmt.Errorf("recurring job %s cannot have dependencies", sp.ID)
+	}
+	for _, d := range sp.DependsOn {
+		parent := s.jobs[d]
+		if parent == nil &amp;&amp; !batch[d] {
+			return fmt.Errorf("unknown dependency %s of %s", d, sp.ID)
+		}
+		if parent != nil &amp;&amp; parent.spec.Schedule.IsRecurring() {
+			return fmt.Errorf("%s cannot depend on recurring job %s", sp.ID, d)
+		}
+	}
+	return nil
+}
+
+// topologicalOrder is Kahn's algorithm over the batch; edges to jobs outside it are ignored.
+func topologicalOrder(specs []JobSpec) ([]JobSpec, error) {
+	inBatch := map[string]JobSpec{}
+	for _, sp := range specs {
+		inBatch[sp.ID] = sp
+	}
+	indegree := map[string]int{}
+	children := map[string][]string{}
+	for _, sp := range specs {
+		for _, d := range sp.DependsOn {
+			if _, ok := inBatch[d]; ok {
+				indegree[sp.ID]++
+				children[d] = append(children[d], sp.ID)
+			}
+		}
+	}
+	var ready []string
+	for _, sp := range specs {
+		if indegree[sp.ID] == 0 {
+			ready = append(ready, sp.ID)
+		}
+	}
+	var order []JobSpec
+	for len(ready) &gt; 0 {
+		id := ready[0]
+		ready = ready[1:]
+		order = append(order, inBatch[id])
+		for _, c := range children[id] {
+			indegree[c]--
+			if indegree[c] == 0 {
+				ready = append(ready, c)
+			}
+		}
+	}
+	if len(order) != len(specs) {
+		var stuck []string
+		for _, sp := range specs {
+			if indegree[sp.ID] &gt; 0 {
+				stuck = append(stuck, sp.ID)
+			}
+		}
+		return nil, fmt.Errorf("cycle among [%s]", strings.Join(stuck, ", "))
+	}
+	return order, nil
+}
+
+func (s *TaskScheduler) admit(spec JobSpec, events *[]event) {
+	s.nextSeq++
+	job := &amp;Job{spec: spec, seq: s.nextSeq, notBefore: s.clock() + spec.DelayMs}
+	s.jobs[spec.ID] = job
+	for _, d := range spec.DependsOn {
+		ps := s.jobs[d].state
+		if ps == Failed || ps == Cancelled || ps == Skipped {
+			s.move(job, Skipped, events) // a parent can never succeed now
+			return
+		}
+	}
+	for _, d := range spec.DependsOn {
+		parent := s.jobs[d]
+		if parent.state != Succeeded {
+			parent.dependents = append(parent.dependents, job)
+			job.pendingDeps++
+		}
+	}
+	if job.pendingDeps &gt; 0 {
+		s.move(job, Waiting, events)
+	} else {
+		s.schedule(job, job.notBefore, events)
+	}
+}
+
+// ---------------------------------------------------------------- state changes (lock held)
+
+func (s *TaskScheduler) signal() {
+	select {
+	case s.wake &lt;- struct{}{}:
+	default: // a signal is already waiting; one is enough
+	}
+}
+
+func (s *TaskScheduler) schedule(job *Job, at int64, events *[]event) {
+	job.runAt = at
+	s.move(job, Scheduled, events)
+	heap.Push(s.timeQueue, job)
+	s.signal()
+}
+
+func (s *TaskScheduler) move(job *Job, to JobState, events *[]event) {
+	from := job.state
+	job.state = to
+	if to.IsTerminal() {
+		close(s.settled) // wakes every AwaitTerminal caller
+		s.settled = make(chan struct{})
+	}
+	*events = append(*events, event{job.spec.ID, from, to})
+}
+
+func (s *TaskScheduler) releaseDependents(done *Job, now int64, events *[]event) {
+	for _, d := range done.dependents {
+		if d.state == Waiting {
+			d.pendingDeps--
+			if d.pendingDeps == 0 {
+				s.schedule(d, max(now, d.notBefore), events)
+			}
+		}
+	}
+}
+
+func (s *TaskScheduler) skipDependents(root *Job, events *[]event) {
+	for _, d := range root.dependents {
+		if d.state == Waiting {
+			s.move(d, Skipped, events)
+			s.skipDependents(d, events)
+		}
+	}
+}
+
+// ---------------------------------------------------------------- dispatch and execution
+
+func (s *TaskScheduler) dispatchLoop() {
+	defer close(s.stopped)
+	for {
+		select {
+		case s.freeWorkers &lt;- struct{}{}: // take a worker slot first (blocks while all are busy)
+		case &lt;-s.quit:
+			return
+		}
+		s.mu.Lock()
+		job := s.nextReadyJob()
+		if job == nil {
+			s.mu.Unlock()
+			&lt;-s.freeWorkers
+			return
+		}
+		job.attempt++
+		var events []event
+		s.move(job, Running, &amp;events)
+		s.mu.Unlock()
+		s.fire(events)
+		s.pool.Execute(func() { s.execute(job) })
+	}
+}
+
+// nextReadyJob is called with the lock held. It waits until a job is due and ready,
+// or returns nil on shutdown. It lets go of the lock while it sleeps.
+func (s *TaskScheduler) nextReadyJob() *Job {
+	for s.running {
+		now := s.clock()
+		for s.timeQueue.Len() &gt; 0 &amp;&amp; s.timeQueue.peek().runAt &lt;= now {
+			j := heap.Pop(s.timeQueue).(*Job)
+			if j.state == Scheduled { // drop cancelled ones
+				heap.Push(s.readyQueue, j)
+			}
+		}
+		if s.readyQueue.Len() &gt; 0 {
+			j := heap.Pop(s.readyQueue).(*Job)
+			if j.state == Scheduled {
+				return j
+			}
+			continue // cancelled after it became ready
+		}
+		var timer *time.Timer
+		var timeout &lt;-chan time.Time // nil channel: wait with no deadline
+		if s.timeQueue.Len() &gt; 0 {
+			timer = time.NewTimer(time.Duration(s.timeQueue.peek().runAt-now) * time.Millisecond)
+			timeout = timer.C
+		}
+		s.mu.Unlock()
+		select { // a signal sent while we were unlocked is still in s.wake
+		case &lt;-s.wake:
+		case &lt;-timeout:
+		case &lt;-s.quit:
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+		s.mu.Lock()
+	}
+	return nil
+}
+
+// runSafely runs the task and turns a panic into an error, so a bad task never kills a worker.
+func runSafely(t Task) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v", r)
+		}
+	}()
+	return t()
+}
+
+// execute runs on a worker goroutine. The task body runs without the lock.
+func (s *TaskScheduler) execute(job *Job) {
+	err := runSafely(job.spec.Task)
+	var events []event
+	s.mu.Lock()
+	now := s.clock()
+	job.runs++
+	if job.state == Cancelled {
+		// cancelled while running: keep Cancelled, do not reschedule
+	} else if err == nil {
+		next := job.spec.Schedule.Next(job.runAt, now)
+		job.attempt = 0
+		if next &gt;= 0 {
+			s.schedule(job, next, &amp;events)
+		} else {
+			s.move(job, Succeeded, &amp;events)
+			s.releaseDependents(job, now, &amp;events)
+		}
+	} else {
+		job.lastError = err.Error()
+		if job.attempt &lt; job.spec.Retry.MaxAttempts {
+			s.schedule(job, now+job.spec.Retry.BackoffMs(job.attempt), &amp;events)
+		} else {
+			s.move(job, Failed, &amp;events)
+			s.skipDependents(job, &amp;events)
+		}
+	}
+	s.mu.Unlock()
+	&lt;-s.freeWorkers // give the worker slot back
+	s.fire(events)
+}
+
+// fire calls the listeners with no scheduler lock held.
+func (s *TaskScheduler) fire(events []event) {
+	if len(events) == 0 {
+		return
+	}
+	s.mu.Lock()
+	ls := append([]JobListener(nil), s.listeners...)
+	s.mu.Unlock()
+	for _, e := range events {
+		for _, l := range ls {
+			l(e.id, e.from, e.to)
+		}
+	}
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// scheduler.h - the worker pool, a small semaphore and the TaskScheduler itself.
+#pragma once
+#include "model.h"
+#include &lt;condition_variable&gt;
+#include &lt;deque&gt;
+#include &lt;map&gt;
+#include &lt;mutex&gt;
+#include &lt;queue&gt;
+#include &lt;set&gt;
+#include &lt;thread&gt;
+#include &lt;unordered_map&gt;
+
+// A fixed set of worker threads fed by a queue. The scheduler never gives it more than n jobs at once.
+class WorkerPool {
+public:
+    explicit WorkerPool(int n) {
+        for (int i = 0; i &lt; n; i++) threads_.emplace_back([this] { loop(); });
+    }
+    void execute(std::function&lt;void()&gt; f) {
+        { std::lock_guard&lt;std::mutex&gt; g(mu_); queue_.push_back(std::move(f)); }
+        cv_.notify_one();
+    }
+    // Work already handed over finishes first; then every worker stops.
+    void shutdownAndJoin() {
+        { std::lock_guard&lt;std::mutex&gt; g(mu_); stopping_ = true; }
+        cv_.notify_all();
+        for (auto&amp; t : threads_) if (t.joinable()) t.join();
+    }
+
+private:
+    void loop() {
+        while (true) {
+            std::function&lt;void()&gt; f;
+            {
+                std::unique_lock&lt;std::mutex&gt; lk(mu_);
+                cv_.wait(lk, [this] { return stopping_ || !queue_.empty(); });
+                if (queue_.empty()) return;   // stopping and nothing left
+                f = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            f();
+        }
+    }
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque&lt;std::function&lt;void()&gt;&gt; queue_;
+    std::vector&lt;std::thread&gt; threads_;
+    bool stopping_ = false;
+};
+
+// A counting semaphore (C++14 has none). close() wakes a waiting acquire() and makes it return false.
+class Semaphore {
+public:
+    explicit Semaphore(int n) : count_(n) {}
+    bool acquire() {
+        std::unique_lock&lt;std::mutex&gt; lk(mu_);
+        cv_.wait(lk, [this] { return closed_ || count_ &gt; 0; });
+        if (closed_) return false;
+        count_--;
+        return true;
+    }
+    void release() {
+        { std::lock_guard&lt;std::mutex&gt; g(mu_); count_++; }
+        cv_.notify_one();
+    }
+    void close() {
+        { std::lock_guard&lt;std::mutex&gt; g(mu_); closed_ = true; }
+        cv_.notify_all();
+    }
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    int count_;
+    bool closed_ = false;
+};
+
+// In-memory task scheduler: delayed, periodic and dependent (DAG) jobs, priorities, retries,
+// cancellation, a bounded worker pool. One lock guards all job state; one dispatcher thread
+// moves due jobs from the time queue to the ready queue and hands them to free workers.
+class TaskScheduler {
+public:
+    explicit TaskScheduler(int workers, Clock clock = systemMillis)
+        : clock_(std::move(clock)), freeWorkers_(workers), pool_(checkWorkers(workers)) {
+        dispatcher_ = std::thread([this] { dispatchLoop(); });
+    }
+    ~TaskScheduler() { shutdown(); }
+    TaskScheduler(const TaskScheduler&amp;) = delete;
+    TaskScheduler&amp; operator=(const TaskScheduler&amp;) = delete;
+
+    void addListener(JobListener l) {
+        std::lock_guard&lt;std::mutex&gt; g(mu_);
+        listeners_.push_back(std::move(l));
+    }
+
+    // ------------------------------------------------------------ public API
+
+    // Admit one job. Its dependencies must already be known to the scheduler.
+    void submit(const JobSpec&amp; spec) {
+        std::vector&lt;Event&gt; events;
+        {
+            std::lock_guard&lt;std::mutex&gt; g(mu_);
+            checkOpen();
+            validate(spec, {});
+            admit(spec, events);
+        }
+        fire(events);
+    }
+
+    // Admit a whole graph, all or nothing. Rejects unknown ids, duplicates and cycles.
+    void submitGraph(const std::vector&lt;JobSpec&gt;&amp; specs) {
+        std::vector&lt;Event&gt; events;
+        {
+            std::lock_guard&lt;std::mutex&gt; g(mu_);
+            checkOpen();
+            std::set&lt;std::string&gt; batch;
+            for (const auto&amp; s : specs)
+                if (!batch.insert(s.id).second) throw std::invalid_argument("duplicate job id " + s.id);
+            for (const auto&amp; s : specs) validate(s, batch);
+            for (const auto&amp; s : topologicalOrder(specs)) admit(s, events);
+        }
+        fire(events);
+    }
+
+    // True if the job will not run (again). A running one-shot job cannot be stopped.
+    bool cancel(const std::string&amp; id) {
+        std::vector&lt;Event&gt; events;
+        bool done = false;
+        {
+            std::lock_guard&lt;std::mutex&gt; g(mu_);
+            auto it = jobs_.find(id);
+            if (it != jobs_.end()) {
+                Job&amp; job = *it-&gt;second;
+                bool runningOnce = job.state == JobState::RUNNING &amp;&amp; !job.spec.schedule-&gt;isRecurring();
+                if (!isTerminal(job.state) &amp;&amp; !runningOnce) {
+                    move(job, JobState::CANCELLED, events);   // lazy removal: the queues skip it later
+                    skipDependents(job, events);
+                    changed_.notify_one();
+                    done = true;
+                }
+            }
+        }
+        fire(events);
+        return done;
+    }
+
+    // A snapshot of one job. Throws std::out_of_range for an unknown id.
+    JobInfo info(const std::string&amp; id) {
+        std::lock_guard&lt;std::mutex&gt; g(mu_);
+        auto it = jobs_.find(id);
+        if (it == jobs_.end()) throw std::out_of_range("unknown job " + id);
+        const Job&amp; j = *it-&gt;second;
+        return JobInfo{j.spec.id, j.state, j.runs, j.attempt, j.lastError};
+    }
+
+    // Wait until every listed job is in an end state, or the timeout passes.
+    bool awaitTerminal(const std::vector&lt;std::string&gt;&amp; ids, long long timeoutMs) {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        std::unique_lock&lt;std::mutex&gt; lk(mu_);
+        while (true) {
+            if (allTerminal(ids)) return true;
+            if (settled_.wait_until(lk, deadline) == std::cv_status::timeout) return allTerminal(ids);
+        }
+    }
+
+    // Stop dispatching, let running jobs finish, stop the workers. Queued jobs stay queued.
+    // Calling it twice is safe.
+    void shutdown() {
+        {
+            std::lock_guard&lt;std::mutex&gt; g(mu_);
+            if (!running_) return;
+            running_ = false;
+            changed_.notify_all();
+        }
+        freeWorkers_.close();   // the dispatcher may be waiting for a free worker
+        dispatcher_.join();
+        pool_.shutdownAndJoin();
+    }
+
+private:
+    struct Event { std::string id; JobState from, to; };
+
+    // Not yet due: earliest run time on top (priority_queue puts the "largest" on top).
+    struct LaterInTime {
+        bool operator()(const Job* a, const Job* b) const {
+            if (a-&gt;runAt != b-&gt;runAt) return a-&gt;runAt &gt; b-&gt;runAt;
+            return a-&gt;seq &gt; b-&gt;seq;
+        }
+    };
+    // Due: highest priority on top, then the one that waited longest, then submit order.
+    struct LowerPriority {
+        bool operator()(const Job* a, const Job* b) const {
+            if (a-&gt;spec.priority != b-&gt;spec.priority) return a-&gt;spec.priority &lt; b-&gt;spec.priority;
+            if (a-&gt;runAt != b-&gt;runAt) return a-&gt;runAt &gt; b-&gt;runAt;
+            return a-&gt;seq &gt; b-&gt;seq;
+        }
+    };
+
+    bool allTerminal(const std::vector&lt;std::string&gt;&amp; ids) const {   // lock held
+        for (const auto&amp; id : ids) {
+            auto it = jobs_.find(id);
+            if (it == jobs_.end() || !isTerminal(it-&gt;second-&gt;state)) return false;
+        }
+        return true;
+    }
+
+    static int checkWorkers(int n) {
+        if (n &lt; 1) throw std::invalid_argument("need at least one worker");
+        return n;
+    }
+
+    // ------------------------------------------------------------ admission (lock held)
+
+    void checkOpen() const {
+        if (!running_) throw std::logic_error("scheduler is shut down");
+    }
+
+    void validate(const JobSpec&amp; s, const std::set&lt;std::string&gt;&amp; batch) const {
+        if (jobs_.count(s.id)) throw std::invalid_argument("duplicate job id " + s.id);
+        if (s.schedule-&gt;isRecurring() &amp;&amp; !s.dependsOn.empty())
+            throw std::invalid_argument("recurring job " + s.id + " cannot have dependencies");
+        for (const auto&amp; d : s.dependsOn) {
+            auto it = jobs_.find(d);
+            if (it == jobs_.end() &amp;&amp; !batch.count(d))
+                throw std::invalid_argument("unknown dependency " + d + " of " + s.id);
+            if (it != jobs_.end() &amp;&amp; it-&gt;second-&gt;spec.schedule-&gt;isRecurring())
+                throw std::invalid_argument(s.id + " cannot depend on recurring job " + d);
+        }
+    }
+
+    // Kahn's algorithm over the batch; edges to jobs outside it are ignored here.
+    static std::vector&lt;JobSpec&gt; topologicalOrder(const std::vector&lt;JobSpec&gt;&amp; specs) {
+        std::map&lt;std::string, const JobSpec*&gt; inBatch;
+        for (const auto&amp; s : specs) inBatch[s.id] = &amp;s;
+        std::map&lt;std::string, int&gt; indegree;
+        std::map&lt;std::string, std::vector&lt;std::string&gt;&gt; children;
+        for (const auto&amp; s : specs) {
+            indegree[s.id] += 0;
+            for (const auto&amp; d : s.dependsOn) {
+                if (!inBatch.count(d)) continue;
+                indegree[s.id]++;
+                children[d].push_back(s.id);
+            }
+        }
+        std::deque&lt;std::string&gt; ready;
+        for (const auto&amp; s : specs) if (indegree[s.id] == 0) ready.push_back(s.id);
+        std::vector&lt;JobSpec&gt; order;
+        while (!ready.empty()) {
+            std::string id = ready.front();
+            ready.pop_front();
+            order.push_back(*inBatch[id]);
+            for (const auto&amp; c : children[id]) if (--indegree[c] == 0) ready.push_back(c);
+        }
+        if (order.size() != specs.size()) {
+            std::string stuck;
+            for (const auto&amp; s : specs)
+                if (indegree[s.id] &gt; 0) stuck += (stuck.empty() ? "" : ", ") + s.id;
+            throw std::invalid_argument("cycle among [" + stuck + "]");
+        }
+        return order;
+    }
+
+    void admit(const JobSpec&amp; spec, std::vector&lt;Event&gt;&amp; events) {
+        std::unique_ptr&lt;Job&gt; owned(new Job(spec, ++nextSeq_, clock_() + spec.delayMs));
+        Job&amp; job = *owned;
+        jobs_[spec.id] = std::move(owned);
+        for (const auto&amp; d : spec.dependsOn) {
+            JobState ps = jobs_[d]-&gt;state;
+            if (ps == JobState::FAILED || ps == JobState::CANCELLED || ps == JobState::SKIPPED) {
+                move(job, JobState::SKIPPED, events);   // a parent can never succeed now
+                return;
+            }
+        }
+        for (const auto&amp; d : spec.dependsOn) {
+            Job&amp; parent = *jobs_[d];
+            if (parent.state != JobState::SUCCEEDED) { parent.dependents.push_back(&amp;job); job.pendingDeps++; }
+        }
+        if (job.pendingDeps &gt; 0) move(job, JobState::WAITING, events);
+        else schedule(job, job.notBefore, events);
+    }
+
+    // ------------------------------------------------------------ state changes (lock held)
+
+    void schedule(Job&amp; job, long long at, std::vector&lt;Event&gt;&amp; events) {
+        job.runAt = at;
+        move(job, JobState::SCHEDULED, events);
+        timeQueue_.push(&amp;job);
+        changed_.notify_one();
+    }
+
+    void move(Job&amp; job, JobState to, std::vector&lt;Event&gt;&amp; events) {
+        JobState from = job.state;
+        job.state = to;
+        if (isTerminal(to)) settled_.notify_all();
+        events.push_back(Event{job.spec.id, from, to});
+    }
+
+    void releaseDependents(Job&amp; done, long long now, std::vector&lt;Event&gt;&amp; events) {
+        for (Job* d : done.dependents)
+            if (d-&gt;state == JobState::WAITING &amp;&amp; --d-&gt;pendingDeps == 0)
+                schedule(*d, std::max(now, d-&gt;notBefore), events);
+    }
+
+    void skipDependents(Job&amp; root, std::vector&lt;Event&gt;&amp; events) {
+        for (Job* d : root.dependents) {
+            if (d-&gt;state == JobState::WAITING) {
+                move(*d, JobState::SKIPPED, events);
+                skipDependents(*d, events);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ dispatch and execution
+
+    void dispatchLoop() {
+        while (true) {
+            if (!freeWorkers_.acquire()) return;   // backpressure: pick a job only when a worker is free
+            Job* job;
+            std::vector&lt;Event&gt; events;
+            {
+                std::unique_lock&lt;std::mutex&gt; lk(mu_);
+                job = nextReadyJob(lk);
+                if (!job) { freeWorkers_.release(); return; }
+                job-&gt;attempt++;
+                move(*job, JobState::RUNNING, events);
+            }
+            fire(events);
+            pool_.execute([this, job] { execute(*job); });
+        }
+    }
+
+    // Lock held. Waits until a job is due and ready, or returns nullptr on shutdown.
+    // wait() and wait_for() let go of the lock while sleeping and take it back on waking.
+    Job* nextReadyJob(std::unique_lock&lt;std::mutex&gt;&amp; lk) {
+        while (running_) {
+            long long now = clock_();
+            while (!timeQueue_.empty() &amp;&amp; timeQueue_.top()-&gt;runAt &lt;= now) {
+                Job* j = timeQueue_.top();
+                timeQueue_.pop();
+                if (j-&gt;state == JobState::SCHEDULED) readyQueue_.push(j);   // drop cancelled ones
+            }
+            if (!readyQueue_.empty()) {
+                Job* j = readyQueue_.top();
+                readyQueue_.pop();
+                if (j-&gt;state == JobState::SCHEDULED) return j;
+                continue;                                            // cancelled after it became ready
+            }
+            if (timeQueue_.empty()) changed_.wait(lk);
+            else changed_.wait_for(lk, std::chrono::milliseconds(timeQueue_.top()-&gt;runAt - now));
+        }
+        return nullptr;
+    }
+
+    // Runs on a worker thread. The task body runs without the lock.
+    void execute(Job&amp; job) {
+        bool failed = false;
+        std::string error;
+        try {
+            job.spec.task();
+        } catch (const std::exception&amp; e) {
+            failed = true;
+            error = e.what();
+        } catch (...) {   // anything thrown: never let it kill the worker
+            failed = true;
+            error = "unknown error";
+        }
+        std::vector&lt;Event&gt; events;
+        {
+            std::lock_guard&lt;std::mutex&gt; g(mu_);
+            long long now = clock_();
+            job.runs++;
+            if (job.state == JobState::CANCELLED) {
+                // cancelled while running: keep CANCELLED, do not reschedule
+            } else if (!failed) {
+                long long next = job.spec.schedule-&gt;next(job.runAt, now);
+                job.attempt = 0;
+                if (next &gt;= 0) {
+                    schedule(job, next, events);
+                } else {
+                    move(job, JobState::SUCCEEDED, events);
+                    releaseDependents(job, now, events);
+                }
+            } else {
+                job.lastError = error;
+                if (job.attempt &lt; job.spec.retry.maxAttempts) {
+                    schedule(job, now + job.spec.retry.backoffMs(job.attempt), events);
+                } else {
+                    move(job, JobState::FAILED, events);
+                    skipDependents(job, events);
+                }
+            }
+        }
+        freeWorkers_.release();
+        fire(events);
+    }
+
+    // Calls the listeners with no scheduler lock held.
+    void fire(const std::vector&lt;Event&gt;&amp; events) {
+        if (events.empty()) return;
+        std::vector&lt;JobListener&gt; ls;
+        { std::lock_guard&lt;std::mutex&gt; g(mu_); ls = listeners_; }
+        for (const auto&amp; e : events)
+            for (const auto&amp; l : ls) l(e.id, e.from, e.to);
+    }
+
+    Clock clock_;
+    std::mutex mu_;
+    std::condition_variable changed_;   // the dispatcher waits here
+    std::condition_variable settled_;   // awaitTerminal waits here
+    std::priority_queue&lt;Job*, std::vector&lt;Job*&gt;, LaterInTime&gt; timeQueue_;
+    std::priority_queue&lt;Job*, std::vector&lt;Job*&gt;, LowerPriority&gt; readyQueue_;
+    std::unordered_map&lt;std::string, std::unique_ptr&lt;Job&gt;&gt; jobs_;
+    std::vector&lt;JobListener&gt; listeners_;
+    Semaphore freeWorkers_;
+    WorkerPool pool_;
+    std::thread dispatcher_;
+    bool running_ = true;
+    long long nextSeq_ = 0;
+};</code></pre>
+    </div>
+  </div>
+  

@@ -1,0 +1,262 @@
+
+  <h2>Pessimistic, in memory: lock the seat, not the theatre</h2>
+  <p>The simplest correct answer is one lock around the whole booking method (like <code>book</code> in the tiny example). It is correct, but every booking for every show in the city now waits in one line. Interviewers will immediately ask "how does this scale?". The better answer is <b>one lock per resource</b>: bookings for different seats never wait for each other.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// ---- 1. Pessimistic: one lock per seat; several seats are locked in sorted order (no deadlock).
+static class PessimisticBooker implements SeatBooker {
+    private final ConcurrentHashMap&lt;String, ReentrantLock&gt; locks = new ConcurrentHashMap&lt;&gt;();
+    private final ConcurrentHashMap&lt;String, String&gt; owner = new ConcurrentHashMap&lt;&gt;();
+
+    public boolean book(List&lt;String&gt; seats, String user) {
+        List&lt;String&gt; sorted = new ArrayList&lt;&gt;(seats);
+        Collections.sort(sorted);                            // one fixed lock order: by seat id
+        List&lt;ReentrantLock&gt; held = new ArrayList&lt;&gt;();
+        try {
+            for (String s : sorted) {
+                ReentrantLock l = locks.computeIfAbsent(s, k -&gt; new ReentrantLock()); // one lock per seat
+                l.lock();
+                held.add(l);
+            }
+            for (String s : sorted) {
+                if (owner.containsKey(s)) return false;      // any seat taken: book none
+            }
+            for (String s : sorted) owner.put(s, user);
+            return true;
+        } finally {
+            for (int i = held.size() - 1; i &gt;= 0; i--) held.get(i).unlock();
+        }
+    }
+
+    public String owner(String seat) { return owner.get(seat); }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// ---- 1. Pessimistic: one lock per seat; several seats are locked in sorted order (no deadlock).
+type PessimisticBooker struct {
+	locks sync.Map // seat -&gt; *sync.Mutex
+	mu    sync.Mutex
+	owner map[string]string
+}
+
+func NewPessimisticBooker() *PessimisticBooker {
+	return &amp;PessimisticBooker{owner: map[string]string{}}
+}
+
+func (b *PessimisticBooker) lockFor(seat string) *sync.Mutex {
+	l, _ := b.locks.LoadOrStore(seat, &amp;sync.Mutex{}) // one lock per seat, created once
+	return l.(*sync.Mutex)
+}
+
+func (b *PessimisticBooker) Book(seats []string, user string) bool {
+	sorted := append([]string{}, seats...)
+	sort.Strings(sorted) // one fixed lock order: by seat id
+	for _, s := range sorted {
+		b.lockFor(s).Lock()
+	}
+	defer func() {
+		for i := len(sorted) - 1; i &gt;= 0; i-- {
+			b.lockFor(sorted[i]).Unlock()
+		}
+	}()
+	b.mu.Lock() // guards the Go map itself (Go maps are not safe for parallel use)
+	defer b.mu.Unlock()
+	for _, s := range sorted {
+		if _, taken := b.owner[s]; taken {
+			return false // any seat taken: book none
+		}
+	}
+	for _, s := range sorted {
+		b.owner[s] = user
+	}
+	return true
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// ---- 1. Pessimistic: one lock per seat; several seats are locked in sorted order (no deadlock).
+class PessimisticBooker : public SeatBooker {
+public:
+    bool book(const Seats&amp; seats, const std::string&amp; user) override {
+        Seats sorted = seats;
+        std::sort(sorted.begin(), sorted.end());      // one fixed lock order: by seat id
+        std::vector&lt;std::mutex*&gt; held;
+        for (const auto&amp; s : sorted) {
+            std::mutex* l = lockFor(s);
+            l-&gt;lock();
+            held.push_back(l);
+        }
+        bool ok = true;
+        {
+            std::lock_guard&lt;std::mutex&gt; g(mapMu_);     // guards the std::map itself
+            for (const auto&amp; s : sorted)
+                if (owner_.count(s)) ok = false;       // any seat taken: book none
+            if (ok)
+                for (const auto&amp; s : sorted) owner_[s] = user;
+        }
+        for (auto it = held.rbegin(); it != held.rend(); ++it) (*it)-&gt;unlock();
+        return ok;
+    }
+private:
+    std::mutex* lockFor(const std::string&amp; seat) {     // one lock per seat, created once
+        std::lock_guard&lt;std::mutex&gt; g(mapMu_);
+        auto&amp; p = locks_[seat];
+        if (!p) p.reset(new std::mutex);
+        return p.get();
+    }
+    std::mutex mapMu_;
+    std::map&lt;std::string, std::unique_ptr&lt;std::mutex&gt;&gt; locks_;
+    std::map&lt;std::string, std::string&gt; owner_;
+};</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li>Each seat gets its own lock, created the first time someone books it. Creating the lock must itself be atomic: Java's <code>computeIfAbsent</code>, Go's <code>LoadOrStore</code>, or a short map lock in C++. A plain "get, and if missing, put" would be another check-then-act race, and two threads could end up with two different locks for the same seat.</li>
+    <li>The seat ids are <b>sorted</b> before locking. This matters for multi-seat bookings (next part).</li>
+    <li>With all seat locks held, it checks every seat; if any is taken, it books <b>none</b> (all or nothing).</li>
+    <li>Locks are released in reverse order. Go and C++ also need a small lock for the map itself, because their plain maps are not safe for use from many threads. That small lock is always taken last and held for a moment, so it cannot join a deadlock circle.</li>
+  </ul>
+
+  <h3 id="multi">Booking several seats at once (and not deadlocking)</h3>
+  <p>A family books A3, A1 and A2 together. You must take three locks. If another request takes A2 and then A1, you can get the opposite-order deadlock from <a href="{{BASE}}lld/lld-conc-deadlock#fixes">the deadlock lesson</a>. The rule, used in the code above: <b>sort the seat ids, lock in that order, check all, write all, unlock in reverse</b>. All or nothing: if any seat is taken, book none of them. In the full demo, Alice books A3, A1, A2 while Bob books A2, A4 at the same time: exactly one of them gets A2, and nobody gets stuck.</p>
+
+  <h3 id="striping">Lock striping: a fixed number of locks</h3>
+  <p>A lock per seat grows without limit (millions of seat-and-show pairs). <b>Lock striping</b> uses a fixed array of N locks and maps each seat to <code>stripe = hash(seatId) mod N</code> (a <b>hash</b> turns the seat name into a number; <b>mod N</b> keeps the remainder, so the result is 0 to N-1). Two seats may share a stripe and sometimes wait for each other, but memory is fixed and waiting is still spread out. Java's original <code>ConcurrentHashMap</code> (Java 5 to 7) used 16 such parts, and Google's Guava library has a <code>Striped</code> class for this.</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 800 250" role="img" aria-label="Lock striping: many seats hash onto a small fixed array of locks">
+      <text class="label small left" x="20" y="24">seats (millions)</text>
+      <rect class="box client" x="20" y="36" width="90" height="34"/><text class="label small" x="65" y="58">A1</text>
+      <rect class="box client" x="20" y="78" width="90" height="34"/><text class="label small" x="65" y="100">A2</text>
+      <rect class="box client" x="20" y="120" width="90" height="34"/><text class="label small" x="65" y="142">B7</text>
+      <rect class="box client" x="20" y="162" width="90" height="34"/><text class="label small" x="65" y="184">C3</text>
+      <rect class="box client" x="20" y="204" width="90" height="34"/><text class="label small" x="65" y="226">Z9</text>
+      <rect class="box queue" x="250" y="60" width="160" height="150"/>
+      <text class="label" x="330" y="84">hash mod 4</text>
+      <text class="label small" x="330" y="112">same seat always</text>
+      <text class="label small" x="330" y="132">lands on the</text>
+      <text class="label small" x="330" y="152">same stripe</text>
+      <path class="arrow" d="M112 53 L246 90"/>
+      <path class="arrow" d="M112 95 L246 110"/>
+      <path class="arrow" d="M112 137 L246 130"/>
+      <path class="arrow" d="M112 179 L246 160"/>
+      <path class="arrow" d="M112 221 L246 190"/>
+      <rect class="box db" x="560" y="30" width="200" height="38"/><text class="label small" x="660" y="54">stripe 0: A1, C3</text>
+      <rect class="box db" x="560" y="80" width="200" height="38"/><text class="label small" x="660" y="104">stripe 1: A2</text>
+      <rect class="box db" x="560" y="130" width="200" height="38"/><text class="label small" x="660" y="154">stripe 2: B7, Z9</text>
+      <rect class="box db" x="560" y="180" width="200" height="38"/><text class="label small" x="660" y="204">stripe 3: (none yet)</text>
+      <path class="arrow" d="M412 100 L554 50"/>
+      <path class="arrow" d="M412 120 L554 99"/>
+      <path class="arrow" d="M412 150 L554 149"/>
+      <path class="arrow" d="M412 180 L554 199"/>
+    </svg>
+    <figcaption>Fixed memory (N locks), waiting spread out, and a rare shared stripe (A1 and C3 wait for each other although they are different seats). Pick N a few times larger than your number of threads.</figcaption>
+  </figure>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// ---- 1b. Lock striping: a fixed array of 16 locks; each seat maps to one by its hash.
+static class StripedBooker implements SeatBooker {
+    private final ReentrantLock[] stripes = new ReentrantLock[16];
+    private final ConcurrentHashMap&lt;String, String&gt; owner = new ConcurrentHashMap&lt;&gt;();
+
+    StripedBooker() {
+        for (int i = 0; i &lt; stripes.length; i++) stripes[i] = new ReentrantLock();
+    }
+
+    private int stripe(String seat) { return Math.floorMod(seat.hashCode(), stripes.length); }
+
+    public boolean book(List&lt;String&gt; seats, String user) {
+        TreeSet&lt;Integer&gt; idx = new TreeSet&lt;&gt;();              // distinct stripes, sorted
+        for (String s : seats) idx.add(stripe(s));
+        List&lt;Integer&gt; order = new ArrayList&lt;&gt;(idx);
+        for (int i : order) stripes[i].lock();
+        try {
+            for (String s : seats) {
+                if (owner.containsKey(s)) return false;
+            }
+            for (String s : seats) owner.put(s, user);
+            return true;
+        } finally {
+            for (int i = order.size() - 1; i &gt;= 0; i--) stripes[order.get(i)].unlock();
+        }
+    }
+
+    public String owner(String seat) { return owner.get(seat); }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// ---- 1b. Lock striping: a fixed array of 16 locks; each seat maps to one by its hash.
+type StripedBooker struct {
+	stripes [16]sync.Mutex
+	owner   sync.Map
+}
+
+func (b *StripedBooker) stripe(seat string) int {
+	h := fnv.New32a()
+	h.Write([]byte(seat))
+	return int(h.Sum32() % uint32(len(b.stripes)))
+}
+
+func (b *StripedBooker) Book(seats []string, user string) bool {
+	seen := map[int]bool{}
+	var order []int // distinct stripes, sorted
+	for _, s := range seats {
+		i := b.stripe(s)
+		if !seen[i] {
+			seen[i] = true
+			order = append(order, i)
+		}
+	}
+	sort.Ints(order)
+	for _, i := range order {
+		b.stripes[i].Lock()
+	}
+	defer func() {
+		for k := len(order) - 1; k &gt;= 0; k-- {
+			b.stripes[order[k]].Unlock()
+		}
+	}()
+	for _, s := range seats {
+		if _, taken := b.owner.Load(s); taken {
+			return false
+		}
+	}
+	for _, s := range seats {
+		b.owner.Store(s, user)
+	}
+	return true
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// ---- 1b. Lock striping: a fixed array of 16 locks; each seat maps to one by its hash.
+class StripedBooker : public SeatBooker {
+public:
+    bool book(const Seats&amp; seats, const std::string&amp; user) override {
+        std::set&lt;size_t&gt; idx;                          // distinct stripes, sorted
+        for (const auto&amp; s : seats) idx.insert(std::hash&lt;std::string&gt;()(s) % stripes_.size());
+        std::vector&lt;size_t&gt; order(idx.begin(), idx.end());
+        for (size_t i : order) stripes_[i].lock();
+        bool ok = true;
+        {
+            std::lock_guard&lt;std::mutex&gt; g(mapMu_);
+            for (const auto&amp; s : seats)
+                if (owner_.count(s)) ok = false;
+            if (ok)
+                for (const auto&amp; s : seats) owner_[s] = user;
+        }
+        for (auto it = order.rbegin(); it != order.rend(); ++it) stripes_[*it].unlock();
+        return ok;
+    }
+private:
+    std::array&lt;std::mutex, 16&gt; stripes_;
+    std::mutex mapMu_;
+    std::map&lt;std::string, std::string&gt; owner_;
+};</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li>Each seat's stripe number comes from its hash (Java <code>hashCode</code>, Go's FNV hash, C++ <code>std::hash</code>), so the same seat always uses the same lock.</li>
+    <li>For several seats, it collects the <b>distinct</b> stripe numbers and sorts them. Two seats on the same stripe must not lock it twice (Go and C++ locks would hang on themselves), and the sort gives one fixed order, so no deadlock.</li>
+    <li>The rest is the same as the per-seat version: check all, write all, unlock in reverse.</li>
+  </ul>
+  <div class="callout tip"><p><b>Lock size is the interview conversation.</b> Too big (one lock per theatre or per restaurant): simple, safe, slow. Too small (one lock per seat, plus nesting): fast, but you now own lock order and memory growth. A common sweet spot is <b>one lock per show</b>: all seats of one screening share a lock, different shows run in parallel, and multi-seat bookings take only one lock, so deadlock is impossible. Say the options and pick one with a reason.</p></div>

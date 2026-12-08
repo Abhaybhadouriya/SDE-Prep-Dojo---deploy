@@ -1,0 +1,1033 @@
+
+  <h2>Full code (runs as shown)</h2>
+  <p>Every file below was compiled and run. Java 21: <code>javac -d out *.java &amp;&amp; java -cp out Main</code>. Go: <code>go run .</code>. C++14: <code>g++ -std=c++14 -O2 -Wall main.cpp</code>. All three print exactly the same output, and all 25 checks pass.</p>
+  <div class="callout tip"><p><b>Read in this order</b> (the files are long; this is the 10-minute path):</p><ol><li><code>main</code>: each line prints a Y/N answer for requests at fixed times.</li><li>The service's <code>allow</code> and <code>limiterFor</code>: rule lookup and create-on-first-use.</li><li><code>TokenBucket.acquire</code> and <code>FixedWindow.acquire</code>: the algorithms, about 10 lines each. This is the heart.</li><li><code>CompositeLimiter</code>: undo with permits.</li><li>Skip on first read: <code>Clock</code>, <code>LimitRule</code>, the factory.</li></ol></div>
+  <h3>How the three languages say the same thing</h3>
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>Idea</th><th>Java</th><th>Go</th><th>C++</th></tr></thead>
+      <tbody>
+        <tr><td>Interface (methods, no code)</td><td><code>interface</code></td><td><code>interface</code>; a type fits it just by having the methods</td><td>a <code>struct</code> with <code>virtual ... = 0</code> methods</td></tr>
+        <tr><td>A class with data and methods</td><td><code>class</code></td><td><code>struct</code> plus methods (Go has no classes)</td><td><code>class</code> or <code>struct</code></td></tr>
+        <tr><td>Small fixed data (value object)</td><td><code>record LimitRule(...)</code></td><td>a plain <code>struct</code> passed by value</td><td>a plain <code>struct</code></td></tr>
+        <tr><td>One lock per limiter</td><td><code>synchronized</code> methods</td><td>a <code>sync.Mutex</code> field, <code>Lock()</code> + <code>defer Unlock()</code></td><td>a <code>std::mutex</code> field and <code>std::lock_guard</code></td></tr>
+        <tr><td>Map of limiters, create once</td><td><code>ConcurrentHashMap.computeIfAbsent</code></td><td>a <code>map</code> guarded by one <code>sync.Mutex</code></td><td>an <code>unordered_map</code> guarded by one <code>std::mutex</code></td></tr>
+        <tr><td>"No" value</td><td><code>Long.MIN_VALUE</code></td><td><code>math.MinInt64</code></td><td><code>INT64_MIN</code></td></tr>
+        <tr><td>Bad configuration</td><td>throws <code>IllegalArgumentException</code></td><td>returns an <code>error</code></td><td>throws <code>std::invalid_argument</code></td></tr>
+        <tr><td>Who frees memory</td><td>the garbage collector</td><td>the garbage collector</td><td><code>std::unique_ptr</code> in the service's map</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <h3>Part 1: the five algorithms and the composite</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.ArrayDeque;
+import java.util.List;
+
+/** Strategy: one way of limiting, for one key (one client on one API). Every method gets "now" from outside,
+ *  so a test can choose the time. */
+interface Limiter {
+    long NO_PERMIT = Long.MIN_VALUE;   // "no": the request may not pass
+
+    /** Take one permit if the limit allows it. Safe to call from many threads.
+     *  Returns a permit that says WHERE it was counted (the window start, or the exact time), or NO_PERMIT. */
+    long acquire(long nowMs);
+
+    /** Give back a permit from acquire(). CompositeLimiter does this when a later limit says no.
+     *  It only undoes the count if that count still matters: a permit from a window that has ended is left alone. */
+    void rollback(long permit);
+
+    default boolean tryAcquire(long nowMs) { return acquire(nowMs) != NO_PERMIT; }
+}
+
+/** Token bucket: a jar of `capacity` tokens, refilled at `ratePerSec`. Allows bursts up to capacity. */
+final class TokenBucket implements Limiter {
+    private final long capacity;
+    private final double refillPerMs;
+    private double tokens;
+    private long lastRefillMs;
+
+    TokenBucket(long capacity, double ratePerSec, long nowMs) {
+        if (capacity &lt;= 0 || ratePerSec &lt; 0) throw new IllegalArgumentException("bad token bucket");
+        this.capacity = capacity;
+        this.refillPerMs = ratePerSec / 1000.0;
+        this.tokens = capacity;                       // start full: a new user may send a burst
+        this.lastRefillMs = nowMs;
+    }
+
+    private void refill(long nowMs) {
+        if (nowMs &gt; lastRefillMs) {                   // time never goes back here
+            tokens = Math.min(capacity, tokens + (nowMs - lastRefillMs) * refillPerMs);
+            lastRefillMs = nowMs;
+        }
+    }
+
+    @Override public synchronized long acquire(long nowMs) {
+        refill(nowMs);
+        if (tokens &gt;= 1.0) { tokens -= 1.0; return nowMs; }
+        return NO_PERMIT;
+    }
+
+    /** A token is a token whenever it comes back; the cap stops a refund from making extra burst. */
+    @Override public synchronized void rollback(long permit) { tokens = Math.min(capacity, tokens + 1.0); }
+}
+
+/** Leaky bucket (as a meter): water leaks out at `leakPerSec`; each request adds one unit if it fits. */
+final class LeakyBucket implements Limiter {
+    private final long capacity;
+    private final double leakPerMs;
+    private double level;
+    private long lastLeakMs;
+
+    LeakyBucket(long capacity, double leakPerSec, long nowMs) {
+        if (capacity &lt;= 0 || leakPerSec &lt;= 0) throw new IllegalArgumentException("bad leaky bucket");
+        this.capacity = capacity;
+        this.leakPerMs = leakPerSec / 1000.0;
+        this.lastLeakMs = nowMs;
+    }
+
+    @Override public synchronized long acquire(long nowMs) {
+        if (nowMs &gt; lastLeakMs) {
+            level = Math.max(0.0, level - (nowMs - lastLeakMs) * leakPerMs);
+            lastLeakMs = nowMs;
+        }
+        if (level + 1.0 &lt;= capacity) { level += 1.0; return nowMs; }
+        return NO_PERMIT;
+    }
+
+    @Override public synchronized void rollback(long permit) { level = Math.max(0.0, level - 1.0); }
+}
+
+/** Fixed window: at most `limit` requests in each window [k*w, (k+1)*w). Tiny memory, but bursts at the edges. */
+final class FixedWindow implements Limiter {
+    private final long limit, windowMs;
+    private long windowStart = Long.MIN_VALUE;
+    private long count;
+
+    FixedWindow(long limit, long windowMs) {
+        if (limit &lt;= 0 || windowMs &lt;= 0) throw new IllegalArgumentException("bad fixed window");
+        this.limit = limit;
+        this.windowMs = windowMs;
+    }
+
+    @Override public synchronized long acquire(long nowMs) {
+        long start = nowMs - Math.floorMod(nowMs, windowMs);
+        if (start != windowStart) { windowStart = start; count = 0; }   // a new window began
+        if (count &lt; limit) { count++; return start; }                    // the permit names its window
+        return NO_PERMIT;
+    }
+
+    /** Undo only inside the same window. If a new window began meanwhile, the old count is gone already;
+     *  taking one off the new window would give away a slot this request never used. */
+    @Override public synchronized void rollback(long permit) { if (permit == windowStart &amp;&amp; count &gt; 0) count--; }
+}
+
+/** Sliding window log: keep the time of every accepted request in the last window. Exact, but uses more memory. */
+final class SlidingWindowLog implements Limiter {
+    private final long limit, windowMs;
+    private final ArrayDeque&lt;Long&gt; log = new ArrayDeque&lt;&gt;();
+
+    SlidingWindowLog(long limit, long windowMs) {
+        if (limit &lt;= 0 || windowMs &lt;= 0) throw new IllegalArgumentException("bad sliding log");
+        this.limit = limit;
+        this.windowMs = windowMs;
+    }
+
+    @Override public synchronized long acquire(long nowMs) {
+        while (!log.isEmpty() &amp;&amp; log.peekFirst() &lt;= nowMs - windowMs) log.pollFirst();   // drop old entries
+        if (log.size() &lt; limit) { log.addLast(nowMs); return nowMs; }    // the permit is its own time
+        return NO_PERMIT;
+    }
+
+    /** Remove exactly our time. Removing the newest entry could remove another thread's entry and keep ours,
+     *  which runs out sooner and frees a slot too early. (Already gone? Then there is nothing to undo.) */
+    @Override public synchronized void rollback(long permit) { log.removeLastOccurrence(permit); }
+}
+
+/** Sliding window counter: last window's count, weighted by how much of it still overlaps, plus this window's count. */
+final class SlidingWindowCounter implements Limiter {
+    private final long limit, windowMs;
+    private long currStart = Long.MIN_VALUE;
+    private long currCount, prevCount;
+
+    SlidingWindowCounter(long limit, long windowMs) {
+        if (limit &lt;= 0 || windowMs &lt;= 0) throw new IllegalArgumentException("bad sliding counter");
+        this.limit = limit;
+        this.windowMs = windowMs;
+    }
+
+    @Override public synchronized long acquire(long nowMs) {
+        long start = nowMs - Math.floorMod(nowMs, windowMs);
+        if (start != currStart) {
+            boolean nextToIt = currStart != Long.MIN_VALUE &amp;&amp; start - currStart == windowMs;
+            prevCount = nextToIt ? currCount : 0;   // more than one window passed? forget it
+            currCount = 0;
+            currStart = start;
+        }
+        double prevWeight = 1.0 - (double) (nowMs - currStart) / windowMs;
+        double estimate = prevCount * prevWeight + currCount;
+        if (estimate + 1.0 &lt;= limit) { currCount++; return start; }
+        return NO_PERMIT;
+    }
+
+    /** Undo in the window the permit was counted in: still the current one, or now the "previous" one. */
+    @Override public synchronized void rollback(long permit) {
+        if (permit == currStart) { if (currCount &gt; 0) currCount--; }
+        else if (permit == currStart - windowMs) { if (prevCount &gt; 0) prevCount--; }
+        // older than that: the count no longer changes any answer, so there is nothing to undo
+    }
+}
+
+/** Composite: a request passes only if EVERY child limiter says yes (per-API AND group). */
+final class CompositeLimiter implements Limiter {
+    private final List&lt;Limiter&gt; children;
+
+    CompositeLimiter(List&lt;Limiter&gt; children) { this.children = List.copyOf(children); }
+
+    @Override public long acquire(long nowMs) {
+        long[] permits = new long[children.size()];
+        for (int i = 0; i &lt; children.size(); i++) {
+            permits[i] = children.get(i).acquire(nowMs);
+            if (permits[i] == NO_PERMIT) {
+                for (int j = i - 1; j &gt;= 0; j--) children.get(j).rollback(permits[j]);   // undo the ones that said yes
+                return NO_PERMIT;
+            }
+        }
+        return nowMs;
+    }
+
+    /** We never put a composite inside a composite, so nobody rolls one back. Fail loudly instead of guessing. */
+    @Override public void rollback(long permit) {
+        throw new UnsupportedOperationException("a composite permit cannot be rolled back");
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"math"
+	"sync"
+)
+
+// NoPermit means "no": the request may not pass.
+const NoPermit int64 = math.MinInt64
+
+// Limiter is the Strategy: one way of limiting, for one key (one client on one API).
+// Every method gets "now" from outside, so a test can choose the time.
+type Limiter interface {
+	// Acquire takes one permit if the limit allows it. Safe to call from many goroutines.
+	// It returns a permit that says WHERE it was counted (the window start, or the exact time), or NoPermit.
+	Acquire(nowMs int64) int64
+	// Rollback gives back a permit from Acquire. CompositeLimiter does this when a later limit says no.
+	// It only undoes the count if that count still matters: a permit from a window that has ended is left alone.
+	Rollback(permit int64)
+}
+
+// TryAcquire is the yes/no form of Acquire.
+func TryAcquire(l Limiter, nowMs int64) bool { return l.Acquire(nowMs) != NoPermit }
+
+// floorMod is like % but never negative, so windows line up for any time.
+func floorMod(a, b int64) int64 { return ((a % b) + b) % b }
+
+// TokenBucket: a jar of Capacity tokens, refilled at ratePerSec. Allows bursts up to capacity.
+type TokenBucket struct {
+	mu           sync.Mutex
+	capacity     float64
+	refillPerMs  float64
+	tokens       float64
+	lastRefillMs int64
+}
+
+func NewTokenBucket(capacity int64, ratePerSec float64, nowMs int64) *TokenBucket {
+	if capacity &lt;= 0 || ratePerSec &lt; 0 {
+		panic("bad token bucket")
+	}
+	// start full: a new user may send a burst
+	return &amp;TokenBucket{capacity: float64(capacity), refillPerMs: ratePerSec / 1000.0,
+		tokens: float64(capacity), lastRefillMs: nowMs}
+}
+
+func (b *TokenBucket) Acquire(nowMs int64) int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if nowMs &gt; b.lastRefillMs { // time never goes back here
+		b.tokens = math.Min(b.capacity, b.tokens+float64(nowMs-b.lastRefillMs)*b.refillPerMs)
+		b.lastRefillMs = nowMs
+	}
+	if b.tokens &gt;= 1.0 {
+		b.tokens -= 1.0
+		return nowMs
+	}
+	return NoPermit
+}
+
+// Rollback: a token is a token whenever it comes back; the cap stops a refund from making extra burst.
+func (b *TokenBucket) Rollback(permit int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tokens = math.Min(b.capacity, b.tokens+1.0)
+}
+
+// LeakyBucket (as a meter): water leaks out at leakPerSec; each request adds one unit if it fits.
+type LeakyBucket struct {
+	mu         sync.Mutex
+	capacity   float64
+	leakPerMs  float64
+	level      float64
+	lastLeakMs int64
+}
+
+func NewLeakyBucket(capacity int64, leakPerSec float64, nowMs int64) *LeakyBucket {
+	if capacity &lt;= 0 || leakPerSec &lt;= 0 {
+		panic("bad leaky bucket")
+	}
+	return &amp;LeakyBucket{capacity: float64(capacity), leakPerMs: leakPerSec / 1000.0, lastLeakMs: nowMs}
+}
+
+func (b *LeakyBucket) Acquire(nowMs int64) int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if nowMs &gt; b.lastLeakMs {
+		b.level = math.Max(0.0, b.level-float64(nowMs-b.lastLeakMs)*b.leakPerMs)
+		b.lastLeakMs = nowMs
+	}
+	if b.level+1.0 &lt;= b.capacity {
+		b.level += 1.0
+		return nowMs
+	}
+	return NoPermit
+}
+
+func (b *LeakyBucket) Rollback(permit int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.level = math.Max(0.0, b.level-1.0)
+}
+
+// FixedWindow: at most limit requests in each window [k*w, (k+1)*w). Tiny memory, but bursts at the edges.
+type FixedWindow struct {
+	mu          sync.Mutex
+	limit       int64
+	windowMs    int64
+	windowStart int64
+	count       int64
+}
+
+func NewFixedWindow(limit, windowMs int64) *FixedWindow {
+	if limit &lt;= 0 || windowMs &lt;= 0 {
+		panic("bad fixed window")
+	}
+	return &amp;FixedWindow{limit: limit, windowMs: windowMs, windowStart: math.MinInt64}
+}
+
+func (w *FixedWindow) Acquire(nowMs int64) int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	start := nowMs - floorMod(nowMs, w.windowMs)
+	if start != w.windowStart { // a new window began
+		w.windowStart = start
+		w.count = 0
+	}
+	if w.count &lt; w.limit {
+		w.count++
+		return start // the permit names its window
+	}
+	return NoPermit
+}
+
+// Rollback undoes only inside the same window. If a new window began meanwhile, the old count is gone
+// already; taking one off the new window would give away a slot this request never used.
+func (w *FixedWindow) Rollback(permit int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if permit == w.windowStart &amp;&amp; w.count &gt; 0 {
+		w.count--
+	}
+}
+
+// SlidingWindowLog: keep the time of every accepted request in the last window. Exact, but uses more memory.
+type SlidingWindowLog struct {
+	mu       sync.Mutex
+	limit    int
+	windowMs int64
+	log      []int64 // oldest first
+}
+
+func NewSlidingWindowLog(limit, windowMs int64) *SlidingWindowLog {
+	if limit &lt;= 0 || windowMs &lt;= 0 {
+		panic("bad sliding log")
+	}
+	return &amp;SlidingWindowLog{limit: int(limit), windowMs: windowMs}
+}
+
+func (s *SlidingWindowLog) Acquire(nowMs int64) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for len(s.log) &gt; 0 &amp;&amp; s.log[0] &lt;= nowMs-s.windowMs { // drop old entries
+		s.log = s.log[1:]
+	}
+	if len(s.log) &lt; s.limit {
+		s.log = append(s.log, nowMs)
+		return nowMs // the permit is its own time
+	}
+	return NoPermit
+}
+
+// Rollback removes exactly our time (the last copy of it), never a newer entry from another goroutine.
+func (s *SlidingWindowLog) Rollback(permit int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.log) - 1; i &gt;= 0; i-- {
+		if s.log[i] == permit {
+			s.log = append(s.log[:i], s.log[i+1:]...)
+			return
+		}
+	}
+}
+
+// SlidingWindowCounter: last window's count, weighted by how much of it still overlaps, plus this window's count.
+type SlidingWindowCounter struct {
+	mu        sync.Mutex
+	limit     int64
+	windowMs  int64
+	currStart int64
+	currCount int64
+	prevCount int64
+}
+
+func NewSlidingWindowCounter(limit, windowMs int64) *SlidingWindowCounter {
+	if limit &lt;= 0 || windowMs &lt;= 0 {
+		panic("bad sliding counter")
+	}
+	return &amp;SlidingWindowCounter{limit: limit, windowMs: windowMs, currStart: math.MinInt64}
+}
+
+func (c *SlidingWindowCounter) Acquire(nowMs int64) int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	start := nowMs - floorMod(nowMs, c.windowMs)
+	if start != c.currStart {
+		nextToIt := c.currStart != math.MinInt64 &amp;&amp; start-c.currStart == c.windowMs
+		if nextToIt {
+			c.prevCount = c.currCount
+		} else {
+			c.prevCount = 0 // more than one window passed? forget it
+		}
+		c.currCount = 0
+		c.currStart = start
+	}
+	prevWeight := 1.0 - float64(nowMs-c.currStart)/float64(c.windowMs)
+	estimate := float64(c.prevCount)*prevWeight + float64(c.currCount)
+	if estimate+1.0 &lt;= float64(c.limit) {
+		c.currCount++
+		return start
+	}
+	return NoPermit
+}
+
+// Rollback undoes in the window the permit was counted in: still the current one, or now the "previous" one.
+func (c *SlidingWindowCounter) Rollback(permit int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if permit == c.currStart {
+		if c.currCount &gt; 0 {
+			c.currCount--
+		}
+	} else if permit == c.currStart-c.windowMs {
+		if c.prevCount &gt; 0 {
+			c.prevCount--
+		}
+	}
+	// older than that: the count no longer changes any answer, so there is nothing to undo
+}
+
+// CompositeLimiter: a request passes only if EVERY child limiter says yes (per-API AND group).
+type CompositeLimiter struct {
+	children []Limiter
+}
+
+func NewCompositeLimiter(children ...Limiter) *CompositeLimiter {
+	return &amp;CompositeLimiter{children: append([]Limiter(nil), children...)}
+}
+
+func (c *CompositeLimiter) Acquire(nowMs int64) int64 {
+	permits := make([]int64, len(c.children))
+	for i, child := range c.children {
+		permits[i] = child.Acquire(nowMs)
+		if permits[i] == NoPermit {
+			for j := i - 1; j &gt;= 0; j-- { // undo the ones that said yes
+				c.children[j].Rollback(permits[j])
+			}
+			return NoPermit
+		}
+	}
+	return nowMs
+}
+
+// Rollback: we never put a composite inside a composite, so nobody rolls one back. Fail loudly instead of guessing.
+func (c *CompositeLimiter) Rollback(permit int64) {
+	panic("a composite permit cannot be rolled back")
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// The five rate limiting algorithms and the composite (C++14). Used by main.cpp.
+// Threads: see main.cpp for the two builds (with and without HAVE_STD_MUTEX).
+#pragma once
+#include &lt;algorithm&gt;
+#include &lt;chrono&gt;
+#include &lt;cstdint&gt;
+#include &lt;cstdlib&gt;
+#include &lt;deque&gt;
+#include &lt;iostream&gt;
+#include &lt;memory&gt;
+#include &lt;mutex&gt;   // std::lock_guard (std::mutex itself only with HAVE_STD_MUTEX)
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;unordered_map&gt;
+#include &lt;unordered_set&gt;
+#include &lt;vector&gt;
+#ifdef HAVE_STD_MUTEX
+#include &lt;atomic&gt;
+#include &lt;thread&gt;
+typedef std::mutex Mutex;
+#else
+struct Mutex { void lock() {} void unlock() {} };   // single-threaded build: a lock that does nothing
+#endif
+typedef std::lock_guard&lt;Mutex&gt; LockGuard;
+
+typedef std::int64_t Ms;
+const Ms NO_PERMIT = INT64_MIN;   // "no": the request may not pass
+
+// floorMod is like % but never negative, so windows line up for any time.
+inline Ms floorMod(Ms a, Ms b) { return ((a % b) + b) % b; }
+
+// Strategy: one way of limiting, for one key (one client on one API).
+// Every method gets "now" from outside, so a test can choose the time.
+struct Limiter {
+    virtual ~Limiter() {}
+    // Take one permit if the limit allows it. Returns a permit that says WHERE it was counted
+    // (the window start, or the exact time), or NO_PERMIT.
+    virtual Ms acquire(Ms nowMs) = 0;
+    // Give back a permit from acquire(). Only undoes the count if that count still matters.
+    virtual void rollback(Ms permit) = 0;
+    bool tryAcquire(Ms nowMs) { return acquire(nowMs) != NO_PERMIT; }
+};
+
+// Token bucket: a jar of `capacity` tokens, refilled at ratePerSec. Allows bursts up to capacity.
+class TokenBucket : public Limiter {
+    Mutex mu_;
+    double capacity_, refillPerMs_, tokens_;
+    Ms lastRefillMs_;
+public:
+    TokenBucket(long capacity, double ratePerSec, Ms nowMs)
+        : capacity_(capacity), refillPerMs_(ratePerSec / 1000.0), tokens_(capacity), lastRefillMs_(nowMs) {
+        if (capacity &lt;= 0 || ratePerSec &lt; 0) throw std::invalid_argument("bad token bucket");
+    }
+    Ms acquire(Ms nowMs) override {
+        LockGuard g(mu_);
+        if (nowMs &gt; lastRefillMs_) {                  // time never goes back here
+            tokens_ = std::min(capacity_, tokens_ + (nowMs - lastRefillMs_) * refillPerMs_);
+            lastRefillMs_ = nowMs;
+        }
+        if (tokens_ &gt;= 1.0) { tokens_ -= 1.0; return nowMs; }
+        return NO_PERMIT;
+    }
+    // A token is a token whenever it comes back; the cap stops a refund from making extra burst.
+    void rollback(Ms) override { LockGuard g(mu_); tokens_ = std::min(capacity_, tokens_ + 1.0); }
+};
+
+// Leaky bucket (as a meter): water leaks out at leakPerSec; each request adds one unit if it fits.
+class LeakyBucket : public Limiter {
+    Mutex mu_;
+    double capacity_, leakPerMs_, level_ = 0.0;
+    Ms lastLeakMs_;
+public:
+    LeakyBucket(long capacity, double leakPerSec, Ms nowMs)
+        : capacity_(capacity), leakPerMs_(leakPerSec / 1000.0), lastLeakMs_(nowMs) {
+        if (capacity &lt;= 0 || leakPerSec &lt;= 0) throw std::invalid_argument("bad leaky bucket");
+    }
+    Ms acquire(Ms nowMs) override {
+        LockGuard g(mu_);
+        if (nowMs &gt; lastLeakMs_) {
+            level_ = std::max(0.0, level_ - (nowMs - lastLeakMs_) * leakPerMs_);
+            lastLeakMs_ = nowMs;
+        }
+        if (level_ + 1.0 &lt;= capacity_) { level_ += 1.0; return nowMs; }
+        return NO_PERMIT;
+    }
+    void rollback(Ms) override { LockGuard g(mu_); level_ = std::max(0.0, level_ - 1.0); }
+};
+
+// Fixed window: at most `limit` requests in each window [k*w, (k+1)*w). Tiny memory, but bursts at the edges.
+class FixedWindow : public Limiter {
+    Mutex mu_;
+    long limit_; Ms windowMs_;
+    Ms windowStart_ = INT64_MIN;
+    long count_ = 0;
+public:
+    FixedWindow(long limit, Ms windowMs) : limit_(limit), windowMs_(windowMs) {
+        if (limit &lt;= 0 || windowMs &lt;= 0) throw std::invalid_argument("bad fixed window");
+    }
+    Ms acquire(Ms nowMs) override {
+        LockGuard g(mu_);
+        Ms start = nowMs - floorMod(nowMs, windowMs_);
+        if (start != windowStart_) { windowStart_ = start; count_ = 0; }   // a new window began
+        if (count_ &lt; limit_) { ++count_; return start; }                   // the permit names its window
+        return NO_PERMIT;
+    }
+    // Undo only inside the same window; a permit from an older window is left alone.
+    void rollback(Ms permit) override { LockGuard g(mu_); if (permit == windowStart_ &amp;&amp; count_ &gt; 0) --count_; }
+};
+
+// Sliding window log: keep the time of every accepted request in the last window. Exact, but uses more memory.
+class SlidingWindowLog : public Limiter {
+    Mutex mu_;
+    std::size_t limit_; Ms windowMs_;
+    std::deque&lt;Ms&gt; log_;   // oldest first
+public:
+    SlidingWindowLog(long limit, Ms windowMs) : limit_(static_cast&lt;std::size_t&gt;(limit)), windowMs_(windowMs) {
+        if (limit &lt;= 0 || windowMs &lt;= 0) throw std::invalid_argument("bad sliding log");
+    }
+    Ms acquire(Ms nowMs) override {
+        LockGuard g(mu_);
+        while (!log_.empty() &amp;&amp; log_.front() &lt;= nowMs - windowMs_) log_.pop_front();   // drop old entries
+        if (log_.size() &lt; limit_) { log_.push_back(nowMs); return nowMs; }         // the permit is its own time
+        return NO_PERMIT;
+    }
+    // Remove exactly our time (the last copy of it), never a newer entry from another thread.
+    void rollback(Ms permit) override {
+        LockGuard g(mu_);
+        for (std::size_t i = log_.size(); i-- &gt; 0;)
+            if (log_[i] == permit) { log_.erase(log_.begin() + i); return; }
+    }
+};
+
+// Sliding window counter: last window's count, weighted by how much of it still overlaps, plus this window's count.
+class SlidingWindowCounter : public Limiter {
+    Mutex mu_;
+    long limit_; Ms windowMs_;
+    Ms currStart_ = INT64_MIN;
+    long currCount_ = 0, prevCount_ = 0;
+public:
+    SlidingWindowCounter(long limit, Ms windowMs) : limit_(limit), windowMs_(windowMs) {
+        if (limit &lt;= 0 || windowMs &lt;= 0) throw std::invalid_argument("bad sliding counter");
+    }
+    Ms acquire(Ms nowMs) override {
+        LockGuard g(mu_);
+        Ms start = nowMs - floorMod(nowMs, windowMs_);
+        if (start != currStart_) {
+            bool nextToIt = currStart_ != INT64_MIN &amp;&amp; start - currStart_ == windowMs_;
+            prevCount_ = nextToIt ? currCount_ : 0;   // more than one window passed? forget it
+            currCount_ = 0;
+            currStart_ = start;
+        }
+        double prevWeight = 1.0 - static_cast&lt;double&gt;(nowMs - currStart_) / windowMs_;
+        double estimate = prevCount_ * prevWeight + currCount_;
+        if (estimate + 1.0 &lt;= limit_) { ++currCount_; return start; }
+        return NO_PERMIT;
+    }
+    // Undo in the window the permit was counted in: still the current one, or now the "previous" one.
+    void rollback(Ms permit) override {
+        LockGuard g(mu_);
+        if (permit == currStart_) { if (currCount_ &gt; 0) --currCount_; }
+        else if (permit == currStart_ - windowMs_) { if (prevCount_ &gt; 0) --prevCount_; }
+    }
+};
+
+// Composite: a request passes only if EVERY child limiter says yes. The children are borrowed, not owned.
+class CompositeLimiter : public Limiter {
+    std::vector&lt;Limiter*&gt; children_;
+public:
+    explicit CompositeLimiter(std::vector&lt;Limiter*&gt; children) : children_(children) {}
+    Ms acquire(Ms nowMs) override {
+        std::vector&lt;Ms&gt; permits(children_.size());
+        for (std::size_t i = 0; i &lt; children_.size(); ++i) {
+            permits[i] = children_[i]-&gt;acquire(nowMs);
+            if (permits[i] == NO_PERMIT) {
+                for (std::size_t j = i; j-- &gt; 0;) children_[j]-&gt;rollback(permits[j]);   // undo the ones that said yes
+                return NO_PERMIT;
+            }
+        }
+        return nowMs;
+    }
+    // We never put a composite inside a composite, so nobody rolls one back. Fail loudly instead of guessing.
+    void rollback(Ms) override { throw std::logic_error("a composite permit cannot be rolled back"); }
+};</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li>Each algorithm is its own small class with its own private data and its own lock. Every <code>acquire</code> follows the same three steps: bring the data up to "now" (refill, leak, or start a new window), check the limit, then count the request.</li>
+    <li><code>TokenBucket</code> adds <code>elapsed × rate</code> tokens but never more than <code>capacity</code>. <code>LeakyBucket</code> is the mirror: the level drains with time and each request adds one.</li>
+    <li><code>FixedWindow</code> finds the window start with <code>now - floorMod(now, window)</code> (<code>floorMod</code> is a remainder that is never negative) and resets the count when it changes.</li>
+    <li><code>SlidingWindowLog</code> drops times older than one window, then checks how many are left. <code>SlidingWindowCounter</code> uses <code>prev × (part of last window still inside) + curr</code>.</li>
+    <li><code>CompositeLimiter</code> asks each child in turn. On the first "no" it rolls back the earlier "yes" answers, newest first, and returns "no".</li>
+  </ul>
+  <h3>Part 2: clock, rule, factory and service</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+
+/** Where the time comes from. Tests pass a ManualClock, so results never depend on how fast the machine is. */
+interface Clock { long nowMs(); }
+
+final class SystemClock implements Clock {
+    @Override public long nowMs() { return System.nanoTime() / 1_000_000; }   // only moves forward
+}
+
+final class ManualClock implements Clock {
+    private final AtomicLong now = new AtomicLong();
+    ManualClock(long startMs) { now.set(startMs); }
+    @Override public long nowMs() { return now.get(); }
+    void advance(long ms) { now.addAndGet(ms); }
+}
+
+enum Algorithm { TOKEN_BUCKET, LEAKY_BUCKET, FIXED_WINDOW, SLIDING_LOG, SLIDING_COUNTER }
+
+/** Value object: "limit requests per windowMs, using this algorithm". Buckets use limit as the size
+ *  and limit / window as the refill rate. */
+record LimitRule(Algorithm algorithm, long limit, long windowMs) {
+    LimitRule {
+        if (algorithm == null || limit &lt;= 0 || windowMs &lt;= 0) throw new IllegalArgumentException("bad rule");
+    }
+    double perSecond() { return limit * 1000.0 / windowMs; }
+}
+
+/** Factory: the only place that knows which class does which algorithm. */
+final class LimiterFactory {
+    private LimiterFactory() {}
+
+    static Limiter create(LimitRule r, long nowMs) {
+        switch (r.algorithm()) {
+            case TOKEN_BUCKET:    return new TokenBucket(r.limit(), r.perSecond(), nowMs);
+            case LEAKY_BUCKET:    return new LeakyBucket(r.limit(), r.perSecond(), nowMs);
+            case FIXED_WINDOW:    return new FixedWindow(r.limit(), r.windowMs());
+            case SLIDING_LOG:     return new SlidingWindowLog(r.limit(), r.windowMs());
+            case SLIDING_COUNTER: return new SlidingWindowCounter(r.limit(), r.windowMs());
+            default: throw new IllegalArgumentException("unknown algorithm " + r.algorithm());
+        }
+    }
+}
+
+/**
+ * Facade the web layer calls: allow(clientId, api).
+ * Rules: one per API (or the default rule), plus group rules that cap several APIs together.
+ * State: one Limiter per (client, rule) key, made on first use and shared by all threads.
+ */
+final class RateLimiterService {
+    private final Clock clock;
+    private final LimitRule defaultRule;
+    private final Map&lt;String, LimitRule&gt; apiRules = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, LimitRule&gt; groupRules = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Set&lt;String&gt;&gt; groupApis = new ConcurrentHashMap&lt;&gt;();
+    private final ConcurrentHashMap&lt;String, Limiter&gt; limiters = new ConcurrentHashMap&lt;&gt;();
+
+    RateLimiterService(Clock clock, LimitRule defaultRule) {
+        this.clock = clock;
+        this.defaultRule = defaultRule;
+    }
+
+    /** Per-API limit, for example /search: 10 per second. Set it before traffic arrives. */
+    void setApiRule(String api, LimitRule rule) { apiRules.put(api, rule); }
+
+    /** Combined limit, for example /pay + /refund together: 3 per minute per client. */
+    void setGroupRule(String group, Set&lt;String&gt; apis, LimitRule rule) {
+        groupRules.put(group, rule);
+        groupApis.put(group, Set.copyOf(apis));
+    }
+
+    boolean allow(String clientId, String api) {
+        if (clientId == null || clientId.isEmpty() || api == null || api.isEmpty())
+            throw new IllegalArgumentException("client and api required");
+        long now = clock.nowMs();                     // read the clock once for the whole call
+        List&lt;Limiter&gt; chain = new ArrayList&lt;&gt;();
+        chain.add(limiterFor(clientId + "|api:" + api, apiRules.getOrDefault(api, defaultRule), now));
+        for (Map.Entry&lt;String, Set&lt;String&gt;&gt; g : groupApis.entrySet()) {
+            if (g.getValue().contains(api)) {
+                chain.add(limiterFor(clientId + "|group:" + g.getKey(), groupRules.get(g.getKey()), now));
+            }
+        }
+        Limiter l = chain.size() == 1 ? chain.get(0) : new CompositeLimiter(chain);
+        return l.tryAcquire(now);
+    }
+
+    /** computeIfAbsent is atomic: two threads racing on a new key still get ONE limiter. */
+    private Limiter limiterFor(String key, LimitRule rule, long now) {
+        return limiters.computeIfAbsent(key, k -&gt; LimiterFactory.create(rule, now));
+    }
+
+    int trackedKeys() { return limiters.size(); }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"errors"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Clock says where the time comes from. Tests pass a ManualClock, so results never depend on how fast the machine is.
+type Clock interface{ NowMs() int64 }
+
+// SystemClock uses Go's monotonic clock (it only moves forward).
+type SystemClock struct{ start time.Time }
+
+func NewSystemClock() *SystemClock  { return &amp;SystemClock{start: time.Now()} }
+func (c *SystemClock) NowMs() int64 { return time.Since(c.start).Milliseconds() }
+
+type ManualClock struct{ now atomic.Int64 }
+
+func NewManualClock(startMs int64) *ManualClock {
+	c := &amp;ManualClock{}
+	c.now.Store(startMs)
+	return c
+}
+func (c *ManualClock) NowMs() int64     { return c.now.Load() }
+func (c *ManualClock) Advance(ms int64) { c.now.Add(ms) }
+
+type Algorithm int
+
+const (
+	TokenBucketAlgo Algorithm = iota
+	LeakyBucketAlgo
+	FixedWindowAlgo
+	SlidingLogAlgo
+	SlidingCounterAlgo
+)
+
+// LimitRule is a value object: "Limit requests per WindowMs, using this algorithm".
+// Buckets use Limit as the size and Limit / window as the refill rate.
+type LimitRule struct {
+	Algorithm Algorithm
+	Limit     int64
+	WindowMs  int64
+}
+
+var ErrBadRule = errors.New("bad rule")
+
+func NewLimitRule(a Algorithm, limit, windowMs int64) (LimitRule, error) {
+	if a &lt; TokenBucketAlgo || a &gt; SlidingCounterAlgo || limit &lt;= 0 || windowMs &lt;= 0 {
+		return LimitRule{}, ErrBadRule
+	}
+	return LimitRule{a, limit, windowMs}, nil
+}
+
+// MustRule is for rules written in code, where a mistake is a programming bug.
+func MustRule(a Algorithm, limit, windowMs int64) LimitRule {
+	r, err := NewLimitRule(a, limit, windowMs)
+	if err != nil {
+		panic(err)
+	}
+	return r
+}
+
+func (r LimitRule) PerSecond() float64 { return float64(r.Limit) * 1000.0 / float64(r.WindowMs) }
+
+// CreateLimiter is the factory: the only place that knows which type does which algorithm.
+func CreateLimiter(r LimitRule, nowMs int64) Limiter {
+	switch r.Algorithm {
+	case TokenBucketAlgo:
+		return NewTokenBucket(r.Limit, r.PerSecond(), nowMs)
+	case LeakyBucketAlgo:
+		return NewLeakyBucket(r.Limit, r.PerSecond(), nowMs)
+	case FixedWindowAlgo:
+		return NewFixedWindow(r.Limit, r.WindowMs)
+	case SlidingLogAlgo:
+		return NewSlidingWindowLog(r.Limit, r.WindowMs)
+	case SlidingCounterAlgo:
+		return NewSlidingWindowCounter(r.Limit, r.WindowMs)
+	}
+	panic("unknown algorithm")
+}
+
+type group struct {
+	name string
+	apis map[string]bool
+	rule LimitRule
+}
+
+// RateLimiterService is the facade the web layer calls: Allow(clientID, api).
+// Rules: one per API (or the default rule), plus group rules that cap several APIs together.
+// State: one Limiter per (client, rule) key, made on first use and shared by all goroutines.
+type RateLimiterService struct {
+	clock       Clock
+	defaultRule LimitRule
+	apiRules    map[string]LimitRule // set before traffic starts, then only read
+	groups      []group              // same
+	mu          sync.Mutex           // guards limiters
+	limiters    map[string]Limiter
+}
+
+func NewRateLimiterService(clock Clock, defaultRule LimitRule) *RateLimiterService {
+	return &amp;RateLimiterService{clock: clock, defaultRule: defaultRule,
+		apiRules: map[string]LimitRule{}, limiters: map[string]Limiter{}}
+}
+
+// SetApiRule sets a per-API limit, for example /search: 10 per second. Set it before traffic arrives.
+func (s *RateLimiterService) SetApiRule(api string, rule LimitRule) { s.apiRules[api] = rule }
+
+// SetGroupRule sets a combined limit, for example /pay + /refund together: 3 per minute per client.
+func (s *RateLimiterService) SetGroupRule(name string, apis []string, rule LimitRule) {
+	set := map[string]bool{}
+	for _, a := range apis {
+		set[a] = true
+	}
+	s.groups = append(s.groups, group{name, set, rule})
+}
+
+var ErrMissing = errors.New("client and api required")
+
+func (s *RateLimiterService) Allow(clientID, api string) (bool, error) {
+	if clientID == "" || api == "" {
+		return false, ErrMissing
+	}
+	now := s.clock.NowMs() // read the clock once for the whole call
+	rule, ok := s.apiRules[api]
+	if !ok {
+		rule = s.defaultRule
+	}
+	chain := []Limiter{s.limiterFor(clientID+"|api:"+api, rule, now)}
+	for _, g := range s.groups {
+		if g.apis[api] {
+			chain = append(chain, s.limiterFor(clientID+"|group:"+g.name, g.rule, now))
+		}
+	}
+	if len(chain) == 1 {
+		return TryAcquire(chain[0], now), nil
+	}
+	return TryAcquire(NewCompositeLimiter(chain...), now), nil
+}
+
+// limiterFor finds or makes the limiter for a key under one lock, so two goroutines racing on a new key
+// still get ONE limiter.
+func (s *RateLimiterService) limiterFor(key string, rule LimitRule, now int64) Limiter {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l, ok := s.limiters[key]
+	if !ok {
+		l = CreateLimiter(rule, now)
+		s.limiters[key] = l
+	}
+	return l
+}
+
+func (s *RateLimiterService) TrackedKeys() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.limiters)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Clock, LimitRule, the factory and the service (C++14). Used by main.cpp.
+#pragma once
+#include "limiters.h"
+
+// Where the time comes from. Tests pass a ManualClock, so results never depend on how fast the machine is.
+struct Clock {
+    virtual ~Clock() {}
+    virtual Ms nowMs() const = 0;
+};
+
+struct SystemClock : Clock {   // steady_clock only moves forward
+    Ms nowMs() const override {
+        return std::chrono::duration_cast&lt;std::chrono::milliseconds&gt;(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+};
+
+struct ManualClock : Clock {   // only the test thread moves it, while no other thread is running
+    Ms now;
+    explicit ManualClock(Ms startMs) : now(startMs) {}
+    Ms nowMs() const override { return now; }
+    void advance(Ms ms) { now += ms; }
+};
+
+enum class Algorithm { TOKEN_BUCKET, LEAKY_BUCKET, FIXED_WINDOW, SLIDING_LOG, SLIDING_COUNTER };
+
+// Value object: "limit requests per windowMs, using this algorithm".
+// Buckets use limit as the size and limit / window as the refill rate.
+struct LimitRule {
+    Algorithm algorithm; long limit; Ms windowMs;
+    LimitRule(Algorithm a, long l, Ms w) : algorithm(a), limit(l), windowMs(w) {
+        if (l &lt;= 0 || w &lt;= 0) throw std::invalid_argument("bad rule");
+    }
+    double perSecond() const { return limit * 1000.0 / windowMs; }
+};
+
+// Factory: the only place that knows which class does which algorithm.
+inline std::unique_ptr&lt;Limiter&gt; createLimiter(const LimitRule&amp; r, Ms nowMs) {
+    switch (r.algorithm) {
+        case Algorithm::TOKEN_BUCKET:    return std::unique_ptr&lt;Limiter&gt;(new TokenBucket(r.limit, r.perSecond(), nowMs));
+        case Algorithm::LEAKY_BUCKET:    return std::unique_ptr&lt;Limiter&gt;(new LeakyBucket(r.limit, r.perSecond(), nowMs));
+        case Algorithm::FIXED_WINDOW:    return std::unique_ptr&lt;Limiter&gt;(new FixedWindow(r.limit, r.windowMs));
+        case Algorithm::SLIDING_LOG:     return std::unique_ptr&lt;Limiter&gt;(new SlidingWindowLog(r.limit, r.windowMs));
+        case Algorithm::SLIDING_COUNTER: return std::unique_ptr&lt;Limiter&gt;(new SlidingWindowCounter(r.limit, r.windowMs));
+    }
+    throw std::invalid_argument("unknown algorithm");
+}
+
+// Facade the web layer calls: allow(clientId, api).
+// Rules: one per API (or the default rule), plus group rules that cap several APIs together.
+// State: one Limiter per (client, rule) key, made on first use and shared by all threads.
+class RateLimiterService {
+    struct Group { std::string name; std::unordered_set&lt;std::string&gt; apis; LimitRule rule; };
+    const Clock&amp; clock_;
+    LimitRule defaultRule_;
+    std::unordered_map&lt;std::string, LimitRule&gt; apiRules_;   // set before traffic starts, then only read
+    std::vector&lt;Group&gt; groups_;                             // same
+    Mutex mu_;                                              // guards limiters_
+    std::unordered_map&lt;std::string, std::unique_ptr&lt;Limiter&gt;&gt; limiters_;   // owns every limiter
+
+    // Find or make the limiter for a key under one lock, so two threads racing on a new key still get ONE limiter.
+    Limiter* limiterFor(const std::string&amp; key, const LimitRule&amp; rule, Ms now) {
+        LockGuard g(mu_);
+        auto it = limiters_.find(key);
+        if (it == limiters_.end()) it = limiters_.emplace(key, createLimiter(rule, now)).first;
+        return it-&gt;second.get();
+    }
+public:
+    RateLimiterService(const Clock&amp; clock, LimitRule defaultRule) : clock_(clock), defaultRule_(defaultRule) {}
+
+    // Per-API limit, for example /search: 10 per second. Set it before traffic arrives.
+    void setApiRule(const std::string&amp; api, LimitRule rule) { apiRules_.erase(api); apiRules_.emplace(api, rule); }
+
+    // Combined limit, for example /pay + /refund together: 3 per minute per client.
+    void setGroupRule(const std::string&amp; name, const std::vector&lt;std::string&gt;&amp; apis, LimitRule rule) {
+        groups_.push_back(Group{name, std::unordered_set&lt;std::string&gt;(apis.begin(), apis.end()), rule});
+    }
+
+    bool allow(const std::string&amp; clientId, const std::string&amp; api) {
+        if (clientId.empty() || api.empty()) throw std::invalid_argument("client and api required");
+        Ms now = clock_.nowMs();   // read the clock once for the whole call
+        auto r = apiRules_.find(api);
+        const LimitRule&amp; rule = r == apiRules_.end() ? defaultRule_ : r-&gt;second;
+        std::vector&lt;Limiter*&gt; chain{limiterFor(clientId + "|api:" + api, rule, now)};
+        for (const Group&amp; g : groups_)
+            if (g.apis.count(api)) chain.push_back(limiterFor(clientId + "|group:" + g.name, g.rule, now));
+        if (chain.size() == 1) return chain[0]-&gt;tryAcquire(now);
+        CompositeLimiter all(chain);
+        return all.tryAcquire(now);
+    }
+
+    std::size_t trackedKeys() { LockGuard g(mu_); return limiters_.size(); }
+};</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li><code>ManualClock</code> is the test clock: time moves only when the test calls <code>advance</code>.</li>
+    <li><code>LimitRule</code> checks its values when it is built, so a bad rule (limit 0) fails at start-up, not at 3 a.m. on a live request.</li>
+    <li>The factory is one <code>switch</code> from the algorithm name to a new object. It is the only place that names the five classes.</li>
+    <li><code>allow</code> checks the input, reads the clock once, finds the API's rule (or the default), adds every group rule that covers this API, and asks the limiter (or a composite of them).</li>
+    <li>The key is a plain string such as <code>"alice|api:/search"</code>, so each (client, rule) pair gets its own limiter.</li>
+  </ul>
+  

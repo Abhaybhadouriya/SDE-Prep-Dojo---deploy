@@ -1,0 +1,313 @@
+
+        <h2>Data model: the log on disk</h2>
+        <p>Learner question: "SQL or NoSQL?" Neither. The storage <i>is</i> a set of files that only grow at the end, because the only two operations are "add at the end" and "read forward from position X". A database would add indexes, locks and in-place updates that we never use.</p>
+        <p><b>Everyday example first.</b> A shop writes every sale in a register book. Line numbers go up. When a book is full, the shop starts a new one and writes the first line number on its cover: "Book starting at sale 368,769". To find sale 368,800, you pick the book by its cover number, then flip to the right page using the small table of contents at the front.</p>
+        <ul>
+          <li>A <a href="{{BASE}}interview/glossary#topic"><b>topic</b></a> is split into <a href="{{BASE}}interview/glossary#partition"><b>partitions</b></a>. Each partition is its own ordered log, stored as a folder on a broker: <code>orders-0/</code>, <code>orders-1/</code>.</li>
+          <li>Each partition folder holds <a href="{{BASE}}interview/glossary#log-segment"><b>segment</b></a> files (the register books). A file's name is the offset of its first record (the <b>base offset</b>): <code>00000000000000000000.log</code>, then <code>00000000000000368769.log</code>. Only the newest (<b>active</b>) segment is written to. Kafka starts a new segment every 1 GiB by default (GiB = gibibyte, 1,024 x 1,024 x 1,024 bytes).</li>
+          <li>Next to each <code>.log</code> file sit two small index files. The <b>offset index</b> (<code>.index</code>) maps an offset to a byte position in the file. It is <b>sparse</b>: one entry every few KB, not one per record. The <b>time index</b> (<code>.timeindex</code>) maps a time to an offset, for "replay from 10:00".</li>
+          <li>Records are written in <b>batches</b>. A batch header holds the base offset, the producer's ID and a sequence number (to drop duplicates, deep dive 4), the compression method, and the records themselves. The broker stores the batch exactly as the producer sent it, still compressed. So the bytes on disk are the same as the bytes on the network.</li>
+          <li>Each group's bookmarks live in a special internal topic, <code>__consumer_offsets</code>. Its key is (group, topic, partition). Cluster information (topics, partitions, leaders, ISR) lives in another internal log, <code>__cluster_metadata</code>, run by the controllers (deep dive 7).</li>
+        </ul>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 300" role="img" aria-label="A partition folder with three segment files; to read offset 368800, pick the file by its first offset, then use the small index to jump near the record">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <rect class="zone kafka" x="10" y="10" width="780" height="280"/>
+            <text class="zone-label" x="24" y="32">partition folder  orders-0/</text>
+            <rect class="box kafka" x="30" y="50" width="220" height="56"/><text class="label small" x="140" y="74">00000000000000000000.log</text><text class="label small" x="140" y="94">full (can be deleted)</text>
+            <rect class="box kafka highlight" x="290" y="50" width="220" height="56"/><text class="label small" x="400" y="74">00000000000000368769.log</text><text class="label small" x="400" y="94">full</text>
+            <rect class="box kafka solid" x="550" y="50" width="220" height="56"/><text class="label small on-solid" x="660" y="74">00000000000000737337.log</text><text class="label small on-solid" x="660" y="94">active: new records go here</text>
+            <rect class="box cache" x="290" y="140" width="220" height="110"/>
+            <text class="label" x="400" y="162">.index (sparse)</text>
+            <text class="label small mono" x="400" y="186">368769 -&gt; byte 0</text>
+            <text class="label small mono" x="400" y="206">368790 -&gt; byte 4153</text>
+            <text class="label small mono" x="400" y="226">368812 -&gt; byte 8301</text>
+            <text class="label small left" x="30" y="150">read offset 368800:</text>
+            <text class="label small left" x="30" y="172">1. pick the file by its</text>
+            <text class="label small left" x="30" y="192">   first offset</text>
+            <text class="label small left" x="30" y="214">2. index: 368790 at 4153</text>
+            <text class="label small left" x="30" y="236">3. read forward a little</text>
+            <text class="label small left" x="550" y="160">clean-up deletes</text>
+            <text class="label small left" x="550" y="180">whole full files,</text>
+            <text class="label small left" x="550" y="200">never single records</text>
+            <path class="arrow" d="M400 106 L400 134"/>
+            <path class="arrow dashed" d="M510 205 C 560 240, 640 240, 660 112"/>
+            <circle class="packet" r="6"><animateMotion dur="3s" repeatCount="indefinite" path="M555 78 L765 78"/></circle>
+          </svg>
+          <figcaption>To find a record, pick the file by its first offset, jump close with the small index, then read forward a few KB; new records only ever go into the active file.</figcaption>
+        </figure>
+        <p>A <b>binary search</b> (keep halving the range you look in) finds the right file name and the right index entry quickly, even with millions of entries.</p>
+        <p>Here is a tiny version of one segment. Each record is a 12-byte header (8-byte offset + 4-byte length) followed by the value. We add one index entry every 64 bytes. Every version prints the same output.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.io.*;
+import java.util.*;
+
+public class MiniLog {
+    static final int HEADER = 12;      // 8-byte offset + 4-byte length
+    static final int INDEX_EVERY = 64; // one index entry every 64 bytes of log
+
+    final String path;
+    final List&lt;long[]&gt; index = new ArrayList&lt;&gt;(); // sparse: {offset, bytePosition}
+    long nextOffset;
+    long size = 0;                     // bytes written so far
+    long bytesSinceIndex = INDEX_EVERY;
+
+    MiniLog(String dir, long baseOffset) throws IOException {
+        new File(dir).mkdirs();
+        // The file name is the base offset, padded to 20 digits.
+        path = dir + "/" + String.format("%020d", baseOffset) + ".log";
+        new FileOutputStream(path).close(); // start with an empty file
+        nextOffset = baseOffset;
+    }
+
+    // Append one record at the end of the file. Returns its offset.
+    long append(String value) throws IOException {
+        if (bytesSinceIndex &gt;= INDEX_EVERY) {
+            index.add(new long[]{nextOffset, size});
+            bytesSinceIndex = 0;
+        }
+        byte[] v = value.getBytes("UTF-8");
+        try (DataOutputStream out = new DataOutputStream(new FileOutputStream(path, true))) {
+            out.writeLong(nextOffset);  // big-endian
+            out.writeInt(v.length);
+            out.write(v);
+        }
+        size += HEADER + v.length;
+        bytesSinceIndex += HEADER + v.length;
+        return nextOffset++;
+    }
+
+    // Read up to max records, starting at the given offset.
+    String readFrom(long offset, int max) throws IOException {
+        long start = 0;
+        for (long[] e : index) if (e[0] &lt;= offset) start = e[1]; // nearest entry at or before
+        StringBuilder sb = new StringBuilder("(start at byte " + start + "):");
+        try (RandomAccessFile f = new RandomAccessFile(path, "r")) {
+            f.seek(start);
+            int found = 0;
+            while (found &lt; max &amp;&amp; f.getFilePointer() + HEADER &lt;= f.length()) {
+                long off = f.readLong();
+                byte[] v = new byte[f.readInt()];
+                f.readFully(v);
+                if (off &gt;= offset) {    // skip records before the one we want
+                    sb.append(" ").append(off).append("=").append(new String(v, "UTF-8"));
+                    found++;
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    public static void main(String[] args) throws IOException {
+        MiniLog seg = new MiniLog("orders-0", 0);
+        for (int i = 0; i &lt; 10; i++) seg.append("order-" + i);
+        System.out.println("file: " + new File(seg.path).getName());
+        StringBuilder idx = new StringBuilder("sparse index:");
+        for (long[] e : seg.index) idx.append(" ").append(e[0]).append("@").append(e[1]);
+        System.out.println(idx);
+        System.out.println("read from offset 6 " + seg.readFrom(6, 3));
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"encoding/binary"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const header = 12     // 8-byte offset + 4-byte length
+const indexEvery = 64 // one index entry every 64 bytes of log
+
+type entry struct{ offset, pos int64 }
+
+type Segment struct {
+	path            string
+	index           []entry // sparse: offset -&gt; byte position
+	nextOffset      int64
+	size            int64 // bytes written so far
+	bytesSinceIndex int64
+}
+
+func NewSegment(dir string, baseOffset int64) *Segment {
+	os.MkdirAll(dir, 0o755)
+	// The file name is the base offset, padded to 20 digits.
+	p := filepath.Join(dir, fmt.Sprintf("%020d.log", baseOffset))
+	os.WriteFile(p, nil, 0o644) // start with an empty file
+	return &amp;Segment{path: p, nextOffset: baseOffset, bytesSinceIndex: indexEvery}
+}
+
+// Append adds one record at the end of the file and returns its offset.
+func (s *Segment) Append(value string) int64 {
+	if s.bytesSinceIndex &gt;= indexEvery {
+		s.index = append(s.index, entry{s.nextOffset, s.size})
+		s.bytesSinceIndex = 0
+	}
+	rec := make([]byte, header+len(value))
+	binary.BigEndian.PutUint64(rec[0:8], uint64(s.nextOffset))
+	binary.BigEndian.PutUint32(rec[8:12], uint32(len(value)))
+	copy(rec[header:], value)
+	f, _ := os.OpenFile(s.path, os.O_APPEND|os.O_WRONLY, 0o644)
+	f.Write(rec)
+	f.Close()
+	s.size += int64(len(rec))
+	s.bytesSinceIndex += int64(len(rec))
+	s.nextOffset++
+	return s.nextOffset - 1
+}
+
+// ReadFrom reads up to max records, starting at the given offset.
+func (s *Segment) ReadFrom(offset int64, max int) string {
+	var start int64
+	for _, e := range s.index { // nearest entry at or before
+		if e.offset &lt;= offset {
+			start = e.pos
+		}
+	}
+	data, _ := os.ReadFile(s.path)
+	var b strings.Builder
+	fmt.Fprintf(&amp;b, "(start at byte %d):", start)
+	pos, found := start, 0
+	for found &lt; max &amp;&amp; pos+header &lt;= int64(len(data)) {
+		off := int64(binary.BigEndian.Uint64(data[pos : pos+8]))
+		n := int64(binary.BigEndian.Uint32(data[pos+8 : pos+12]))
+		val := string(data[pos+header : pos+header+n])
+		pos += header + n
+		if off &gt;= offset { // skip records before the one we want
+			fmt.Fprintf(&amp;b, " %d=%s", off, val)
+			found++
+		}
+	}
+	return b.String()
+}
+
+func main() {
+	seg := NewSegment("orders-0", 0)
+	for i := 0; i &lt; 10; i++ {
+		seg.Append(fmt.Sprintf("order-%d", i))
+	}
+	fmt.Println("file:", filepath.Base(seg.path))
+	idx := "sparse index:"
+	for _, e := range seg.index {
+		idx += fmt.Sprintf(" %d@%d", e.offset, e.pos)
+	}
+	fmt.Println(idx)
+	fmt.Println("read from offset 6", seg.ReadFrom(6, 3))
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;cstdint&gt;
+#include &lt;fstream&gt;
+#include &lt;iomanip&gt;
+#include &lt;iostream&gt;
+#include &lt;sstream&gt;
+#include &lt;string&gt;
+#include &lt;utility&gt;
+#include &lt;vector&gt;
+
+const int HEADER = 12;      // 8-byte offset + 4-byte length
+const int INDEX_EVERY = 64; // one index entry every 64 bytes of log
+
+// Write n bytes of v, biggest byte first (big-endian).
+void putBig(std::ofstream&amp; out, uint64_t v, int n) {
+    for (int i = n - 1; i &gt;= 0; i--) out.put((char)((v &gt;&gt; (8 * i)) &amp; 0xFF));
+}
+uint64_t getBig(std::ifstream&amp; in, int n) {
+    uint64_t v = 0;
+    for (int i = 0; i &lt; n; i++) v = (v &lt;&lt; 8) | (unsigned char)in.get();
+    return v;
+}
+
+class Segment {
+public:
+    std::string path;
+    std::vector&lt;std::pair&lt;long long, long long&gt; &gt; index; // sparse: offset -&gt; byte position
+
+    Segment(const std::string&amp; dir, long long baseOffset)
+        : nextOffset_(baseOffset), size_(0), bytesSinceIndex_(INDEX_EVERY) {
+        // The file name is the base offset, padded to 20 digits.
+        // (The folder must exist: mkdir orders-0 before running.)
+        std::ostringstream name;
+        name &lt;&lt; std::setw(20) &lt;&lt; std::setfill('0') &lt;&lt; baseOffset &lt;&lt; ".log";
+        path = dir + "/" + name.str();
+        std::ofstream(path.c_str(), std::ios::binary | std::ios::trunc); // empty file
+    }
+
+    // Append one record at the end of the file. Returns its offset.
+    long long append(const std::string&amp; value) {
+        if (bytesSinceIndex_ &gt;= INDEX_EVERY) {
+            index.push_back(std::make_pair(nextOffset_, size_));
+            bytesSinceIndex_ = 0;
+        }
+        std::ofstream out(path.c_str(), std::ios::binary | std::ios::app);
+        putBig(out, (uint64_t)nextOffset_, 8);
+        putBig(out, value.size(), 4);
+        out &lt;&lt; value;
+        size_ += HEADER + (long long)value.size();
+        bytesSinceIndex_ += HEADER + (long long)value.size();
+        return nextOffset_++;
+    }
+
+    // Read up to max records, starting at the given offset.
+    std::string readFrom(long long offset, int max) {
+        long long start = 0;
+        for (size_t i = 0; i &lt; index.size(); i++)   // nearest entry at or before
+            if (index[i].first &lt;= offset) start = index[i].second;
+        std::ostringstream sb;
+        sb &lt;&lt; "(start at byte " &lt;&lt; start &lt;&lt; "):";
+        std::ifstream in(path.c_str(), std::ios::binary);
+        in.seekg(start);
+        long long pos = start;
+        int found = 0;
+        while (found &lt; max &amp;&amp; pos + HEADER &lt;= size_) {
+            long long off = (long long)getBig(in, 8);
+            int n = (int)getBig(in, 4);
+            std::string val(n, ' ');
+            in.read(&amp;val[0], n);
+            pos += HEADER + n;
+            if (off &gt;= offset) {   // skip records before the one we want
+                sb &lt;&lt; " " &lt;&lt; off &lt;&lt; "=" &lt;&lt; val;
+                found++;
+            }
+        }
+        return sb.str();
+    }
+
+private:
+    long long nextOffset_, size_, bytesSinceIndex_;
+};
+
+int main() {
+    Segment seg("orders-0", 0);
+    for (int i = 0; i &lt; 10; i++) seg.append("order-" + std::to_string(i));
+    std::cout &lt;&lt; "file: " &lt;&lt; seg.path.substr(seg.path.find('/') + 1) &lt;&lt; "\n";
+    std::cout &lt;&lt; "sparse index:";
+    for (size_t i = 0; i &lt; seg.index.size(); i++)
+        std::cout &lt;&lt; " " &lt;&lt; seg.index[i].first &lt;&lt; "@" &lt;&lt; seg.index[i].second;
+    std::cout &lt;&lt; "\n";
+    std::cout &lt;&lt; "read from offset 6 " &lt;&lt; seg.readFrom(6, 3) &lt;&lt; "\n";
+}</code></pre>
+  </div>
+</div>
+<pre class="terminal"><code>file: 00000000000000000000.log
+sparse index: 0@0 4@76 8@152
+read from offset 6 (start at byte 76): 6=order-6 7=order-7 8=order-8</code></pre>
+        <p>What the important lines do:</p>
+        <ul>
+          <li>The file name is the base offset padded to 20 digits, exactly like Kafka's segment names.</li>
+          <li><code>append</code> only ever writes at the end of the file. That is the whole storage engine.</li>
+          <li>Each record here is 12 + 7 = 19 bytes ("order-0" is 7 bytes). An index entry is added once 64 or more bytes have been written since the last one: 4 records x 19 bytes = 76 bytes, so entries land at offsets 0, 4 and 8 (bytes 0, 76 and 152). That is what "sparse" means.</li>
+          <li><code>readFrom(6)</code> finds the nearest index entry at or before offset 6 (offset 4, byte 76), jumps there, and reads forward, skipping offsets 4 and 5.</li>
+          <li>Real Kafka does the same, but with a binary search over the index and a 4 KB gap between entries by default.</li>
+          <li>The C++ version needs the folder to exist first (<code>mkdir orders-0</code>), because C++14 has no standard way to create folders.</li>
+        </ul>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>A newspaper office keeps every day's paper in a numbered archive. The front desk adds today's paper at the end of the shelf. Each reader (a school, a library, a researcher) keeps their own note of the last issue they read. A slow reader does not hold up a fast one, and anyone can go back and reread an old issue. Once a year the office throws away whole boxes of the oldest issues, never single pages. A Kafka partition is that archive.</p>
+        </div>
+      

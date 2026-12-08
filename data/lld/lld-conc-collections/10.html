@@ -1,0 +1,847 @@
+
+  <h2>Code: the full program in Java, Go and C++</h2>
+  <p>Each tab is a complete file from <code>lld-code/lld-conc-collections/</code> (<code>java/</code>, <code>go/</code>, <code>cpp/</code>). Every snippet above comes from these files. The program runs eight small experiments with 8 threads × 100,000 operations and prints the same lines in all three languages.</p>
+  <p class="small"><b>How these were run.</b> Java 21 (<code>javac</code> + <code>java</code>) and Go 1.27 (<code>go run main.go</code>) on Windows. C++ needs a compiler with thread support: we built it with <code>g++ -std=c++14 -O2 -Wall -Wextra -pthread</code> (g++ 13.3) in WSL Ubuntu (WSL = Windows Subsystem for Linux). Any Linux or macOS compiler works. The old MinGW.org g++ 6.3 found on some Windows machines has no <code>std::thread</code> or <code>std::mutex</code>, so it fails with "<code>'mutex' in namespace 'std' does not name a type</code>".</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// Concurrent collections and atomics in Java 21: thread-safe maps, CAS loops, sharded counters,
+// the ABA problem, copy-on-write lists, a sorted concurrent map, and a rate-limiter code review.
+// Build and run:  javac -d out CollectionsDemo.java &amp;&amp; java -cp out CollectionsDemo
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicStampedReference;
+import java.util.concurrent.atomic.LongAdder;
+import java.util.function.IntConsumer;
+
+public class CollectionsDemo {
+    static final int THREADS = 8, PER_THREAD = 100_000;
+
+    /** Start THREADS threads at the same moment; thread t runs body.accept(t) PER_THREAD times. */
+    static void race(IntConsumer body) throws InterruptedException {
+        CountDownLatch go = new CountDownLatch(1);
+        List&lt;Thread&gt; all = new ArrayList&lt;&gt;();
+        for (int t = 0; t &lt; THREADS; t++) {
+            int id = t;
+            all.add(Thread.ofPlatform().start(() -&gt; {
+                try { go.await(); } catch (InterruptedException e) { return; }
+                for (int i = 0; i &lt; PER_THREAD; i++) body.accept(id);
+            }));
+        }
+        go.countDown();
+        for (Thread th : all) th.join();
+    }
+
+    // The lock-based map used by the Go and C++ versions, written in Java for comparison.
+    // In real Java code, prefer ConcurrentHashMap: it has these methods and locks much less.
+    static final class SafeMap&lt;K, V&gt; {
+        private final java.util.HashMap&lt;K, V&gt; m = new java.util.HashMap&lt;&gt;();
+
+        synchronized V get(K k) { return m.get(k); }
+        synchronized void put(K k, V v) { m.put(k, v); }
+
+        // "read, change, write" for one key as ONE step
+        synchronized void merge(K k, java.util.function.UnaryOperator&lt;V&gt; change) {
+            m.put(k, change.apply(m.get(k)));
+        }
+
+        // build the value only if the key is missing, as ONE step
+        synchronized V computeIfAbsent(K k, java.util.function.Supplier&lt;V&gt; build) {
+            V v = m.get(k);
+            if (v == null) { v = build.get(); m.put(k, v); }
+            return v;
+        }
+    }
+
+    // CAS loop: take n units only if enough are left, so stock never goes below zero.
+    static boolean tryTake(AtomicInteger stock, int n) {
+        while (true) {
+            int cur = stock.get();                       // 1. read
+            if (cur &lt; n) return false;                   //    not enough: give up, write nothing
+            if (stock.compareAndSet(cur, cur - n)) {     // 2. write only if still "cur"
+                return true;
+            }
+            // 3. someone changed it between the read and the CAS: loop and read again
+        }
+    }
+
+    // A "thread-safe" fixed-window rate limiter, as often posted for review. It has bugs.
+    static final class BuggyLimiter {
+        static final class Window {
+            final AtomicInteger left = new AtomicInteger();
+            long start;                                  // a plain field, read without the lock
+        }
+        final ConcurrentHashMap&lt;String, Window&gt; windows = new ConcurrentHashMap&lt;&gt;();
+        final int limit;
+        final long windowMs;
+        BuggyLimiter(int limit, long windowMs) { this.limit = limit; this.windowMs = windowMs; }
+
+        boolean allow(String key) {
+            Window w = windows.computeIfAbsent(key, k -&gt; new Window());
+            long now = System.currentTimeMillis();
+            if (now - w.start &gt;= windowMs) {             // (a) read outside the lock
+                synchronized (w) {
+                    if (now - w.start &gt;= windowMs) { w.start = now; w.left.set(limit); }
+                }
+            }
+            return w.left.getAndDecrement() &gt;= 0;        // (b) lets limit + 1 through
+        }
+    }
+
+    // The fix: the whole window is ONE value, replaced in one atomic step per key.
+    static final class FixedLimiter {
+        record Window(long start, int used) {}           // immutable: never changed, only replaced
+        final ConcurrentHashMap&lt;String, Window&gt; windows = new ConcurrentHashMap&lt;&gt;();
+        final int limit;
+        final long windowMs;
+        FixedLimiter(int limit, long windowMs) { this.limit = limit; this.windowMs = windowMs; }
+
+        boolean allow(String key) {
+            long now = System.currentTimeMillis();
+            boolean[] ok = new boolean[1];
+            windows.compute(key, (k, w) -&gt; {             // runs while holding this key
+                if (w == null || now - w.start() &gt;= windowMs) w = new Window(now, 0);
+                ok[0] = w.used() &lt; limit;
+                return ok[0] ? new Window(w.start(), w.used() + 1) : w;
+            });
+            return ok[0];
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        int expected = THREADS * PER_THREAD;
+
+        System.out.println("1) check-then-act on a thread-safe map is still a race");
+        ConcurrentHashMap&lt;String, Integer&gt; views = new ConcurrentHashMap&lt;&gt;();
+        views.put("home", 0);
+        race(t -&gt; views.put("home", views.get("home") + 1));   // get, add, put: three steps
+        System.out.println("  get then put lost updates: " + (views.get("home") &lt; expected));
+        views.put("home", 0);
+        race(t -&gt; views.merge("home", 1, Integer::sum));        // one atomic step for this key
+        System.out.println("  merge: " + views.get("home") + " / " + expected);
+
+        System.out.println("2) computeIfAbsent builds a per-key value exactly once");
+        ConcurrentHashMap&lt;String, Set&lt;Integer&gt;&gt; followers = new ConcurrentHashMap&lt;&gt;();
+        AtomicInteger built = new AtomicInteger();
+        race(t -&gt; followers.computeIfAbsent("asha", k -&gt; {
+                    built.incrementAndGet();                    // count how often we build a set
+                    return ConcurrentHashMap.newKeySet();       // a thread-safe set
+                }).add(t));                                     // thread t follows asha
+        System.out.println("  sets built for 'asha': " + built + ", followers: " + followers.get("asha").size());
+
+        ConcurrentHashMap&lt;String, Integer&gt; counts = new ConcurrentHashMap&lt;&gt;();
+        ConcurrentHashMap&lt;String, Integer&gt; stockLeft = new ConcurrentHashMap&lt;&gt;(java.util.Map.of("tea", 5));
+        String item = "tea";
+        int qty = 2;
+        counts.merge(item, 1, Integer::sum);                           // counting
+        followers.computeIfAbsent("ravi", k -&gt; ConcurrentHashMap.newKeySet()).add(7);  // build once
+        stockLeft.computeIfPresent(item, (k, left) -&gt;                  // reserve only if enough is left
+                left &gt;= qty ? left - qty : left);
+
+        System.out.println("3) one hot counter, 8 threads x 100000 adds");
+        Object lock = new Object();
+        long[] locked = {0};
+        race(t -&gt; { synchronized (lock) { locked[0]++; } });   // one key for everybody
+        AtomicLong atomic = new AtomicLong();
+        race(t -&gt; atomic.incrementAndGet());                    // one CAS-style hardware add
+        LongAdder sharded = new LongAdder();
+        race(t -&gt; sharded.increment());                         // many small counters, added up later
+        System.out.println("  lock " + locked[0] + ", atomic " + atomic.get() + ", sharded " + sharded.sum());
+
+        System.out.println("4) CAS loop: take stock only if enough is left (never below zero)");
+        AtomicInteger stock = new AtomicInteger(1000);
+        AtomicInteger sold = new AtomicInteger();
+        race(t -&gt; { if (tryTake(stock, 1)) sold.incrementAndGet(); });
+        System.out.println("  sold=" + sold + " left=" + stock + " (" + expected + " attempts on 1000 units)");
+
+        System.out.println("5) ABA: a plain CAS cannot see A -&gt; B -&gt; A, a stamped one can");
+        AtomicReference&lt;String&gt; plain = new AtomicReference&lt;&gt;("A");
+        AtomicStampedReference&lt;String&gt; stamped = new AtomicStampedReference&lt;&gt;("A", 0);
+        String seen = plain.get();                              // thread 1 reads "A" ...
+        int[] stampHolder = new int[1];
+        String seenS = stamped.get(stampHolder);                // ... and "A" with stamp 0
+        int seenStamp = stampHolder[0];
+        plain.set("B"); plain.set("A");                         // thread 2: A -&gt; B -&gt; A
+        stamped.compareAndSet("A", "B", 0, 1);
+        stamped.compareAndSet("B", "A", 1, 2);                  // same value, but stamp 2
+        System.out.println("  plain CAS(A -&gt; C) succeeded: " + plain.compareAndSet(seen, "C"));
+        System.out.println("  stamped CAS(A,0 -&gt; C) succeeded: "
+                + stamped.compareAndSet(seenS, "C", seenStamp, seenStamp + 1)
+                + " (stamp is now " + stamped.getStamp() + ")");
+
+        System.out.println("6) copy-on-write list: loop over a snapshot while adding");
+        List&lt;String&gt; listeners = new CopyOnWriteArrayList&lt;&gt;(List.of("email", "sms"));
+        for (String l : listeners) {                            // loops over a snapshot
+            if (l.equals("email")) listeners.add("push");       // safe: the add makes a new copy
+        }
+        System.out.println("  after loop: " + listeners);
+
+        System.out.println("7) sorted concurrent map: an order book");
+        ConcurrentSkipListMap&lt;Integer, Integer&gt; asks = new ConcurrentSkipListMap&lt;&gt;();  // price -&gt; quantity
+        asks.merge(101, 5, Integer::sum);
+        asks.merge(99, 3, Integer::sum);
+        asks.merge(100, 7, Integer::sum);
+        System.out.println("  best ask=" + asks.firstKey() + ", asks &lt;= 100: " + asks.headMap(100, true));
+
+        System.out.println("8) code review: fixed-window rate limiter, limit 1000 per window");
+        BuggyLimiter buggy = new BuggyLimiter(1000, 60_000);
+        AtomicInteger okBuggy = new AtomicInteger();
+        race(t -&gt; { if (buggy.allow("u1")) okBuggy.incrementAndGet(); });
+        FixedLimiter fixed = new FixedLimiter(1000, 60_000);
+        AtomicInteger okFixed = new AtomicInteger();
+        race(t -&gt; { if (fixed.allow("u1")) okFixed.incrementAndGet(); });
+        System.out.println("  buggy allowed " + okBuggy + ", fixed allowed " + okFixed);
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// Concurrent collections and atomics in Go: thread-safe maps, CAS loops, sharded counters,
+// the ABA problem, copy-on-write lists, a sorted map, and a rate-limiter code review.
+// Go's standard library has sync.Mutex, sync.Map and sync/atomic, but no concurrent sorted map,
+// no copy-on-write list and no LongAdder, so we build small versions of each.
+// Run:  go run main.go
+package main
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const Threads, PerThread = 8, 100_000
+
+// race starts Threads goroutines at the same moment; goroutine t runs body(t) PerThread times.
+func race(body func(t int)) {
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for t := 0; t &lt; Threads; t++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			&lt;-start
+			for i := 0; i &lt; PerThread; i++ {
+				body(t)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+}
+
+// SafeMap: a map with one lock. Every method is safe on its own.
+type SafeMap[K comparable, V any] struct {
+	mu sync.Mutex
+	m  map[K]V
+}
+
+func NewSafeMap[K comparable, V any]() *SafeMap[K, V] { return &amp;SafeMap[K, V]{m: map[K]V{}} }
+
+func (s *SafeMap[K, V]) Get(k K) V {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.m[k]
+}
+
+func (s *SafeMap[K, V]) Put(k K, v V) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.m[k] = v
+}
+
+func (s *SafeMap[K, V]) Size() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.m)
+}
+
+// Merge runs "read, change, write" for one key as ONE step (like Java's merge/compute).
+func (s *SafeMap[K, V]) Merge(k K, change func(old V) V) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.m[k] = change(s.m[k])
+}
+
+// ComputeIfAbsent builds the value only if the key is missing, as ONE step.
+func (s *SafeMap[K, V]) ComputeIfAbsent(k K, build func() V) V {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if v, ok := s.m[k]; ok {
+		return v
+	}
+	v := build()
+	s.m[k] = v
+	return v
+}
+
+
+// CAS loop: take n units only if enough are left, so stock never goes below zero.
+func tryTake(stock *atomic.Int32, n int32) bool {
+	for {
+		cur := stock.Load() // 1. read
+		if cur &lt; n {
+			return false // not enough: give up, write nothing
+		}
+		if stock.CompareAndSwap(cur, cur-n) { // 2. write only if still "cur"
+			return true
+		}
+		// 3. someone changed it between the read and the CAS: loop and read again
+	}
+}
+
+
+// ShardedCounter: like Java's LongAdder. One counter per goroutine, added up when read.
+type paddedCount struct {
+	n atomic.Int64
+	_ [56]byte // padding: each counter sits in its own 64-byte cache line
+}
+
+type ShardedCounter struct{ shards [Threads]paddedCount }
+
+func (c *ShardedCounter) Add(shard int) { c.shards[shard].n.Add(1) }
+
+func (c *ShardedCounter) Sum() int64 { // not a snapshot while writers are running
+	var s int64
+	for i := range c.shards {
+		s += c.shards[i].n.Load()
+	}
+	return s
+}
+
+
+// CowList: copy-on-write. Readers get a snapshot with no lock; a writer copies the slice.
+type CowList struct {
+	mu   sync.Mutex               // only writers take it
+	list atomic.Pointer[[]string] // readers just load the pointer
+}
+
+func NewCowList(items ...string) *CowList {
+	c := &amp;CowList{}
+	c.list.Store(&amp;items)
+	return c
+}
+
+func (c *CowList) Snapshot() []string { return *c.list.Load() }
+
+func (c *CowList) Add(item string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	old := *c.list.Load()
+	next := make([]string, len(old), len(old)+1) // a brand-new copy ...
+	copy(next, old)
+	next = append(next, item)
+	c.list.Store(&amp;next) // ... published in one atomic step
+}
+
+
+// OrderBook: a sorted map (price -&gt; quantity) behind one lock. Go has no concurrent sorted map.
+type OrderBook struct {
+	mu   sync.Mutex
+	asks map[int]int
+}
+
+func (b *OrderBook) Add(price, qty int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.asks[price] += qty
+}
+
+func (b *OrderBook) sortedPrices() []int { // caller holds b.mu
+	prices := make([]int, 0, len(b.asks))
+	for p := range b.asks {
+		prices = append(prices, p)
+	}
+	sort.Ints(prices)
+	return prices
+}
+
+func (b *OrderBook) BestAsk() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.sortedPrices()[0]
+}
+
+func (b *OrderBook) AsksUpTo(max int) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var parts []string
+	for _, p := range b.sortedPrices() {
+		if p &lt;= max {
+			parts = append(parts, fmt.Sprintf("%d=%d", p, b.asks[p]))
+		}
+	}
+	return "{" + strings.Join(parts, ", ") + "}"
+}
+
+
+// A "thread-safe" fixed-window rate limiter, as often posted for review. It has bugs.
+type buggyWindow struct {
+	mu    sync.Mutex
+	left  atomic.Int32
+	start int64 // a plain field, read without the lock (a data race: go run -race reports it)
+}
+
+type BuggyLimiter struct {
+	windows  *SafeMap[string, *buggyWindow]
+	limit    int32
+	windowMs int64
+}
+
+func (l *BuggyLimiter) Allow(key string) bool {
+	w := l.windows.ComputeIfAbsent(key, func() *buggyWindow { return &amp;buggyWindow{} })
+	now := time.Now().UnixMilli()
+	if now-w.start &gt;= l.windowMs { // (a) read outside the lock
+		w.mu.Lock()
+		if now-w.start &gt;= l.windowMs {
+			w.start = now
+			w.left.Store(l.limit)
+		}
+		w.mu.Unlock()
+	}
+	return w.left.Add(-1)+1 &gt;= 0 // (b) "old value &gt;= 0" lets limit + 1 through
+}
+
+
+// The fix: the whole window is ONE value, read and replaced under one lock.
+type window struct {
+	start int64
+	used  int32
+}
+
+type FixedLimiter struct {
+	mu       sync.Mutex
+	windows  map[string]window
+	limit    int32
+	windowMs int64
+}
+
+func (l *FixedLimiter) Allow(key string) bool {
+	now := time.Now().UnixMilli()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	w, ok := l.windows[key]
+	if !ok || now-w.start &gt;= l.windowMs {
+		w = window{start: now} // a new window
+	}
+	if w.used &gt;= l.limit {
+		return false
+	}
+	w.used++
+	l.windows[key] = w
+	return true
+}
+
+
+func main() {
+	expected := Threads * PerThread
+
+	fmt.Println("1) check-then-act on a thread-safe map is still a race")
+	views := NewSafeMap[string, int]()
+	race(func(t int) { views.Put("home", views.Get("home")+1) }) // get, add, put: three steps
+	fmt.Println("  get then put lost updates:", views.Get("home") &lt; expected)
+	views.Put("home", 0)
+	race(func(t int) { views.Merge("home", func(old int) int { return old + 1 }) }) // one step
+	fmt.Printf("  merge: %d / %d\n", views.Get("home"), expected)
+
+	fmt.Println("2) computeIfAbsent builds a per-key value exactly once")
+	followers := NewSafeMap[string, *SafeMap[int, bool]]()
+	var built atomic.Int64
+	race(func(t int) {
+		set := followers.ComputeIfAbsent("asha", func() *SafeMap[int, bool] {
+			built.Add(1) // count how often we build a set
+			return NewSafeMap[int, bool]()
+		})
+		set.Put(t, true) // goroutine t follows asha
+	})
+	fmt.Printf("  sets built for 'asha': %d, followers: %d\n", built.Load(), followers.Get("asha").Size())
+
+	fmt.Println("3) one hot counter, 8 threads x 100000 adds")
+	var mu sync.Mutex
+	locked := 0
+	race(func(t int) { mu.Lock(); locked++; mu.Unlock() }) // one key for everybody
+	var atomicCount atomic.Int64
+	race(func(t int) { atomicCount.Add(1) }) // one hardware add
+	var sharded ShardedCounter
+	race(func(t int) { sharded.Add(t) }) // many small counters, added up later
+	fmt.Printf("  lock %d, atomic %d, sharded %d\n", locked, atomicCount.Load(), sharded.Sum())
+
+	fmt.Println("4) CAS loop: take stock only if enough is left (never below zero)")
+	var stock, sold atomic.Int32
+	stock.Store(1000)
+	race(func(t int) {
+		if tryTake(&amp;stock, 1) {
+			sold.Add(1)
+		}
+	})
+	fmt.Printf("  sold=%d left=%d (%d attempts on 1000 units)\n", sold.Load(), stock.Load(), expected)
+
+	fmt.Println("5) ABA: a plain CAS cannot see A -&gt; B -&gt; A, a stamped one can")
+	pack := func(stamp, val uint32) uint64 { return uint64(stamp)&lt;&lt;32 | uint64(val) } // stamp + value in one word
+	var plain atomic.Uint32
+	var stamped atomic.Uint64
+	plain.Store('A')
+	stamped.Store(pack(0, 'A'))
+	seen := plain.Load()    // thread 1 reads "A" ...
+	seenS := stamped.Load() // ... and "A" with stamp 0
+	plain.Store('B')        // thread 2: A -&gt; B -&gt; A
+	plain.Store('A')
+	stamped.Store(pack(1, 'B'))
+	stamped.Store(pack(2, 'A')) // same value, but stamp 2
+	fmt.Println("  plain CAS(A -&gt; C) succeeded:", plain.CompareAndSwap(seen, 'C'))
+	ok := stamped.CompareAndSwap(seenS, pack(1, 'C'))
+	fmt.Printf("  stamped CAS(A,0 -&gt; C) succeeded: %v (stamp is now %d)\n", ok, stamped.Load()&gt;&gt;32)
+
+	fmt.Println("6) copy-on-write list: loop over a snapshot while adding")
+	listeners := NewCowList("email", "sms")
+	for _, l := range listeners.Snapshot() { // loops over a snapshot
+		if l == "email" {
+			listeners.Add("push") // safe: the add makes a new copy
+		}
+	}
+	fmt.Printf("  after loop: [%s]\n", strings.Join(listeners.Snapshot(), ", "))
+
+	fmt.Println("7) sorted concurrent map: an order book")
+	asks := &amp;OrderBook{asks: map[int]int{}} // price -&gt; quantity
+	asks.Add(101, 5)
+	asks.Add(99, 3)
+	asks.Add(100, 7)
+	fmt.Printf("  best ask=%d, asks &lt;= 100: %s\n", asks.BestAsk(), asks.AsksUpTo(100))
+
+	fmt.Println("8) code review: fixed-window rate limiter, limit 1000 per window")
+	buggy := &amp;BuggyLimiter{windows: NewSafeMap[string, *buggyWindow](), limit: 1000, windowMs: 60_000}
+	var okBuggy atomic.Int64
+	race(func(t int) {
+		if buggy.Allow("u1") {
+			okBuggy.Add(1)
+		}
+	})
+	fixed := &amp;FixedLimiter{windows: map[string]window{}, limit: 1000, windowMs: 60_000}
+	var okFixed atomic.Int64
+	race(func(t int) {
+		if fixed.Allow("u1") {
+			okFixed.Add(1)
+		}
+	})
+	fmt.Printf("  buggy allowed %d, fixed allowed %d\n", okBuggy.Load(), okFixed.Load())
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Concurrent collections and atomics in C++14: thread-safe maps, CAS loops, sharded counters,
+// the ABA problem, copy-on-write lists, a sorted map, and a rate-limiter code review.
+// The C++ standard library has std::mutex and std::atomic but no concurrent containers,
+// so we build small versions of each.
+// Build and run:  g++ -std=c++14 -O2 -Wall -Wextra -pthread collections.cpp -o collections &amp;&amp; ./collections
+#include &lt;atomic&gt;
+#include &lt;chrono&gt;
+#include &lt;cstdint&gt;
+#include &lt;cstdio&gt;
+#include &lt;functional&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;mutex&gt;
+#include &lt;string&gt;
+#include &lt;thread&gt;
+#include &lt;unordered_map&gt;
+#include &lt;vector&gt;
+
+const int kThreads = 8, kPerThread = 100000;
+
+// race starts kThreads threads; thread t runs body(t) kPerThread times.
+void race(std::function&lt;void(int)&gt; body) {
+    std::atomic&lt;bool&gt; go(false);
+    std::vector&lt;std::thread&gt; all;
+    for (int t = 0; t &lt; kThreads; ++t) {
+        all.emplace_back([&amp;, t] {
+            while (!go) std::this_thread::yield();      // wait so all start together
+            for (int i = 0; i &lt; kPerThread; ++i) body(t);
+        });
+    }
+    go = true;
+    for (auto&amp; th : all) th.join();
+}
+
+long long now_ms() {
+    using namespace std::chrono;
+    return duration_cast&lt;milliseconds&gt;(system_clock::now().time_since_epoch()).count();
+}
+
+// SafeMap: a map with one lock. Every method is safe on its own.
+template &lt;typename K, typename V&gt;
+class SafeMap {
+public:
+    V get(const K&amp; k) {
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+        return m_[k];
+    }
+    void put(const K&amp; k, V v) {
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+        m_[k] = v;
+    }
+    size_t size() {
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+        return m_.size();
+    }
+    // merge runs "read, change, write" for one key as ONE step (like Java's merge/compute).
+    void merge(const K&amp; k, std::function&lt;V(V)&gt; change) {
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+        m_[k] = change(m_[k]);
+    }
+    // compute_if_absent builds the value only if the key is missing, as ONE step.
+    V compute_if_absent(const K&amp; k, std::function&lt;V()&gt; build) {
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+        auto it = m_.find(k);
+        if (it != m_.end()) return it-&gt;second;
+        V v = build();
+        m_[k] = v;
+        return v;
+    }
+private:
+    std::mutex mu_;
+    std::unordered_map&lt;K, V&gt; m_;
+};
+
+// CAS loop: take n units only if enough are left, so stock never goes below zero.
+bool try_take(std::atomic&lt;int&gt;&amp; stock, int n) {
+    int cur = stock.load();                              // 1. read
+    while (cur &gt;= n) {
+        if (stock.compare_exchange_weak(cur, cur - n))   // 2. write only if still "cur"
+            return true;
+        // 3. it failed: compare_exchange_weak has put the new value into cur; loop
+    }
+    return false;                                        // not enough: give up, write nothing
+}
+
+// ShardedCounter: like Java's LongAdder. One counter per thread, added up when read.
+struct alignas(64) PaddedCount {                         // each counter in its own 64-byte cache line
+    std::atomic&lt;long long&gt; n{0};
+};
+struct ShardedCounter {
+    PaddedCount shards[kThreads];
+    void add(int shard) { shards[shard].n.fetch_add(1); }
+    long long sum() const {                              // not a snapshot while writers are running
+        long long s = 0;
+        for (const auto&amp; c : shards) s += c.n.load();
+        return s;
+    }
+};
+
+// CowList: copy-on-write. Readers get a snapshot; a writer copies the list.
+class CowList {
+public:
+    explicit CowList(std::vector&lt;std::string&gt; items)
+        : list_(std::make_shared&lt;const std::vector&lt;std::string&gt;&gt;(items)) {}
+
+    std::shared_ptr&lt;const std::vector&lt;std::string&gt;&gt; snapshot() {
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);           // held only to copy one pointer
+        return list_;
+    }
+    void add(const std::string&amp; item) {
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+        auto next = std::make_shared&lt;std::vector&lt;std::string&gt;&gt;(*list_);  // a brand-new copy ...
+        next-&gt;push_back(item);
+        list_ = next;                                    // ... swapped in; old readers keep the old one
+    }
+private:
+    std::mutex mu_;
+    std::shared_ptr&lt;const std::vector&lt;std::string&gt;&gt; list_;
+};
+
+// OrderBook: a sorted map (price -&gt; quantity) behind one lock. std::map keeps keys sorted.
+class OrderBook {
+public:
+    void add(int price, int qty) {
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+        asks_[price] += qty;
+    }
+    int best_ask() {
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+        return asks_.begin()-&gt;first;                     // the smallest key
+    }
+    std::string asks_up_to(int max) {
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+        std::string out = "{";
+        for (auto it = asks_.begin(); it != asks_.end() &amp;&amp; it-&gt;first &lt;= max; ++it) {
+            if (out.size() &gt; 1) out += ", ";
+            out += std::to_string(it-&gt;first) + "=" + std::to_string(it-&gt;second);
+        }
+        return out + "}";
+    }
+private:
+    std::mutex mu_;
+    std::map&lt;int, int&gt; asks_;
+};
+
+// A "thread-safe" fixed-window rate limiter, as often posted for review. It has bugs.
+struct BuggyWindow {
+    std::mutex mu;
+    std::atomic&lt;int&gt; left{0};
+    long long start = 0;          // a plain field, read without the lock (a data race)
+};
+class BuggyLimiter {
+public:
+    BuggyLimiter(int limit, long long window_ms) : limit_(limit), window_ms_(window_ms) {}
+    bool allow(const std::string&amp; key) {
+        std::shared_ptr&lt;BuggyWindow&gt; w = windows_.compute_if_absent(
+            key, [] { return std::make_shared&lt;BuggyWindow&gt;(); });
+        long long now = now_ms();
+        if (now - w-&gt;start &gt;= window_ms_) {              // (a) read outside the lock
+            std::lock_guard&lt;std::mutex&gt; lock(w-&gt;mu);
+            if (now - w-&gt;start &gt;= window_ms_) { w-&gt;start = now; w-&gt;left = limit_; }
+        }
+        return w-&gt;left.fetch_sub(1) &gt;= 0;                // (b) "old value &gt;= 0" lets limit + 1 through
+    }
+private:
+    SafeMap&lt;std::string, std::shared_ptr&lt;BuggyWindow&gt;&gt; windows_;
+    int limit_;
+    long long window_ms_;
+};
+
+// The fix: the whole window is ONE value, read and replaced under one lock.
+struct Window {
+    long long start;
+    int used;
+};
+class FixedLimiter {
+public:
+    FixedLimiter(int limit, long long window_ms) : limit_(limit), window_ms_(window_ms) {}
+    bool allow(const std::string&amp; key) {
+        long long now = now_ms();
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+        auto it = windows_.find(key);
+        Window w = (it == windows_.end() || now - it-&gt;second.start &gt;= window_ms_)
+                       ? Window{now, 0}                  // a new window
+                       : it-&gt;second;
+        if (w.used &gt;= limit_) return false;
+        w.used++;
+        windows_[key] = w;
+        return true;
+    }
+private:
+    std::mutex mu_;
+    std::unordered_map&lt;std::string, Window&gt; windows_;
+    int limit_;
+    long long window_ms_;
+};
+
+int main() {
+    const int expected = kThreads * kPerThread;
+
+    std::printf("1) check-then-act on a thread-safe map is still a race\n");
+    SafeMap&lt;std::string, int&gt; views;
+    race([&amp;](int) { views.put("home", views.get("home") + 1); });   // get, add, put: three steps
+    std::printf("  get then put lost updates: %s\n", views.get("home") &lt; expected ? "true" : "false");
+    views.put("home", 0);
+    race([&amp;](int) { views.merge("home", [](int old) { return old + 1; }); });  // one step
+    std::printf("  merge: %d / %d\n", views.get("home"), expected);
+
+    std::printf("2) computeIfAbsent builds a per-key value exactly once\n");
+    using FollowerSet = std::shared_ptr&lt;SafeMap&lt;int, bool&gt;&gt;;
+    SafeMap&lt;std::string, FollowerSet&gt; followers;
+    std::atomic&lt;int&gt; built(0);
+    race([&amp;](int t) {
+        FollowerSet set = followers.compute_if_absent("asha", [&amp;] {
+            ++built;                                     // count how often we build a set
+            return std::make_shared&lt;SafeMap&lt;int, bool&gt;&gt;();
+        });
+        set-&gt;put(t, true);                               // thread t follows asha
+    });
+    std::printf("  sets built for 'asha': %d, followers: %zu\n", built.load(), followers.get("asha")-&gt;size());
+
+    std::printf("3) one hot counter, 8 threads x 100000 adds\n");
+    std::mutex mu;
+    long long locked = 0;
+    race([&amp;](int) { std::lock_guard&lt;std::mutex&gt; lock(mu); ++locked; });  // one key for everybody
+    std::atomic&lt;long long&gt; atomic_count(0);
+    race([&amp;](int) { atomic_count.fetch_add(1); });       // one hardware add
+    ShardedCounter sharded;
+    race([&amp;](int t) { sharded.add(t); });                // many small counters, added up later
+    std::printf("  lock %lld, atomic %lld, sharded %lld\n", locked, atomic_count.load(), sharded.sum());
+
+    std::printf("4) CAS loop: take stock only if enough is left (never below zero)\n");
+    std::atomic&lt;int&gt; stock(1000), sold(0);
+    race([&amp;](int) { if (try_take(stock, 1)) ++sold; });
+    std::printf("  sold=%d left=%d (%d attempts on 1000 units)\n", sold.load(), stock.load(), expected);
+
+    std::printf("5) ABA: a plain CAS cannot see A -&gt; B -&gt; A, a stamped one can\n");
+    auto pack = [](std::uint32_t stamp, std::uint32_t val) {   // stamp + value in one 64-bit word
+        return (static_cast&lt;std::uint64_t&gt;(stamp) &lt;&lt; 32) | val;
+    };
+    std::atomic&lt;std::uint32_t&gt; plain('A');
+    std::atomic&lt;std::uint64_t&gt; stamped(pack(0, 'A'));
+    std::uint32_t seen = plain.load();                   // thread 1 reads "A" ...
+    std::uint64_t seen_s = stamped.load();               // ... and "A" with stamp 0
+    plain = 'B';                                         // thread 2: A -&gt; B -&gt; A
+    plain = 'A';
+    stamped = pack(1, 'B');
+    stamped = pack(2, 'A');                              // same value, but stamp 2
+    bool plain_ok = plain.compare_exchange_strong(seen, 'C');
+    bool stamped_ok = stamped.compare_exchange_strong(seen_s, pack(1, 'C'));
+    std::printf("  plain CAS(A -&gt; C) succeeded: %s\n", plain_ok ? "true" : "false");
+    std::printf("  stamped CAS(A,0 -&gt; C) succeeded: %s (stamp is now %u)\n",
+                stamped_ok ? "true" : "false", static_cast&lt;unsigned&gt;(stamped.load() &gt;&gt; 32));
+
+    std::printf("6) copy-on-write list: loop over a snapshot while adding\n");
+    CowList listeners({"email", "sms"});
+    for (const std::string&amp; l : *listeners.snapshot()) { // loops over a snapshot
+        if (l == "email") listeners.add("push");         // safe: the add makes a new copy
+    }
+    std::string names;
+    for (const std::string&amp; l : *listeners.snapshot()) names += (names.empty() ? "" : ", ") + l;
+    std::printf("  after loop: [%s]\n", names.c_str());
+
+    std::printf("7) sorted concurrent map: an order book\n");
+    OrderBook asks;                                      // price -&gt; quantity
+    asks.add(101, 5);
+    asks.add(99, 3);
+    asks.add(100, 7);
+    std::printf("  best ask=%d, asks &lt;= 100: %s\n", asks.best_ask(), asks.asks_up_to(100).c_str());
+
+    std::printf("8) code review: fixed-window rate limiter, limit 1000 per window\n");
+    BuggyLimiter buggy(1000, 60000);
+    std::atomic&lt;int&gt; ok_buggy(0);
+    race([&amp;](int) { if (buggy.allow("u1")) ++ok_buggy; });
+    FixedLimiter fixed(1000, 60000);
+    std::atomic&lt;int&gt; ok_fixed(0);
+    race([&amp;](int) { if (fixed.allow("u1")) ++ok_fixed; });
+    std::printf("  buggy allowed %d, fixed allowed %d\n", ok_buggy.load(), ok_fixed.load());
+    return 0;
+}</code></pre>
+  </div>
+</div>
+  <p>Output (the same in all three languages):</p>
+<pre class="terminal"><code>1) check-then-act on a thread-safe map is still a race
+  get then put lost updates: true
+  merge: 800000 / 800000
+2) computeIfAbsent builds a per-key value exactly once
+  sets built for 'asha': 1, followers: 8
+3) one hot counter, 8 threads x 100000 adds
+  lock 800000, atomic 800000, sharded 800000
+4) CAS loop: take stock only if enough is left (never below zero)
+  sold=1000 left=0 (800000 attempts on 1000 units)
+5) ABA: a plain CAS cannot see A -&gt; B -&gt; A, a stamped one can
+  plain CAS(A -&gt; C) succeeded: true
+  stamped CAS(A,0 -&gt; C) succeeded: false (stamp is now 2)
+6) copy-on-write list: loop over a snapshot while adding
+  after loop: [email, sms, push]
+7) sorted concurrent map: an order book
+  best ask=99, asks &lt;= 100: {99=3, 100=7}
+8) code review: fixed-window rate limiter, limit 1000 per window
+  buggy allowed 1001, fixed allowed 1000</code></pre>
+  <p>What this program does:</p>
+  <ul>
+    <li>Part 1 shows that safe single calls do not make a safe sequence of calls; <code>merge</code> fixes it.</li>
+    <li>Part 2 builds the follower set exactly once while 8 threads race for it.</li>
+    <li>Parts 3 and 4 count with a lock, an atomic and a sharded counter, and sell exactly 1,000 units with a CAS loop.</li>
+    <li>Part 5 shows ABA: the plain CAS is fooled, the stamped one is not.</li>
+    <li>Parts 6 and 7 are a copy-on-write list and a sorted order book.</li>
+    <li>Part 8 is the code-review drill: the buggy limiter allows 1,001 requests, the fixed one 1,000.</li>
+  </ul>

@@ -1,0 +1,1411 @@
+
+  <h2>Full code</h2>
+  <p>Complete and runnable. These are the same files as in <code>lld-code/lld-case-bookmyshow/</code>. Each program runs the whole story twice, once with each inventory (with a lock, then without). After each story, it races 100 threads for the same two seats, and 200 more threads for random overlapping pairs. All three languages print the same output and pass the same 48 checks.</p>
+  <div class="callout tip"><p><b>Read in this order</b> (the files are long; this is the 10-minute path):</p><ol><li><code>scenario</code> in the main file: the story from start to end. Run it and match the output to the seat picture at the top.</li><li><code>BookingService.start</code> and <code>pay</code>: the use cases in order.</li><li><code>PessimisticSeatInventory.hold</code> and <code>confirm</code>: hold all seats or none, under one lock per show. This is the heart.</li><li><code>OptimisticSeatInventory.hold</code>: the same job with compare-and-set, to compare.</li><li>Skip on first read: the data types at the top of the model file, and the pricing and payment classes.</li></ol></div>
+  <div class="callout note">
+    <p><b>Language words you will meet in this code</b></p>
+    <ul>
+      <li><b>Java:</b> <code>record Seat(String id, SeatType type)</code> is a small data class; Java writes its constructor, getters, <code>equals</code> and <code>toString</code> for you. A <code>sealed interface</code> lists exactly which types may implement it. <code>s instanceof Held h</code> checks the type and names it <code>h</code> in one step. <code>x -&gt; ...</code> is a <b>lambda</b>: a small function without a name. <code>synchronized (b) { ... }</code> lets one thread at a time into the block for object <code>b</code>. <code>ReentrantLock</code> is a lock you take with <code>lock()</code> and give back with <code>unlock()</code> in a <code>finally</code> block. <code>AtomicReference</code> holds one value that many threads can read and change safely with <code>compareAndSet</code>.</li>
+      <li><b>Go:</b> a <b>struct</b> holds data and methods are attached to it; there are no classes and no inheritance. A type satisfies an interface just by having its methods. Errors are normal return values (<code>b, err := svc.Start(...)</code>). <b>Embedding</b> (<code>baseInventory</code> inside a struct) reuses fields and methods without inheritance. A <b>goroutine</b> (<code>go func() {...}()</code>) is a very light thread. <code>defer</code> runs a line when the function ends (we use it to unlock). <code>atomic.Pointer</code> gives <code>Load</code>, <code>Store</code> and <code>CompareAndSwap</code>.</li>
+      <li><b>C++:</b> an interface is a class whose methods are <code>virtual ... = 0</code>. <code>std::shared_ptr</code> lets several places share one object and deletes it when the last one lets go; <code>std::unique_ptr</code> has a single owner. <code>Lock l(mu)</code> is a <code>std::lock_guard</code>: it locks now and unlocks at the closing brace, even if an exception is thrown. <code>std::atomic_compare_exchange_strong</code> is compare-and-set on a <code>shared_ptr</code>.</li>
+    </ul>
+  </div>
+
+  <h3>Part 1: the data and the rules</h3>
+  <p>The catalogue types, the seat state, the booking state machine, the error types and a clock that tests can move forward. Then pricing (with the demand decorator), payment and the notification listener.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p><b>Model.java</b> - catalogue records, the sealed seat state, the booking state machine, a manual clock.</p>
+<pre><code class="language-java">import java.time.Clock;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.List;
+
+// ---------- catalogue: mostly immutable data ----------
+enum SeatType { REGULAR, PREMIUM, RECLINER }
+
+record Movie(String id, String title, int minutes) {}
+
+record Seat(String id, SeatType type) {}                       // "A1", REGULAR
+
+record Screen(String id, String theatre, String city, List&lt;Seat&gt; seats) {}
+
+record Show(String id, Movie movie, Screen screen, LocalDateTime start) {}
+
+// ---------- booking lifecycle ----------
+enum BookingStatus { PENDING, CONFIRMED, CANCELLED, EXPIRED, FAILED }
+
+// The state of ONE seat for ONE show. Sealed: these three are the only possibilities.
+sealed interface SeatState permits Free, Held, Booked {}
+record Free() implements SeatState {}
+record Held(String holdId, String userId, Instant expiresAt) implements SeatState {}
+record Booked(String bookingId) implements SeatState {}
+
+// What the inventory hands back after a successful hold.
+record SeatHold(String id, String showId, String userId, List&lt;String&gt; seatIds, Instant expiresAt) {}
+
+final class Booking {
+    private final String id;
+    private final String userId;
+    private final Show show;
+    private final SeatHold hold;
+    private final long amount;
+    private BookingStatus status = BookingStatus.PENDING;   // guarded by "this"
+
+    Booking(String id, String userId, Show show, SeatHold hold, long amount) {
+        this.id = id; this.userId = userId; this.show = show; this.hold = hold; this.amount = amount;
+    }
+
+    String id() { return id; }
+    String userId() { return userId; }
+    Show show() { return show; }
+    SeatHold hold() { return hold; }
+    List&lt;String&gt; seatIds() { return hold.seatIds(); }
+    long amount() { return amount; }
+    synchronized BookingStatus status() { return status; }
+
+    // allowed moves of the little state machine; anything else is a bug in the caller
+    synchronized void moveTo(BookingStatus next) {
+        boolean ok = switch (status) {
+            case PENDING -&gt; next == BookingStatus.CONFIRMED || next == BookingStatus.EXPIRED || next == BookingStatus.FAILED;
+            case CONFIRMED -&gt; next == BookingStatus.CANCELLED;
+            default -&gt; false;
+        };
+        if (!ok) throw new IllegalStateException("booking " + id + ": " + status + " -&gt; " + next + " not allowed");
+        status = next;
+    }
+
+    @Override public String toString() { return id + " " + userId + " " + seatIds() + " Rs " + amount + " " + status(); }
+}
+
+// ---------- errors the caller can act on ----------
+class SeatUnavailableException extends RuntimeException {
+    SeatUnavailableException(String msg) { super(msg); }
+}
+
+class HoldExpiredException extends RuntimeException {
+    HoldExpiredException(String msg) { super(msg); }
+}
+
+// ---------- a clock tests can move forward (TTL holds need it) ----------
+final class ManualClock extends Clock {
+    private volatile Instant now;
+    ManualClock(Instant start) { this.now = start; }
+    void advanceSeconds(long s) { now = now.plusSeconds(s); }
+    @Override public Instant instant() { return now; }
+    @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+    @Override public Clock withZone(ZoneId zone) { return this; }
+}</code></pre>
+      <p><b>Strategies.java</b> - pricing (with a demand decorator), payment, and the notification observer.</p>
+<pre><code class="language-java">import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+
+// ---------- Strategy: price of one seat ----------
+interface PricingStrategy {
+    long price(Show show, Seat seat, double occupancy);
+}
+
+final class SeatTypePricing implements PricingStrategy {
+    private final Map&lt;SeatType, Long&gt; base;
+    SeatTypePricing(Map&lt;SeatType, Long&gt; base) { this.base = Map.copyOf(base); }
+    public long price(Show show, Seat seat, double occupancy) { return base.get(seat.type()); }
+}
+
+// Decorator over any pricing: add a surcharge once the show is filling up
+final class DemandPricing implements PricingStrategy {
+    private final PricingStrategy inner;
+    private final double threshold;
+    private final int surchargePercent;
+
+    DemandPricing(PricingStrategy inner, double threshold, int surchargePercent) {
+        this.inner = inner; this.threshold = threshold; this.surchargePercent = surchargePercent;
+    }
+
+    public long price(Show show, Seat seat, double occupancy) {
+        long p = inner.price(show, seat, occupancy);
+        return occupancy &gt;= threshold ? p + p * surchargePercent / 100 : p;
+    }
+}
+
+// ---------- Strategy: how the user pays (gateways are outside our system) ----------
+interface PaymentStrategy {
+    String name();
+    boolean pay(String bookingId, long amount);   // true = money captured
+}
+
+final class UpiPayment implements PaymentStrategy {
+    private final String vpa;
+    UpiPayment(String vpa) { this.vpa = vpa; }
+    public String name() { return "UPI " + vpa; }
+    public boolean pay(String bookingId, long amount) { return amount &gt; 0; }   // stand-in for the gateway call
+}
+
+final class CardPayment implements PaymentStrategy {
+    private final boolean declined;
+    CardPayment(boolean declined) { this.declined = declined; }
+    public String name() { return declined ? "card (will be declined)" : "card"; }
+    public boolean pay(String bookingId, long amount) { return !declined; }
+}
+
+// ---------- Observer: who wants to hear about bookings ----------
+interface BookingListener {
+    void onBookingChanged(Booking booking);
+}
+
+final class NotificationService implements BookingListener {
+    private final Set&lt;String&gt; sent = ConcurrentHashMap.newKeySet();
+    public void onBookingChanged(Booking b) { sent.add(b.id() + ":" + b.status()); }
+    boolean wasSent(String bookingId, BookingStatus status) { return sent.contains(bookingId + ":" + status); }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p><b>model.go</b> - catalogue structs, the seat state as one struct with a <code>Kind</code> field, the booking state machine, one error type with a kind, a manual clock. Enums use typed constants with <code>iota</code>, which counts 0, 1, 2.</p>
+<pre><code class="language-go">// model.go: catalogue data, the seat state, the booking state machine, errors and a test clock.
+// Go has no classes: a struct holds the data, methods hang off the struct,
+// and an interface is a list of methods that any type can satisfy.
+package main
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ---------- catalogue: mostly read-only data ----------
+type SeatType int
+
+const (
+	Regular SeatType = iota
+	Premium
+	Recliner
+)
+
+type Movie struct {
+	ID      string
+	Title   string
+	Minutes int
+}
+
+type Seat struct {
+	ID   string // "A1"
+	Type SeatType
+}
+
+type Screen struct {
+	ID, Theatre, City string
+	Seats             []Seat
+}
+
+type Show struct {
+	ID     string
+	Movie  Movie
+	Screen *Screen
+	Start  time.Time
+}
+
+// ---------- the state of ONE seat for ONE show ----------
+// Go has no sealed types, so we use one struct with a Kind field (a "tagged union"):
+// Kind says which of the other fields mean something.
+type Kind int
+
+const (
+	Free Kind = iota
+	Held
+	Booked
+)
+
+type SeatState struct {
+	Kind      Kind
+	HoldID    string    // Held only
+	UserID    string    // Held only
+	ExpiresAt time.Time // Held only
+	BookingID string    // Booked only
+}
+
+// What the inventory hands back after a successful hold.
+type SeatHold struct {
+	ID, ShowID, UserID string
+	SeatIDs            []string
+	ExpiresAt          time.Time
+}
+
+// ---------- booking lifecycle ----------
+type BookingStatus int
+
+const (
+	Pending BookingStatus = iota
+	Confirmed
+	Cancelled
+	Expired
+	Failed
+)
+
+func (s BookingStatus) String() string {
+	return [...]string{"PENDING", "CONFIRMED", "CANCELLED", "EXPIRED", "FAILED"}[s]
+}
+
+type Booking struct {
+	ID     string
+	UserID string
+	Show   *Show
+	Hold   *SeatHold
+	Amount int64
+
+	payMu  sync.Mutex // one payment / cancel attempt at a time
+	mu     sync.Mutex // guards status
+	status BookingStatus
+}
+
+func (b *Booking) SeatIDs() []string { return b.Hold.SeatIDs }
+
+func (b *Booking) Status() BookingStatus {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.status
+}
+
+// allowed moves of the little state machine; anything else is a bug in the caller
+func (b *Booking) MoveTo(next BookingStatus) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ok := false
+	switch b.status {
+	case Pending:
+		ok = next == Confirmed || next == Expired || next == Failed
+	case Confirmed:
+		ok = next == Cancelled
+	}
+	if !ok {
+		return newErr(ErrNotAllowed, fmt.Sprintf("booking %s: %s -&gt; %s not allowed", b.ID, b.status, next))
+	}
+	b.status = next
+	return nil
+}
+
+func (b *Booking) String() string {
+	return fmt.Sprintf("%s %s %s Rs %d %s", b.ID, b.UserID, listString(b.SeatIDs()), b.Amount, b.Status())
+}
+
+// listString prints a list the way Java does: [A1, A2]
+func listString(ids []string) string { return "[" + strings.Join(ids, ", ") + "]" }
+
+// ---------- errors the caller can act on ----------
+type ErrKind int
+
+const (
+	ErrSeatUnavailable ErrKind = iota // someone else has the seat
+	ErrHoldExpired                    // the 5 minutes are over
+	ErrBadInput                       // unknown seat, duplicate seat, empty request
+	ErrNotAllowed                     // the state machine says no
+)
+
+type BookingError struct {
+	Kind ErrKind
+	Msg  string
+}
+
+func (e *BookingError) Error() string { return e.Msg }
+
+func newErr(k ErrKind, msg string) error { return &amp;BookingError{Kind: k, Msg: msg} }
+
+// ---------- a clock tests can move forward (TTL holds need it) ----------
+type Clock interface {
+	Now() time.Time
+}
+
+type ManualClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func NewManualClock(start time.Time) *ManualClock { return &amp;ManualClock{now: start} }
+
+func (c *ManualClock) AdvanceSeconds(s int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(time.Duration(s) * time.Second)
+}
+
+func (c *ManualClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}</code></pre>
+      <p><b>strategies.go</b> - pricing (with a demand decorator), payment, and the notification observer.</p>
+<pre><code class="language-go">// strategies.go: pricing (with a demand decorator), payment, and the notification observer.
+package main
+
+import (
+	"fmt"
+	"sync"
+)
+
+// ---------- Strategy: price of one seat ----------
+type PricingStrategy interface {
+	Price(show *Show, seat Seat, occupancy float64) int64
+}
+
+type SeatTypePricing struct {
+	Base map[SeatType]int64
+}
+
+func (p SeatTypePricing) Price(show *Show, seat Seat, occupancy float64) int64 {
+	return p.Base[seat.Type]
+}
+
+// Decorator over any pricing: add a surcharge once the show is filling up
+type DemandPricing struct {
+	Inner            PricingStrategy
+	Threshold        float64
+	SurchargePercent int64
+}
+
+func (d DemandPricing) Price(show *Show, seat Seat, occupancy float64) int64 {
+	p := d.Inner.Price(show, seat, occupancy)
+	if occupancy &gt;= d.Threshold {
+		return p + p*d.SurchargePercent/100
+	}
+	return p
+}
+
+// ---------- Strategy: how the user pays (gateways are outside our system) ----------
+type PaymentStrategy interface {
+	Name() string
+	Pay(bookingID string, amount int64) bool // true = money captured
+}
+
+type UpiPayment struct{ VPA string }
+
+func (u UpiPayment) Name() string                            { return "UPI " + u.VPA }
+func (u UpiPayment) Pay(bookingID string, amount int64) bool { return amount &gt; 0 } // stand-in for the gateway call
+
+type CardPayment struct{ Declined bool }
+
+func (c CardPayment) Name() string {
+	if c.Declined {
+		return "card (will be declined)"
+	}
+	return "card"
+}
+func (c CardPayment) Pay(bookingID string, amount int64) bool { return !c.Declined }
+
+// ---------- Observer: who wants to hear about bookings ----------
+type BookingListener interface {
+	OnBookingChanged(b *Booking)
+}
+
+type NotificationService struct {
+	mu   sync.Mutex
+	sent map[string]bool
+}
+
+func NewNotificationService() *NotificationService {
+	return &amp;NotificationService{sent: map[string]bool{}}
+}
+
+func (n *NotificationService) OnBookingChanged(b *Booking) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.sent[fmt.Sprintf("%s:%s", b.ID, b.Status())] = true
+}
+
+func (n *NotificationService) WasSent(bookingID string, status BookingStatus) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.sent[fmt.Sprintf("%s:%s", bookingID, status)]
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p><b>model.h</b> - the lock type, catalogue structs, the seat state with a <code>Kind</code> field, the booking state machine, error types, a manual clock.</p>
+<pre><code class="language-cpp">// model.h: catalogue data, the seat state, the booking state machine, errors and a test clock.
+// An "interface" in C++ is a class with only pure virtual methods (= 0); a class that inherits it fills them in.
+#pragma once
+#include &lt;atomic&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;mutex&gt;   // std::lock_guard (MinGW has it even without std::mutex)
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+
+#ifdef HAVE_STD_MUTEX
+typedef std::mutex Mutex;
+#else
+// MinGW g++ 6.3 has no std::mutex. This do-nothing Mutex has the same lock()/unlock(),
+// so the same code compiles both ways and runs single-threaded here.
+struct Mutex { void lock() {} void unlock() {} };
+#endif
+typedef std::lock_guard&lt;Mutex&gt; Lock;   // locks in the constructor, unlocks when it goes out of scope
+
+// ---------- catalogue: mostly read-only data ----------
+enum class SeatType { REGULAR, PREMIUM, RECLINER };
+
+struct Movie { std::string id, title; int minutes; };
+struct Seat { std::string id; SeatType type; };           // "A1", REGULAR
+struct Screen { std::string id, theatre, city; std::vector&lt;Seat&gt; seats; };
+struct Show { std::string id; Movie movie; Screen screen; std::string start; };
+
+// ---------- the state of ONE seat for ONE show ----------
+// A "tagged union": kind says which of the other fields mean something.
+enum class Kind { FREE, HELD, BOOKED };
+struct SeatState {
+    Kind kind;
+    std::string holdId, userId;   // HELD only
+    long long expiresAt;          // HELD only (seconds)
+    std::string bookingId;        // BOOKED only
+};
+inline SeatState freeState() { return SeatState{Kind::FREE, "", "", 0, ""}; }
+inline SeatState heldState(const std::string&amp; hold, const std::string&amp; user, long long exp) {
+    return SeatState{Kind::HELD, hold, user, exp, ""};
+}
+inline SeatState bookedState(const std::string&amp; booking) { return SeatState{Kind::BOOKED, "", "", 0, booking}; }
+
+// What the inventory hands back after a successful hold.
+struct SeatHold { std::string id, showId, userId; std::vector&lt;std::string&gt; seatIds; long long expiresAt; };
+
+// prints a list the way Java does: [A1, A2]
+inline std::string listString(const std::vector&lt;std::string&gt;&amp; ids) {
+    std::string out = "[";
+    for (size_t i = 0; i &lt; ids.size(); i++) out += (i ? ", " : "") + ids[i];
+    return out + "]";
+}
+
+// ---------- booking lifecycle ----------
+enum class BookingStatus { PENDING, CONFIRMED, CANCELLED, EXPIRED, FAILED };
+inline std::string statusName(BookingStatus s) {
+    switch (s) {
+        case BookingStatus::PENDING: return "PENDING";
+        case BookingStatus::CONFIRMED: return "CONFIRMED";
+        case BookingStatus::CANCELLED: return "CANCELLED";
+        case BookingStatus::EXPIRED: return "EXPIRED";
+        default: return "FAILED";
+    }
+}
+
+// ---------- errors the caller can act on ----------
+struct SeatUnavailable : std::runtime_error { using std::runtime_error::runtime_error; };
+struct HoldExpired : std::runtime_error { using std::runtime_error::runtime_error; };
+struct NotAllowed : std::logic_error { using std::logic_error::logic_error; };   // the state machine says no
+// bad input (unknown seat, duplicate seat) uses the standard std::invalid_argument
+
+class Booking {
+public:
+    const std::string id, userId;
+    const Show* show;
+    const SeatHold hold;
+    const long long amount;
+    Mutex payMu;                  // one payment / cancel attempt at a time
+
+    Booking(std::string i, std::string u, const Show* s, SeatHold h, long long a)
+        : id(std::move(i)), userId(std::move(u)), show(s), hold(std::move(h)), amount(a) {}
+
+    const std::vector&lt;std::string&gt;&amp; seatIds() const { return hold.seatIds; }
+
+    BookingStatus status() { Lock l(mu_); return status_; }
+
+    // allowed moves of the little state machine; anything else is a bug in the caller
+    void moveTo(BookingStatus next) {
+        Lock l(mu_);
+        bool ok = false;
+        if (status_ == BookingStatus::PENDING)
+            ok = next == BookingStatus::CONFIRMED || next == BookingStatus::EXPIRED || next == BookingStatus::FAILED;
+        else if (status_ == BookingStatus::CONFIRMED)
+            ok = next == BookingStatus::CANCELLED;
+        if (!ok) throw NotAllowed("booking " + id + ": " + statusName(status_) + " -&gt; " + statusName(next) + " not allowed");
+        status_ = next;
+    }
+
+    std::string str() {
+        return id + " " + userId + " " + listString(seatIds()) + " Rs " + std::to_string(amount) + " " + statusName(status());
+    }
+
+private:
+    Mutex mu_;                    // guards status_
+    BookingStatus status_ = BookingStatus::PENDING;
+};
+
+// ---------- a clock tests can move forward (TTL holds need it) ----------
+struct Clock {
+    virtual ~Clock() {}
+    virtual long long now() const = 0;   // seconds
+};
+class ManualClock : public Clock {
+    std::atomic&lt;long long&gt; now_;
+public:
+    explicit ManualClock(long long start) : now_(start) {}
+    void advanceSeconds(long long s) { now_ += s; }
+    long long now() const override { return now_.load(); }
+};</code></pre>
+      <p><b>strategies.h</b> - pricing (with a demand decorator), payment, and the notification observer.</p>
+<pre><code class="language-cpp">// strategies.h: pricing (with a demand decorator), payment, and the notification observer.
+#pragma once
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;set&gt;
+#include &lt;string&gt;
+#include "model.h"
+
+// ---------- Strategy: price of one seat ----------
+struct PricingStrategy {
+    virtual ~PricingStrategy() {}
+    virtual long long price(const Show&amp; show, const Seat&amp; seat, double occupancy) const = 0;
+};
+
+class SeatTypePricing : public PricingStrategy {
+    std::map&lt;SeatType, long long&gt; base_;
+public:
+    explicit SeatTypePricing(std::map&lt;SeatType, long long&gt; base) : base_(std::move(base)) {}
+    long long price(const Show&amp;, const Seat&amp; seat, double) const override { return base_.at(seat.type); }
+};
+
+// Decorator over any pricing: add a surcharge once the show is filling up
+class DemandPricing : public PricingStrategy {
+    std::shared_ptr&lt;PricingStrategy&gt; inner_;
+    double threshold_;
+    long long surchargePercent_;
+public:
+    DemandPricing(std::shared_ptr&lt;PricingStrategy&gt; inner, double threshold, long long pct)
+        : inner_(std::move(inner)), threshold_(threshold), surchargePercent_(pct) {}
+    long long price(const Show&amp; show, const Seat&amp; seat, double occupancy) const override {
+        long long p = inner_-&gt;price(show, seat, occupancy);
+        return occupancy &gt;= threshold_ ? p + p * surchargePercent_ / 100 : p;
+    }
+};
+
+// ---------- Strategy: how the user pays (gateways are outside our system) ----------
+struct PaymentStrategy {
+    virtual ~PaymentStrategy() {}
+    virtual std::string name() const = 0;
+    virtual bool pay(const std::string&amp; bookingId, long long amount) = 0;   // true = money captured
+};
+
+class UpiPayment : public PaymentStrategy {
+    std::string vpa_;
+public:
+    explicit UpiPayment(std::string vpa) : vpa_(std::move(vpa)) {}
+    std::string name() const override { return "UPI " + vpa_; }
+    bool pay(const std::string&amp;, long long amount) override { return amount &gt; 0; }   // stand-in for the gateway call
+};
+
+class CardPayment : public PaymentStrategy {
+    bool declined_;
+public:
+    explicit CardPayment(bool declined) : declined_(declined) {}
+    std::string name() const override { return declined_ ? "card (will be declined)" : "card"; }
+    bool pay(const std::string&amp;, long long) override { return !declined_; }
+};
+
+// ---------- Observer: who wants to hear about bookings ----------
+struct BookingListener {
+    virtual ~BookingListener() {}
+    virtual void onBookingChanged(Booking&amp; booking) = 0;
+};
+
+class NotificationService : public BookingListener {
+    Mutex mu_;
+    std::set&lt;std::string&gt; sent_;
+public:
+    void onBookingChanged(Booking&amp; b) override { Lock l(mu_); sent_.insert(b.id + ":" + statusName(b.status())); }
+    bool wasSent(const std::string&amp; bookingId, BookingStatus s) {
+        Lock l(mu_);
+        return sent_.count(bookingId + ":" + statusName(s)) &gt; 0;
+    }
+};</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li><b>Seat state</b> is Free, Held (with hold id, user and end time) or Booked (with booking id). It is stored per show, never on the seat itself.</li>
+    <li><b>Booking.moveTo</b> is the state machine from the tiny order example: PENDING can go to CONFIRMED, EXPIRED or FAILED; CONFIRMED can only go to CANCELLED.</li>
+    <li><b>ManualClock</b> lets the demo say "6 minutes later" in one line, so the hold can run out without waiting.</li>
+    <li><b>DemandPricing</b> wraps another pricing and adds a percentage once the show is at least half full.</li>
+  </ul>
+
+  <h3>Part 2: the seat inventory, two ways</h3>
+  <p>The heart of the design. Both versions follow the same interface and pass the same checks.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p><b>Inventory.java</b> - the <code>SeatInventory</code> interface with the pessimistic and optimistic versions.</p>
+<pre><code class="language-java">import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
+
+// The one interface the booking service depends on. Two interchangeable implementations below.
+interface SeatInventory {
+    String name();
+    void register(Show show);
+    SeatHold hold(Show show, List&lt;String&gt; seatIds, String userId);   // all or nothing
+    void confirm(SeatHold hold, String bookingId);                    // held -&gt; booked
+    void release(SeatHold hold);                                      // held -&gt; free (payment failed, user left)
+    void cancel(Show show, List&lt;String&gt; seatIds, String bookingId);   // booked -&gt; free
+    Set&lt;String&gt; available(Show show);
+    double occupancy(Show show);
+}
+
+abstract class BaseInventory implements SeatInventory {
+    protected final Clock clock;
+    protected final Duration ttl;
+    private final AtomicLong holdSeq = new AtomicLong();
+
+    BaseInventory(Clock clock, Duration ttl) { this.clock = clock; this.ttl = ttl; }
+
+    protected String nextHoldId() { return "H" + holdSeq.incrementAndGet(); }
+
+    // a hold whose time is up counts as free: no background sweeper is needed for correctness
+    protected boolean isFreeNow(SeatState s, Instant now) {
+        return s instanceof Free || (s instanceof Held h &amp;&amp; !now.isBefore(h.expiresAt()));
+    }
+
+    protected static List&lt;String&gt; sorted(List&lt;String&gt; ids) {
+        if (ids.isEmpty()) throw new IllegalArgumentException("choose at least one seat");
+        List&lt;String&gt; out = new ArrayList&lt;&gt;(new TreeSet&lt;&gt;(ids));   // dedupe + fixed order
+        if (out.size() != ids.size()) throw new IllegalArgumentException("duplicate seat in request");
+        return out;
+    }
+}
+
+// ---------- PESSIMISTIC: one lock per show; check every seat and write every seat inside it ----------
+final class PessimisticSeatInventory extends BaseInventory {
+    private static final class ShowSeats {
+        final ReentrantLock lock = new ReentrantLock();
+        final Map&lt;String, SeatState&gt; state = new HashMap&lt;&gt;();      // guarded by lock
+    }
+    private final ConcurrentHashMap&lt;String, ShowSeats&gt; shows = new ConcurrentHashMap&lt;&gt;();
+
+    PessimisticSeatInventory(Clock clock, Duration ttl) { super(clock, ttl); }
+    public String name() { return "pessimistic (lock per show)"; }
+
+    public void register(Show show) {
+        ShowSeats s = new ShowSeats();
+        for (Seat seat : show.screen().seats()) s.state.put(seat.id(), new Free());
+        shows.putIfAbsent(show.id(), s);
+    }
+
+    private ShowSeats of(String showId) {
+        ShowSeats s = shows.get(showId);
+        if (s == null) throw new IllegalArgumentException("unknown show " + showId);
+        return s;
+    }
+
+    public SeatHold hold(Show show, List&lt;String&gt; seatIds, String userId) {
+        List&lt;String&gt; ids = sorted(seatIds);
+        ShowSeats s = of(show.id());
+        s.lock.lock();
+        try {
+            Instant now = clock.instant();
+            for (String id : ids) {                                  // 1. check all
+                SeatState st = s.state.get(id);
+                if (st == null) throw new IllegalArgumentException("no seat " + id);
+                if (!isFreeNow(st, now)) throw new SeatUnavailableException("seat " + id + " is not available");
+            }
+            SeatHold hold = new SeatHold(nextHoldId(), show.id(), userId, ids, now.plus(ttl));
+            for (String id : ids)                                    // 2. write all, same critical section
+                s.state.put(id, new Held(hold.id(), userId, hold.expiresAt()));
+            return hold;
+        } finally {
+            s.lock.unlock();
+        }
+    }
+
+    public void confirm(SeatHold hold, String bookingId) {
+        ShowSeats s = of(hold.showId());
+        s.lock.lock();
+        try {
+            Instant now = clock.instant();
+            for (String id : hold.seatIds())
+                if (!(s.state.get(id) instanceof Held h) || !h.holdId().equals(hold.id()) || !now.isBefore(h.expiresAt()))
+                    throw new HoldExpiredException("hold " + hold.id() + " expired or lost");
+            for (String id : hold.seatIds()) s.state.put(id, new Booked(bookingId));
+        } finally {
+            s.lock.unlock();
+        }
+    }
+
+    public void release(SeatHold hold) {
+        ShowSeats s = of(hold.showId());
+        s.lock.lock();
+        try {
+            for (String id : hold.seatIds())
+                if (s.state.get(id) instanceof Held h &amp;&amp; h.holdId().equals(hold.id())) s.state.put(id, new Free());
+        } finally {
+            s.lock.unlock();
+        }
+    }
+
+    public void cancel(Show show, List&lt;String&gt; seatIds, String bookingId) {
+        ShowSeats s = of(show.id());
+        s.lock.lock();
+        try {
+            for (String id : seatIds)
+                if (s.state.get(id) instanceof Booked b &amp;&amp; b.bookingId().equals(bookingId)) s.state.put(id, new Free());
+        } finally {
+            s.lock.unlock();
+        }
+    }
+
+    public Set&lt;String&gt; available(Show show) {
+        ShowSeats s = of(show.id());
+        s.lock.lock();
+        try {
+            Instant now = clock.instant();
+            Set&lt;String&gt; out = new TreeSet&lt;&gt;();
+            s.state.forEach((id, st) -&gt; { if (isFreeNow(st, now)) out.add(id); });
+            return out;
+        } finally {
+            s.lock.unlock();
+        }
+    }
+
+    public double occupancy(Show show) {
+        return 1.0 - (double) available(show).size() / show.screen().seats().size();
+    }
+}
+
+// ---------- OPTIMISTIC: no lock; each seat is an AtomicReference changed with compare-and-set ----------
+final class OptimisticSeatInventory extends BaseInventory {
+    private final ConcurrentHashMap&lt;String, Map&lt;String, AtomicReference&lt;SeatState&gt;&gt;&gt; shows = new ConcurrentHashMap&lt;&gt;();
+
+    OptimisticSeatInventory(Clock clock, Duration ttl) { super(clock, ttl); }
+    public String name() { return "optimistic (CAS per seat)"; }
+
+    public void register(Show show) {
+        Map&lt;String, AtomicReference&lt;SeatState&gt;&gt; m = new HashMap&lt;&gt;();
+        for (Seat seat : show.screen().seats()) m.put(seat.id(), new AtomicReference&lt;&gt;(new Free()));
+        shows.putIfAbsent(show.id(), Map.copyOf(m));                  // the map itself never changes
+    }
+
+    private AtomicReference&lt;SeatState&gt; ref(String showId, String seatId) {
+        Map&lt;String, AtomicReference&lt;SeatState&gt;&gt; m = shows.get(showId);
+        if (m == null) throw new IllegalArgumentException("unknown show " + showId);
+        AtomicReference&lt;SeatState&gt; r = m.get(seatId);
+        if (r == null) throw new IllegalArgumentException("no seat " + seatId);
+        return r;
+    }
+
+    public SeatHold hold(Show show, List&lt;String&gt; seatIds, String userId) {
+        List&lt;String&gt; ids = sorted(seatIds);
+        Instant now = clock.instant();
+        SeatHold hold = new SeatHold(nextHoldId(), show.id(), userId, ids, now.plus(ttl));
+        Held mine = new Held(hold.id(), userId, hold.expiresAt());
+        List&lt;AtomicReference&lt;SeatState&gt;&gt; refs = new ArrayList&lt;&gt;();
+        for (String id : ids) refs.add(ref(show.id(), id));          // unknown seat? fail before taking any seat
+        List&lt;AtomicReference&lt;SeatState&gt;&gt; taken = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; ids.size(); i++) {
+            String id = ids.get(i);
+            AtomicReference&lt;SeatState&gt; r = refs.get(i);
+            SeatState seen = r.get();
+            // read, check, then write only if nobody changed it in between
+            if (!isFreeNow(seen, now) || !r.compareAndSet(seen, mine)) {
+                for (AtomicReference&lt;SeatState&gt; t : taken) t.compareAndSet(mine, new Free());   // roll back
+                throw new SeatUnavailableException("seat " + id + " is not available");
+            }
+            taken.add(r);
+        }
+        return hold;
+    }
+
+    public void confirm(SeatHold hold, String bookingId) {
+        Instant now = clock.instant();
+        if (!now.isBefore(hold.expiresAt())) throw new HoldExpiredException("hold " + hold.id() + " expired");
+        Booked booked = new Booked(bookingId);
+        List&lt;AtomicReference&lt;SeatState&gt;&gt; done = new ArrayList&lt;&gt;();
+        for (String id : hold.seatIds()) {
+            AtomicReference&lt;SeatState&gt; r = ref(hold.showId(), id);
+            SeatState seen = r.get();
+            if (!(seen instanceof Held h) || !h.holdId().equals(hold.id()) || !r.compareAndSet(seen, booked)) {
+                for (AtomicReference&lt;SeatState&gt; d : done) d.compareAndSet(booked, new Free());
+                throw new HoldExpiredException("hold " + hold.id() + " expired or lost");
+            }
+            done.add(r);
+        }
+    }
+
+    public void release(SeatHold hold) {
+        for (String id : hold.seatIds()) {
+            AtomicReference&lt;SeatState&gt; r = ref(hold.showId(), id);
+            SeatState seen = r.get();
+            if (seen instanceof Held h &amp;&amp; h.holdId().equals(hold.id())) r.compareAndSet(seen, new Free());
+        }
+    }
+
+    public void cancel(Show show, List&lt;String&gt; seatIds, String bookingId) {
+        for (String id : seatIds) {
+            AtomicReference&lt;SeatState&gt; r = ref(show.id(), id);
+            SeatState seen = r.get();
+            if (seen instanceof Booked b &amp;&amp; b.bookingId().equals(bookingId)) r.compareAndSet(seen, new Free());
+        }
+    }
+
+    public Set&lt;String&gt; available(Show show) {
+        Instant now = clock.instant();
+        Set&lt;String&gt; out = new TreeSet&lt;&gt;();
+        shows.get(show.id()).forEach((id, r) -&gt; { if (isFreeNow(r.get(), now)) out.add(id); });
+        return out;
+    }
+
+    public double occupancy(Show show) {
+        return 1.0 - (double) available(show).size() / show.screen().seats().size();
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p><b>inventory.go</b> - the same interface. The pessimistic version keeps a <code>sync.Mutex</code> per show; the optimistic version keeps an <code>atomic.Pointer</code> per seat.</p>
+<pre><code class="language-go">// inventory.go: the SeatInventory interface with a pessimistic and an optimistic implementation.
+package main
+
+import (
+	"fmt"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// The one interface the booking service depends on. Two interchangeable implementations below.
+type SeatInventory interface {
+	Name() string
+	Register(show *Show)
+	Hold(show *Show, seatIDs []string, userID string) (*SeatHold, error) // all or nothing
+	Confirm(hold *SeatHold, bookingID string) error                      // held -&gt; booked
+	Release(hold *SeatHold)                                              // held -&gt; free (payment failed, user left)
+	Cancel(show *Show, seatIDs []string, bookingID string)               // booked -&gt; free
+	Available(show *Show) []string                                       // sorted seat ids
+	Occupancy(show *Show) float64
+}
+
+// shared parts; each inventory "embeds" this struct (Go's way to reuse code without inheritance)
+type baseInventory struct {
+	clock   Clock
+	ttl     time.Duration
+	holdSeq atomic.Int64
+}
+
+func (b *baseInventory) nextHoldID() string { return fmt.Sprintf("H%d", b.holdSeq.Add(1)) }
+
+// a hold whose time is up counts as free: no background sweeper is needed for correctness
+func isFreeNow(s *SeatState, now time.Time) bool {
+	return s.Kind == Free || (s.Kind == Held &amp;&amp; !now.Before(s.ExpiresAt))
+}
+
+func sortedIDs(ids []string) ([]string, error) {
+	if len(ids) == 0 {
+		return nil, newErr(ErrBadInput, "choose at least one seat")
+	}
+	out := append([]string(nil), ids...)
+	sort.Strings(out) // fixed order
+	for i := 1; i &lt; len(out); i++ {
+		if out[i] == out[i-1] {
+			return nil, newErr(ErrBadInput, "duplicate seat in request")
+		}
+	}
+	return out, nil
+}
+
+func occupancyOf(inv SeatInventory, show *Show) float64 {
+	return 1.0 - float64(len(inv.Available(show)))/float64(len(show.Screen.Seats))
+}
+
+// ---------- PESSIMISTIC: one lock per show; check every seat and write every seat inside it ----------
+type showSeats struct {
+	mu    sync.Mutex
+	state map[string]SeatState // guarded by mu
+}
+
+type PessimisticSeatInventory struct {
+	baseInventory
+	mu    sync.RWMutex // guards the shows map itself
+	shows map[string]*showSeats
+}
+
+func NewPessimisticSeatInventory(clock Clock, ttl time.Duration) *PessimisticSeatInventory {
+	return &amp;PessimisticSeatInventory{baseInventory: baseInventory{clock: clock, ttl: ttl}, shows: map[string]*showSeats{}}
+}
+
+func (p *PessimisticSeatInventory) Name() string { return "pessimistic (lock per show)" }
+
+func (p *PessimisticSeatInventory) Register(show *Show) {
+	s := &amp;showSeats{state: map[string]SeatState{}}
+	for _, seat := range show.Screen.Seats {
+		s.state[seat.ID] = SeatState{Kind: Free}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, ok := p.shows[show.ID]; !ok {
+		p.shows[show.ID] = s
+	}
+}
+
+func (p *PessimisticSeatInventory) of(showID string) *showSeats {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.shows[showID]
+}
+
+func (p *PessimisticSeatInventory) Hold(show *Show, seatIDs []string, userID string) (*SeatHold, error) {
+	ids, err := sortedIDs(seatIDs)
+	if err != nil {
+		return nil, err
+	}
+	s := p.of(show.ID)
+	if s == nil {
+		return nil, newErr(ErrBadInput, "unknown show "+show.ID)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := p.clock.Now()
+	for _, id := range ids { // 1. check all
+		st, ok := s.state[id]
+		if !ok {
+			return nil, newErr(ErrBadInput, "no seat "+id)
+		}
+		if !isFreeNow(&amp;st, now) {
+			return nil, newErr(ErrSeatUnavailable, "seat "+id+" is not available")
+		}
+	}
+	hold := &amp;SeatHold{ID: p.nextHoldID(), ShowID: show.ID, UserID: userID, SeatIDs: ids, ExpiresAt: now.Add(p.ttl)}
+	for _, id := range ids { // 2. write all, same critical section
+		s.state[id] = SeatState{Kind: Held, HoldID: hold.ID, UserID: userID, ExpiresAt: hold.ExpiresAt}
+	}
+	return hold, nil
+}
+
+func (p *PessimisticSeatInventory) Confirm(hold *SeatHold, bookingID string) error {
+	s := p.of(hold.ShowID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := p.clock.Now()
+	for _, id := range hold.SeatIDs {
+		st := s.state[id]
+		if st.Kind != Held || st.HoldID != hold.ID || !now.Before(st.ExpiresAt) {
+			return newErr(ErrHoldExpired, "hold "+hold.ID+" expired or lost")
+		}
+	}
+	for _, id := range hold.SeatIDs {
+		s.state[id] = SeatState{Kind: Booked, BookingID: bookingID}
+	}
+	return nil
+}
+
+func (p *PessimisticSeatInventory) Release(hold *SeatHold) {
+	s := p.of(hold.ShowID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, id := range hold.SeatIDs {
+		if st := s.state[id]; st.Kind == Held &amp;&amp; st.HoldID == hold.ID {
+			s.state[id] = SeatState{Kind: Free}
+		}
+	}
+}
+
+func (p *PessimisticSeatInventory) Cancel(show *Show, seatIDs []string, bookingID string) {
+	s := p.of(show.ID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, id := range seatIDs {
+		if st := s.state[id]; st.Kind == Booked &amp;&amp; st.BookingID == bookingID {
+			s.state[id] = SeatState{Kind: Free}
+		}
+	}
+}
+
+func (p *PessimisticSeatInventory) Available(show *Show) []string {
+	s := p.of(show.ID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := p.clock.Now()
+	out := []string{}
+	for id, st := range s.state {
+		if isFreeNow(&amp;st, now) {
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (p *PessimisticSeatInventory) Occupancy(show *Show) float64 { return occupancyOf(p, show) }
+
+// ---------- OPTIMISTIC: no lock; each seat is an atomic pointer changed with compare-and-swap ----------
+type OptimisticSeatInventory struct {
+	baseInventory
+	mu    sync.RWMutex                                     // guards the shows map itself
+	shows map[string]map[string]*atomic.Pointer[SeatState] // inner maps never change after Register
+}
+
+func NewOptimisticSeatInventory(clock Clock, ttl time.Duration) *OptimisticSeatInventory {
+	return &amp;OptimisticSeatInventory{baseInventory: baseInventory{clock: clock, ttl: ttl},
+		shows: map[string]map[string]*atomic.Pointer[SeatState]{}}
+}
+
+func (o *OptimisticSeatInventory) Name() string { return "optimistic (CAS per seat)" }
+
+func (o *OptimisticSeatInventory) Register(show *Show) {
+	m := map[string]*atomic.Pointer[SeatState]{}
+	for _, seat := range show.Screen.Seats {
+		r := &amp;atomic.Pointer[SeatState]{}
+		r.Store(&amp;SeatState{Kind: Free})
+		m[seat.ID] = r
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if _, ok := o.shows[show.ID]; !ok {
+		o.shows[show.ID] = m
+	}
+}
+
+func (o *OptimisticSeatInventory) seats(showID string) map[string]*atomic.Pointer[SeatState] {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.shows[showID]
+}
+
+func (o *OptimisticSeatInventory) ref(showID, seatID string) (*atomic.Pointer[SeatState], error) {
+	m := o.seats(showID)
+	if m == nil {
+		return nil, newErr(ErrBadInput, "unknown show "+showID)
+	}
+	r, ok := m[seatID]
+	if !ok {
+		return nil, newErr(ErrBadInput, "no seat "+seatID)
+	}
+	return r, nil
+}
+
+func (o *OptimisticSeatInventory) Hold(show *Show, seatIDs []string, userID string) (*SeatHold, error) {
+	ids, err := sortedIDs(seatIDs)
+	if err != nil {
+		return nil, err
+	}
+	now := o.clock.Now()
+	refs := []*atomic.Pointer[SeatState]{}
+	for _, id := range ids { // unknown seat? fail before taking any seat
+		r, err := o.ref(show.ID, id)
+		if err != nil {
+			return nil, err
+		}
+		refs = append(refs, r)
+	}
+	hold := &amp;SeatHold{ID: o.nextHoldID(), ShowID: show.ID, UserID: userID, SeatIDs: ids, ExpiresAt: now.Add(o.ttl)}
+	mine := &amp;SeatState{Kind: Held, HoldID: hold.ID, UserID: userID, ExpiresAt: hold.ExpiresAt}
+	taken := []*atomic.Pointer[SeatState]{}
+	for i, id := range ids {
+		r := refs[i]
+		seen := r.Load()
+		// read, check, then write only if nobody changed it in between
+		if !isFreeNow(seen, now) || !r.CompareAndSwap(seen, mine) {
+			for _, t := range taken { // roll back the seats we already took
+				t.CompareAndSwap(mine, &amp;SeatState{Kind: Free})
+			}
+			return nil, newErr(ErrSeatUnavailable, "seat "+id+" is not available")
+		}
+		taken = append(taken, r)
+	}
+	return hold, nil
+}
+
+func (o *OptimisticSeatInventory) Confirm(hold *SeatHold, bookingID string) error {
+	now := o.clock.Now()
+	if !now.Before(hold.ExpiresAt) {
+		return newErr(ErrHoldExpired, "hold "+hold.ID+" expired")
+	}
+	booked := &amp;SeatState{Kind: Booked, BookingID: bookingID}
+	done := []*atomic.Pointer[SeatState]{}
+	for _, id := range hold.SeatIDs {
+		r, _ := o.ref(hold.ShowID, id)
+		seen := r.Load()
+		if seen.Kind != Held || seen.HoldID != hold.ID || !r.CompareAndSwap(seen, booked) {
+			for _, d := range done {
+				d.CompareAndSwap(booked, &amp;SeatState{Kind: Free})
+			}
+			return newErr(ErrHoldExpired, "hold "+hold.ID+" expired or lost")
+		}
+		done = append(done, r)
+	}
+	return nil
+}
+
+func (o *OptimisticSeatInventory) Release(hold *SeatHold) {
+	for _, id := range hold.SeatIDs {
+		r, _ := o.ref(hold.ShowID, id)
+		if seen := r.Load(); seen.Kind == Held &amp;&amp; seen.HoldID == hold.ID {
+			r.CompareAndSwap(seen, &amp;SeatState{Kind: Free})
+		}
+	}
+}
+
+func (o *OptimisticSeatInventory) Cancel(show *Show, seatIDs []string, bookingID string) {
+	for _, id := range seatIDs {
+		r, _ := o.ref(show.ID, id)
+		if seen := r.Load(); seen.Kind == Booked &amp;&amp; seen.BookingID == bookingID {
+			r.CompareAndSwap(seen, &amp;SeatState{Kind: Free})
+		}
+	}
+}
+
+func (o *OptimisticSeatInventory) Available(show *Show) []string {
+	now := o.clock.Now()
+	out := []string{}
+	for id, r := range o.seats(show.ID) {
+		if isFreeNow(r.Load(), now) {
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (o *OptimisticSeatInventory) Occupancy(show *Show) float64 { return occupancyOf(o, show) }</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p><b>inventory.h</b> - the same interface. The pessimistic version keeps a mutex per show; the optimistic version keeps a <code>shared_ptr</code> per seat and changes it with the standard atomic functions.</p>
+<pre><code class="language-cpp">// inventory.h: the SeatInventory interface with a pessimistic and an optimistic implementation.
+#pragma once
+#include &lt;algorithm&gt;
+#include &lt;atomic&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+#include "model.h"
+
+// The one interface the booking service depends on. Two interchangeable implementations below.
+struct SeatInventory {
+    virtual ~SeatInventory() {}
+    virtual std::string name() const = 0;
+    virtual void registerShow(const Show&amp; show) = 0;
+    virtual SeatHold hold(const Show&amp; show, const std::vector&lt;std::string&gt;&amp; seatIds, const std::string&amp; userId) = 0;  // all or nothing
+    virtual void confirm(const SeatHold&amp; hold, const std::string&amp; bookingId) = 0;   // held -&gt; booked
+    virtual void release(const SeatHold&amp; hold) = 0;                                 // held -&gt; free
+    virtual void cancel(const Show&amp; show, const std::vector&lt;std::string&gt;&amp; seatIds, const std::string&amp; bookingId) = 0;  // booked -&gt; free
+    virtual std::vector&lt;std::string&gt; available(const Show&amp; show) = 0;               // sorted seat ids
+    double occupancy(const Show&amp; show) {
+        return 1.0 - (double)available(show).size() / show.screen.seats.size();
+    }
+};
+
+class BaseInventory : public SeatInventory {
+protected:
+    const Clock&amp; clock_;
+    const long long ttl_;              // seconds
+    std::atomic&lt;long long&gt; holdSeq_;
+
+    BaseInventory(const Clock&amp; clock, long long ttlSeconds) : clock_(clock), ttl_(ttlSeconds), holdSeq_(0) {}
+    std::string nextHoldId() { return "H" + std::to_string(++holdSeq_); }
+
+    // a hold whose time is up counts as free: no background sweeper is needed for correctness
+    static bool isFreeNow(const SeatState&amp; s, long long now) {
+        return s.kind == Kind::FREE || (s.kind == Kind::HELD &amp;&amp; now &gt;= s.expiresAt);
+    }
+
+    static std::vector&lt;std::string&gt; sorted(std::vector&lt;std::string&gt; ids) {
+        if (ids.empty()) throw std::invalid_argument("choose at least one seat");
+        std::sort(ids.begin(), ids.end());                                   // fixed order
+        if (std::adjacent_find(ids.begin(), ids.end()) != ids.end()) throw std::invalid_argument("duplicate seat in request");
+        return ids;
+    }
+};
+
+// ---------- PESSIMISTIC: one lock per show; check every seat and write every seat inside it ----------
+class PessimisticSeatInventory : public BaseInventory {
+    struct ShowSeats {
+        Mutex mu;
+        std::map&lt;std::string, SeatState&gt; state;    // guarded by mu
+    };
+    Mutex mapMu_;                                  // guards the shows_ map itself
+    std::map&lt;std::string, std::unique_ptr&lt;ShowSeats&gt;&gt; shows_;
+
+    ShowSeats&amp; of(const std::string&amp; showId) {
+        Lock l(mapMu_);
+        auto it = shows_.find(showId);
+        if (it == shows_.end()) throw std::invalid_argument("unknown show " + showId);
+        return *it-&gt;second;
+    }
+
+public:
+    PessimisticSeatInventory(const Clock&amp; clock, long long ttl) : BaseInventory(clock, ttl) {}
+    std::string name() const override { return "pessimistic (lock per show)"; }
+
+    void registerShow(const Show&amp; show) override {
+        std::unique_ptr&lt;ShowSeats&gt; s(new ShowSeats());
+        for (const Seat&amp; seat : show.screen.seats) s-&gt;state[seat.id] = freeState();
+        Lock l(mapMu_);
+        if (!shows_.count(show.id)) shows_[show.id] = std::move(s);
+    }
+
+    SeatHold hold(const Show&amp; show, const std::vector&lt;std::string&gt;&amp; seatIds, const std::string&amp; userId) override {
+        std::vector&lt;std::string&gt; ids = sorted(seatIds);
+        ShowSeats&amp; s = of(show.id);
+        Lock l(s.mu);
+        long long now = clock_.now();
+        for (const std::string&amp; id : ids) {                                  // 1. check all
+            auto it = s.state.find(id);
+            if (it == s.state.end()) throw std::invalid_argument("no seat " + id);
+            if (!isFreeNow(it-&gt;second, now)) throw SeatUnavailable("seat " + id + " is not available");
+        }
+        SeatHold hold{nextHoldId(), show.id, userId, ids, now + ttl_};
+        for (const std::string&amp; id : ids)                                    // 2. write all, same critical section
+            s.state[id] = heldState(hold.id, userId, hold.expiresAt);
+        return hold;
+    }
+
+    void confirm(const SeatHold&amp; hold, const std::string&amp; bookingId) override {
+        ShowSeats&amp; s = of(hold.showId);
+        Lock l(s.mu);
+        long long now = clock_.now();
+        for (const std::string&amp; id : hold.seatIds) {
+            const SeatState&amp; st = s.state[id];
+            if (st.kind != Kind::HELD || st.holdId != hold.id || now &gt;= st.expiresAt)
+                throw HoldExpired("hold " + hold.id + " expired or lost");
+        }
+        for (const std::string&amp; id : hold.seatIds) s.state[id] = bookedState(bookingId);
+    }
+
+    void release(const SeatHold&amp; hold) override {
+        ShowSeats&amp; s = of(hold.showId);
+        Lock l(s.mu);
+        for (const std::string&amp; id : hold.seatIds)
+            if (s.state[id].kind == Kind::HELD &amp;&amp; s.state[id].holdId == hold.id) s.state[id] = freeState();
+    }
+
+    void cancel(const Show&amp; show, const std::vector&lt;std::string&gt;&amp; seatIds, const std::string&amp; bookingId) override {
+        ShowSeats&amp; s = of(show.id);
+        Lock l(s.mu);
+        for (const std::string&amp; id : seatIds)
+            if (s.state[id].kind == Kind::BOOKED &amp;&amp; s.state[id].bookingId == bookingId) s.state[id] = freeState();
+    }
+
+    std::vector&lt;std::string&gt; available(const Show&amp; show) override {
+        ShowSeats&amp; s = of(show.id);
+        Lock l(s.mu);
+        long long now = clock_.now();
+        std::vector&lt;std::string&gt; out;
+        for (auto&amp; kv : s.state) if (isFreeNow(kv.second, now)) out.push_back(kv.first);   // std::map keeps keys sorted
+        return out;
+    }
+};
+
+// ---------- OPTIMISTIC: no lock; each seat is an atomic pointer changed with compare-and-swap ----------
+// std::atomic_load / std::atomic_compare_exchange_strong on a shared_ptr are standard since C++11.
+class OptimisticSeatInventory : public BaseInventory {
+    typedef std::shared_ptr&lt;const SeatState&gt; Ptr;
+    struct Cell { Ptr p; };                       // read and write p only with the atomic_* functions
+    Mutex mapMu_;                                 // guards the shows_ map itself
+    std::map&lt;std::string, std::map&lt;std::string, Cell&gt;&gt; shows_;   // inner maps never change after registerShow
+
+    static Ptr make(const SeatState&amp; s) { return std::make_shared&lt;const SeatState&gt;(s); }
+
+    std::map&lt;std::string, Cell&gt;&amp; seats(const std::string&amp; showId) {
+        Lock l(mapMu_);
+        auto it = shows_.find(showId);
+        if (it == shows_.end()) throw std::invalid_argument("unknown show " + showId);
+        return it-&gt;second;
+    }
+    Cell&amp; ref(const std::string&amp; showId, const std::string&amp; seatId) {
+        std::map&lt;std::string, Cell&gt;&amp; m = seats(showId);
+        auto it = m.find(seatId);
+        if (it == m.end()) throw std::invalid_argument("no seat " + seatId);
+        return it-&gt;second;
+    }
+    // write "next" only if the cell still holds "expected" (compare by pointer)
+    static bool cas(Cell&amp; c, Ptr expected, Ptr next) {
+        return std::atomic_compare_exchange_strong(&amp;c.p, &amp;expected, next);
+    }
+
+public:
+    OptimisticSeatInventory(const Clock&amp; clock, long long ttl) : BaseInventory(clock, ttl) {}
+    std::string name() const override { return "optimistic (CAS per seat)"; }
+
+    void registerShow(const Show&amp; show) override {
+        std::map&lt;std::string, Cell&gt; m;
+        for (const Seat&amp; seat : show.screen.seats) m[seat.id].p = make(freeState());
+        Lock l(mapMu_);
+        if (!shows_.count(show.id)) shows_[show.id] = std::move(m);
+    }
+
+    SeatHold hold(const Show&amp; show, const std::vector&lt;std::string&gt;&amp; seatIds, const std::string&amp; userId) override {
+        std::vector&lt;std::string&gt; ids = sorted(seatIds);
+        long long now = clock_.now();
+        std::vector&lt;Cell*&gt; refs;
+        for (const std::string&amp; id : ids) refs.push_back(&amp;ref(show.id, id));   // unknown seat? fail before taking any seat
+        SeatHold hold{nextHoldId(), show.id, userId, ids, now + ttl_};
+        Ptr mine = make(heldState(hold.id, userId, hold.expiresAt));
+        std::vector&lt;Cell*&gt; taken;
+        for (size_t i = 0; i &lt; ids.size(); i++) {
+            Cell* r = refs[i];
+            Ptr seen = std::atomic_load(&amp;r-&gt;p);
+            // read, check, then write only if nobody changed it in between
+            if (!isFreeNow(*seen, now) || !cas(*r, seen, mine)) {
+                for (Cell* t : taken) cas(*t, mine, make(freeState()));      // roll back
+                throw SeatUnavailable("seat " + ids[i] + " is not available");
+            }
+            taken.push_back(r);
+        }
+        return hold;
+    }
+
+    void confirm(const SeatHold&amp; hold, const std::string&amp; bookingId) override {
+        long long now = clock_.now();
+        if (now &gt;= hold.expiresAt) throw HoldExpired("hold " + hold.id + " expired");
+        Ptr booked = make(bookedState(bookingId));
+        std::vector&lt;Cell*&gt; done;
+        for (const std::string&amp; id : hold.seatIds) {
+            Cell&amp; r = ref(hold.showId, id);
+            Ptr seen = std::atomic_load(&amp;r.p);
+            if (seen-&gt;kind != Kind::HELD || seen-&gt;holdId != hold.id || !cas(r, seen, booked)) {
+                for (Cell* d : done) cas(*d, booked, make(freeState()));
+                throw HoldExpired("hold " + hold.id + " expired or lost");
+            }
+            done.push_back(&amp;r);
+        }
+    }
+
+    void release(const SeatHold&amp; hold) override {
+        for (const std::string&amp; id : hold.seatIds) {
+            Cell&amp; r = ref(hold.showId, id);
+            Ptr seen = std::atomic_load(&amp;r.p);
+            if (seen-&gt;kind == Kind::HELD &amp;&amp; seen-&gt;holdId == hold.id) cas(r, seen, make(freeState()));
+        }
+    }
+
+    void cancel(const Show&amp; show, const std::vector&lt;std::string&gt;&amp; seatIds, const std::string&amp; bookingId) override {
+        for (const std::string&amp; id : seatIds) {
+            Cell&amp; r = ref(show.id, id);
+            Ptr seen = std::atomic_load(&amp;r.p);
+            if (seen-&gt;kind == Kind::BOOKED &amp;&amp; seen-&gt;bookingId == bookingId) cas(r, seen, make(freeState()));
+        }
+    }
+
+    std::vector&lt;std::string&gt; available(const Show&amp; show) override {
+        long long now = clock_.now();
+        std::vector&lt;std::string&gt; out;
+        for (auto&amp; kv : seats(show.id))
+            if (isFreeNow(*std::atomic_load(&amp;kv.second.p), now)) out.push_back(kv.first);
+        return out;
+    }
+};</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li><code>sorted</code> refuses an empty request or a repeated seat, and puts the seat ids in a fixed order.</li>
+    <li><b>Pessimistic</b> <code>hold</code>: take the show's lock, check every seat, then write Held on every seat, then unlock. Nobody can slip in between the check and the write.</li>
+    <li><b>Optimistic</b> <code>hold</code>: no lock. For each seat, read it, check it, and write with compare-and-set. If one seat fails, put back the seats already taken (roll back) and refuse.</li>
+    <li><code>isFreeNow</code> treats a hold whose end time has passed as free. That is why no cleaning thread is needed.</li>
+    <li><code>confirm</code> checks that every seat is still held by <b>this</b> hold and the time is not over, then writes Booked.</li>
+  </ul>
+
+  

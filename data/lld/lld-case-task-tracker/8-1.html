@@ -1,0 +1,1368 @@
+<h3 id="code-part-2">Part 2: the tracker (the facade)</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p><code>TaskTracker.java</code></p>
+<pre><code class="language-java">import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
+import java.util.function.Predicate;
+
+/** Observer: notifications, webhooks, search indexing. The audit log is NOT a listener: it is written in the lock. */
+interface TrackerListener {
+    void onEvent(Event e);
+}
+
+/** The service facade. One lock per board; listeners are called after the lock is released. */
+final class TaskTracker {
+    private final Map&lt;String, User&gt; users = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Board&gt; boards = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, String&gt; sprintBoard = new ConcurrentHashMap&lt;&gt;();
+    private final List&lt;TrackerListener&gt; listeners = new CopyOnWriteArrayList&lt;&gt;();
+    private final AtomicLong seq = new AtomicLong();
+    private final AtomicLong sprintIds = new AtomicLong();
+    private final LongSupplier clock;
+
+    TaskTracker(LongSupplier clock) { this.clock = clock; }
+
+    void addListener(TrackerListener l) { listeners.add(l); }
+
+    User addUser(String id, String name) {
+        User u = new User(id, name);
+        if (users.putIfAbsent(id, u) != null) throw new TrackerException("user " + id + " exists");
+        return u;
+    }
+
+    void createBoard(String key, String name, Workflow wf, String owner) {
+        user(owner);
+        Board b = new Board(key, name, wf);
+        b.members.add(owner);
+        if (boards.putIfAbsent(key, b) != null) throw new TrackerException("board " + key + " exists");
+    }
+
+    void addMember(String boardKey, String actor, String userId) {
+        user(userId);
+        write(board(boardKey), actor, (b, out) -&gt; b.members.add(userId));
+    }
+
+    void addGuard(String boardKey, TransitionGuard g) {
+        Board b = board(boardKey);
+        synchronized (b) { b.guards.add(g); }
+    }
+
+    // ---------------- issues ----------------
+
+    String createIssue(String boardKey, String actor, IssueType type, String title, Priority p) {
+        if (type == IssueType.SUBTASK) throw new TrackerException("use addSubtask for subtasks");
+        return write(board(boardKey), actor, (b, out) -&gt; newIssue(b, out, actor, type, title, p, null));
+    }
+
+    String addSubtask(String parentKey, String actor, String title) {
+        return write(boardOf(parentKey), actor, (b, out) -&gt; {
+            Issue parent = issue(b, parentKey);
+            if (parent.type == IssueType.SUBTASK) throw new TrackerException("a subtask cannot have subtasks");
+            String key = newIssue(b, out, actor, IssueType.SUBTASK, title, parent.priority, parent);
+            parent.subtasks.add(key);
+            touch(parent);
+            log(b, out, actor, parentKey, "SUBTASK_ADDED", null, key);
+            return key;
+        });
+    }
+
+    void assign(String key, String actor, String assignee) {
+        write(boardOf(key), actor, (b, out) -&gt; {
+            if (assignee != null &amp;&amp; !b.members.contains(assignee))
+                throw new TrackerException(assignee + " is not a member of " + b.key);
+            Issue i = issue(b, key);
+            if (Objects.equals(i.assignee, assignee)) return null;
+            log(b, out, actor, key, "ASSIGNED", i.assignee, assignee);
+            i.assignee = assignee;
+            touch(i);
+            return null;
+        });
+    }
+
+    void edit(String key, String actor, Field f, String value) { edit(key, actor, f, value, -1); }
+
+    /** expectedVersion = the version the caller's screen showed; -1 skips the check. */
+    void edit(String key, String actor, Field f, String value, int expectedVersion) {
+        write(boardOf(key), actor, (b, out) -&gt; {
+            Issue i = issue(b, key);
+            checkVersion(i, expectedVersion);
+            String old;
+            switch (f) {
+                case TITLE -&gt; { old = i.title; i.title = value; }   // "case X -&gt;" never falls through
+                case DESCRIPTION -&gt; { old = i.description; i.description = value; }
+                case PRIORITY -&gt; { old = i.priority.name(); i.priority = parsePriority(value); }
+                default -&gt; throw new IllegalStateException();
+            }
+            touch(i);
+            log(b, out, actor, key, "EDIT_" + f, old, value);
+            return null;
+        });
+    }
+
+    void addLabel(String key, String actor, String label) {
+        write(boardOf(key), actor, (b, out) -&gt; {
+            Issue i = issue(b, key);
+            if (i.labels.add(label)) { touch(i); log(b, out, actor, key, "LABEL_ADDED", null, label); }
+            return null;
+        });
+    }
+
+    /** Move along the board's workflow. Checks the transition table first, then every guard. */
+    void move(String key, String actor, String to) {
+        write(boardOf(key), actor, (b, out) -&gt; {
+            Issue i = issue(b, key);
+            if (i.status.equals(to)) return null;
+            if (!b.workflow.allows(i.status, to))
+                throw new TransitionDenied(key + ": " + i.status + " -&gt; " + to + " is not in the " + b.workflow.name + " workflow");
+            for (TransitionGuard g : b.guards) {
+                String why = g.check(i, to, b);
+                if (why != null) throw new TransitionDenied(why);
+            }
+            log(b, out, actor, key, "MOVED", i.status, to);
+            i.status = to;
+            touch(i);
+            return null;
+        });
+    }
+
+    /** Deletes the issue and its subtasks. The audit log keeps their history. */
+    List&lt;String&gt; remove(String key, String actor) {
+        return write(boardOf(key), actor, (b, out) -&gt; {
+            Issue i = issue(b, key);
+            List&lt;String&gt; gone = new ArrayList&lt;&gt;(i.subtasks);
+            gone.add(key);
+            if (i.parentKey != null) {
+                Issue p = b.issues.get(i.parentKey);
+                p.subtasks.remove(key);
+                touch(p);
+            }
+            if (i.sprintId != null) b.sprints.get(i.sprintId).issues.remove(key);
+            for (String k : gone) { b.issues.remove(k); log(b, out, actor, k, "REMOVED", null, "deleted"); }
+            return gone;
+        });
+    }
+
+    // ---------------- sprints ----------------
+
+    String createSprint(String boardKey, String actor, String name) {
+        return write(board(boardKey), actor, (b, out) -&gt; {
+            String id = "S" + sprintIds.incrementAndGet();
+            b.sprints.put(id, new Sprint(id, b.key, name));
+            sprintBoard.put(id, b.key);
+            return id;
+        });
+    }
+
+    void addToSprint(String sprintId, String actor, String key) {
+        write(boardOfSprint(sprintId), actor, (b, out) -&gt; {
+            Sprint s = b.sprints.get(sprintId);
+            if (s.state == SprintState.CLOSED) throw new TrackerException(s.name + " is closed");
+            Issue i = issue(b, key);
+            if (i.type == IssueType.SUBTASK) throw new TrackerException("subtasks follow their parent " + i.parentKey);
+            if (sprintId.equals(i.sprintId)) return null;
+            if (i.sprintId != null) b.sprints.get(i.sprintId).issues.remove(key);
+            s.issues.add(key);
+            setSprint(b, out, actor, i, sprintId);
+            return null;
+        });
+    }
+
+    void startSprint(String sprintId, String actor) {
+        write(boardOfSprint(sprintId), actor, (b, out) -&gt; {
+            Sprint s = b.sprints.get(sprintId);
+            if (s.state != SprintState.PLANNED) throw new TrackerException(s.name + " is " + s.state);
+            for (Sprint other : b.sprints.values())
+                if (other.state == SprintState.ACTIVE) throw new TrackerException(other.name + " is already active on " + b.key);
+            s.state = SprintState.ACTIVE;
+            return null;
+        });
+    }
+
+    /** Closes the sprint. Unfinished issues (and their subtasks) go back to the backlog. Returns their keys. */
+    List&lt;String&gt; completeSprint(String sprintId, String actor) {
+        return write(boardOfSprint(sprintId), actor, (b, out) -&gt; {
+            Sprint s = b.sprints.get(sprintId);
+            if (s.state != SprintState.ACTIVE) throw new TrackerException(s.name + " is not active");
+            List&lt;String&gt; carried = new ArrayList&lt;&gt;();
+            for (String k : s.issues) {
+                Issue i = b.issues.get(k);
+                if (!b.workflow.isDone(i.status)) { carried.add(k); setSprint(b, out, actor, i, null); }
+            }
+            s.issues.removeAll(carried);
+            s.state = SprintState.CLOSED;
+            return carried;
+        });
+    }
+
+    // ---------------- reads (return copies) ----------------
+
+    IssueView get(String key) {
+        Board b = boardOf(key);
+        synchronized (b) { return issue(b, key).view(b.workflow.isDone(issue(b, key).status)); }
+    }
+
+    /** Copy a snapshot under the lock, filter and sort outside it. */
+    List&lt;IssueView&gt; search(String boardKey, Predicate&lt;IssueView&gt; filter) {
+        List&lt;IssueView&gt; out = new ArrayList&lt;&gt;();
+        for (IssueView v : snapshot(board(boardKey))) if (filter.test(v)) out.add(v);
+        out.sort(Filters.BY_PRIORITY);
+        return out;
+    }
+
+    List&lt;Event&gt; history(String key) {
+        Board b = boardOf(key);
+        List&lt;Event&gt; out = new ArrayList&lt;&gt;();
+        synchronized (b) { for (Event e : b.log) if (e.issueKey.equals(key)) out.add(e); }
+        return out;
+    }
+
+    List&lt;Event&gt; activityOf(String userId) {
+        List&lt;Event&gt; all = new ArrayList&lt;&gt;();
+        for (Board b : boards.values()) synchronized (b) { for (Event e : b.log) if (e.actor.equals(userId)) all.add(e); }
+        all.sort((x, y) -&gt; Long.compare(x.seq, y.seq));   // oldest first
+        return all;
+    }
+
+    SprintState sprintState(String sprintId) {
+        Board b = boardOfSprint(sprintId);
+        synchronized (b) { return b.sprints.get(sprintId).state; }
+    }
+
+    int logSize(String boardKey) {
+        Board b = board(boardKey);
+        synchronized (b) { return b.log.size(); }
+    }
+
+    /** A Trello-style view: one column per workflow state. */
+    String render(String boardKey) {
+        Board b = board(boardKey);
+        List&lt;IssueView&gt; all = search(boardKey, v -&gt; true);   // one snapshot, sorted by priority
+        String active = "none";
+        synchronized (b) {
+            for (Sprint s : b.sprints.values()) if (s.state == SprintState.ACTIVE) { active = s.name; break; }
+        }
+        StringBuilder sb = new StringBuilder(b.key + " " + b.name + " [" + b.workflow.name + "]  active sprint: " + active + "\n");
+        for (String st : b.workflow.states()) {
+            List&lt;IssueView&gt; col = new ArrayList&lt;&gt;();
+            for (IssueView v : all) if (v.status().equals(st)) col.add(v);
+            if (col.isEmpty()) sb.append(String.format("  %-11s | -\n", st));
+            for (int k = 0; k &lt; col.size(); k++)
+                sb.append(String.format("  %-11s | %s\n", k == 0 ? st : "", col.get(k).line()));
+        }
+        return sb.toString();
+    }
+
+    // ---------------- internals ----------------
+
+    private interface Body&lt;T&gt; { T run(Board b, List&lt;Event&gt; out); }
+
+    /** Every write: check membership, mutate under the board lock, then notify listeners outside it. */
+    private &lt;T&gt; T write(Board b, String actor, Body&lt;T&gt; body) {
+        List&lt;Event&gt; out = new ArrayList&lt;&gt;();
+        T result;
+        synchronized (b) {
+            if (!b.members.contains(actor)) throw new TrackerException(actor + " is not a member of " + b.key);
+            result = body.run(b, out);
+        }
+        for (Event e : out) for (TrackerListener l : listeners) l.onEvent(e);
+        return result;
+    }
+
+    private String newIssue(Board b, List&lt;Event&gt; out, String actor, IssueType type, String title, Priority p, Issue parent) {
+        if (title == null || title.isBlank()) throw new TrackerException("title is required");
+        String key = b.key + "-" + b.nextNumber++;
+        Issue i = new Issue(key, type, title, p, b.workflow.initial, actor, clock.getAsLong());
+        if (parent != null) { i.parentKey = parent.key; i.sprintId = parent.sprintId; }
+        b.issues.put(key, i);
+        log(b, out, actor, key, "CREATED", null, type + " '" + title + "'");
+        return key;
+    }
+
+    private void setSprint(Board b, List&lt;Event&gt; out, String actor, Issue i, String sprintId) {
+        String from = i.sprintId == null ? "backlog" : b.sprints.get(i.sprintId).name;
+        String to = sprintId == null ? "backlog" : b.sprints.get(sprintId).name;
+        i.sprintId = sprintId;
+        touch(i);
+        log(b, out, actor, i.key, "SPRINT", from, to);
+        for (String k : i.subtasks) { b.issues.get(k).sprintId = sprintId; touch(b.issues.get(k)); }
+    }
+
+    private void log(Board b, List&lt;Event&gt; out, String actor, String key, String action, String from, String to) {
+        Event e = new Event(seq.incrementAndGet(), clock.getAsLong(), actor, key, action, from, to);
+        b.log.add(e);
+        out.add(e);
+    }
+
+    private void touch(Issue i) { i.version++; i.updatedAt = clock.getAsLong(); }
+
+    private static void checkVersion(Issue i, int expected) {
+        if (expected &gt;= 0 &amp;&amp; expected != i.version)
+            throw new StaleUpdate(i.key + " changed since you loaded it (you have v" + expected + ", current is v" + i.version + ")");
+    }
+
+    private static Priority parsePriority(String v) {
+        try { return Priority.valueOf(v); }
+        catch (IllegalArgumentException e) { throw new TrackerException("unknown priority " + v); }
+    }
+
+    private List&lt;IssueView&gt; snapshot(Board b) {
+        synchronized (b) {
+            List&lt;IssueView&gt; all = new ArrayList&lt;&gt;();
+            for (Issue i : b.issues.values()) all.add(i.view(b.workflow.isDone(i.status)));
+            return all;
+        }
+    }
+
+    private User user(String id) {
+        User u = users.get(id);
+        if (u == null) throw new TrackerException("no user " + id);
+        return u;
+    }
+
+    private Board board(String key) {
+        Board b = boards.get(key);
+        if (b == null) throw new TrackerException("no board " + key);
+        return b;
+    }
+
+    private Board boardOf(String issueKey) {
+        int dash = issueKey.indexOf('-');
+        if (dash &lt; 0) throw new TrackerException("bad issue key " + issueKey);
+        return board(issueKey.substring(0, dash));
+    }
+
+    private Board boardOfSprint(String sprintId) {
+        String bk = sprintBoard.get(sprintId);
+        if (bk == null) throw new TrackerException("no sprint " + sprintId);
+        return board(bk);
+    }
+
+    private static Issue issue(Board b, String key) {
+        Issue i = b.issues.get(key);
+        if (i == null) throw new TrackerException("no issue " + key);
+        return i;
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p><code>tracker.go</code></p>
+<pre><code class="language-go">// Task Tracker facade: every change goes through TaskTracker, one lock per board.
+package main
+
+import (
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+// ---------------- the tracker (facade) ----------------
+
+// TrackerListener is the Observer: notifications, webhooks. The audit log is NOT a listener.
+type TrackerListener func(e Event)
+
+// TaskTracker is the only way to change anything. One lock per board; listeners run after it is released.
+type TaskTracker struct {
+	mu          sync.RWMutex // guards the four fields below
+	users       map[string]bool
+	boards      map[string]*Board
+	sprintBoard map[string]string
+	listeners   []TrackerListener
+	seq         atomic.Int64 // a counter that many threads can bump safely
+	sprintIDs   atomic.Int64
+	clock       func() int64
+}
+
+func NewTaskTracker(clock func() int64) *TaskTracker {
+	return &amp;TaskTracker{users: map[string]bool{}, boards: map[string]*Board{},
+		sprintBoard: map[string]string{}, clock: clock}
+}
+
+func (t *TaskTracker) AddListener(l TrackerListener) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.listeners = append(t.listeners, l)
+}
+
+func (t *TaskTracker) AddUser(id string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.users[id] {
+		return fail("user %s exists", id)
+	}
+	t.users[id] = true
+	return nil
+}
+
+func (t *TaskTracker) CreateBoard(key, name string, wf *Workflow, owner string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.users[owner] {
+		return fail("no user %s", owner)
+	}
+	if t.boards[key] != nil {
+		return fail("board %s exists", key)
+	}
+	t.boards[key] = &amp;Board{Key: key, Name: name, Workflow: wf, members: map[string]bool{owner: true},
+		issues: map[string]*Issue{}, sprints: map[string]*Sprint{}, nextNumber: 1}
+	return nil
+}
+
+func (t *TaskTracker) AddMember(boardKey, actor, userID string) error {
+	if err := t.user(userID); err != nil {
+		return err
+	}
+	b, err := t.board(boardKey)
+	if err != nil {
+		return err
+	}
+	return t.write(b, actor, func(out *[]Event) error {
+		b.members[userID] = true
+		return nil
+	})
+}
+
+func (t *TaskTracker) AddGuard(boardKey string, g TransitionGuard) error {
+	b, err := t.board(boardKey)
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.guards = append(b.guards, g)
+	return nil
+}
+
+// ---------------- issues ----------------
+
+func (t *TaskTracker) CreateIssue(boardKey, actor string, typ IssueType, title string, p Priority) (string, error) {
+	if typ == Subtask {
+		return "", fail("use AddSubtask for subtasks")
+	}
+	b, err := t.board(boardKey)
+	if err != nil {
+		return "", err
+	}
+	key := ""
+	err = t.write(b, actor, func(out *[]Event) error {
+		var e error
+		key, e = t.newIssue(b, out, actor, typ, title, p, nil)
+		return e
+	})
+	return key, err
+}
+
+func (t *TaskTracker) AddSubtask(parentKey, actor, title string) (string, error) {
+	b, err := t.boardOf(parentKey)
+	if err != nil {
+		return "", err
+	}
+	key := ""
+	err = t.write(b, actor, func(out *[]Event) error {
+		parent, e := issueIn(b, parentKey)
+		if e != nil {
+			return e
+		}
+		if parent.Type == Subtask {
+			return fail("a subtask cannot have subtasks")
+		}
+		if key, e = t.newIssue(b, out, actor, Subtask, title, parent.Priority, parent); e != nil {
+			return e
+		}
+		parent.Subtasks = append(parent.Subtasks, key)
+		t.touch(parent)
+		t.log(b, out, actor, parentKey, "SUBTASK_ADDED", "", key)
+		return nil
+	})
+	return key, err
+}
+
+func (t *TaskTracker) Assign(key, actor, assignee string) error {
+	b, err := t.boardOf(key)
+	if err != nil {
+		return err
+	}
+	return t.write(b, actor, func(out *[]Event) error {
+		if assignee != "" &amp;&amp; !b.members[assignee] {
+			return fail("%s is not a member of %s", assignee, b.Key)
+		}
+		i, e := issueIn(b, key)
+		if e != nil {
+			return e
+		}
+		if i.Assignee == assignee {
+			return nil
+		}
+		t.log(b, out, actor, key, "ASSIGNED", i.Assignee, assignee)
+		i.Assignee = assignee
+		t.touch(i)
+		return nil
+	})
+}
+
+// Edit changes one field. expectedVersion = the version the caller's screen showed; -1 skips the check.
+func (t *TaskTracker) Edit(key, actor string, f Field, value string, expectedVersion int) error {
+	b, err := t.boardOf(key)
+	if err != nil {
+		return err
+	}
+	return t.write(b, actor, func(out *[]Event) error {
+		i, e := issueIn(b, key)
+		if e != nil {
+			return e
+		}
+		if expectedVersion &gt;= 0 &amp;&amp; expectedVersion != i.Version {
+			return &amp;StaleUpdate{fmt.Sprintf("%s changed since you loaded it (you have v%d, current is v%d)",
+				key, expectedVersion, i.Version)}
+		}
+		old := ""
+		switch f {
+		case FieldTitle:
+			old, i.Title = i.Title, value
+		case FieldDescription:
+			old, i.Description = i.Description, value
+		case FieldPriority:
+			p, e := parsePriority(value)
+			if e != nil {
+				return e
+			}
+			old, i.Priority = i.Priority.String(), p
+		}
+		t.touch(i)
+		t.log(b, out, actor, key, "EDIT_"+f.String(), old, value)
+		return nil
+	})
+}
+
+func (t *TaskTracker) AddLabel(key, actor, label string) error {
+	b, err := t.boardOf(key)
+	if err != nil {
+		return err
+	}
+	return t.write(b, actor, func(out *[]Event) error {
+		i, e := issueIn(b, key)
+		if e != nil {
+			return e
+		}
+		for _, l := range i.Labels {
+			if l == label {
+				return nil // already there
+			}
+		}
+		i.Labels = append(i.Labels, label)
+		sort.Strings(i.Labels)
+		t.touch(i)
+		t.log(b, out, actor, key, "LABEL_ADDED", "", label)
+		return nil
+	})
+}
+
+// Move goes along the board's workflow. It checks the transition table first, then every guard.
+func (t *TaskTracker) Move(key, actor, to string) error {
+	b, err := t.boardOf(key)
+	if err != nil {
+		return err
+	}
+	return t.write(b, actor, func(out *[]Event) error {
+		i, e := issueIn(b, key)
+		if e != nil {
+			return e
+		}
+		if i.Status == to {
+			return nil
+		}
+		if !b.Workflow.Allows(i.Status, to) {
+			return &amp;TransitionDenied{fmt.Sprintf("%s: %s -&gt; %s is not in the %s workflow", key, i.Status, to, b.Workflow.Name)}
+		}
+		for _, g := range b.guards {
+			if why := g(i, to, b); why != "" {
+				return &amp;TransitionDenied{why}
+			}
+		}
+		t.log(b, out, actor, key, "MOVED", i.Status, to)
+		i.Status = to
+		t.touch(i)
+		return nil
+	})
+}
+
+// Remove deletes the issue and its subtasks. The audit log keeps their history.
+func (t *TaskTracker) Remove(key, actor string) ([]string, error) {
+	b, err := t.boardOf(key)
+	if err != nil {
+		return nil, err
+	}
+	var gone []string
+	err = t.write(b, actor, func(out *[]Event) error {
+		i, e := issueIn(b, key)
+		if e != nil {
+			return e
+		}
+		gone = append(append([]string{}, i.Subtasks...), key)
+		if i.ParentKey != "" {
+			p := b.issues[i.ParentKey]
+			p.Subtasks = without(p.Subtasks, key)
+			t.touch(p)
+		}
+		if i.Sprint != "" {
+			s := b.sprints[i.Sprint]
+			s.Issues = without(s.Issues, key)
+		}
+		for _, k := range gone {
+			delete(b.issues, k)
+			b.order = without(b.order, k)
+			t.log(b, out, actor, k, "REMOVED", "", "deleted")
+		}
+		return nil
+	})
+	return gone, err
+}
+
+// ---------------- sprints ----------------
+
+func (t *TaskTracker) CreateSprint(boardKey, actor, name string) (string, error) {
+	b, err := t.board(boardKey)
+	if err != nil {
+		return "", err
+	}
+	id := ""
+	err = t.write(b, actor, func(out *[]Event) error {
+		id = "S" + strconv.FormatInt(t.sprintIDs.Add(1), 10)
+		b.sprints[id] = &amp;Sprint{ID: id, BoardKey: b.Key, Name: name, State: Planned}
+		b.sprintOrder = append(b.sprintOrder, id)
+		t.mu.Lock()
+		t.sprintBoard[id] = b.Key
+		t.mu.Unlock()
+		return nil
+	})
+	return id, err
+}
+
+func (t *TaskTracker) AddToSprint(sprintID, actor, key string) error {
+	b, err := t.boardOfSprint(sprintID)
+	if err != nil {
+		return err
+	}
+	return t.write(b, actor, func(out *[]Event) error {
+		s := b.sprints[sprintID]
+		if s.State == Closed {
+			return fail("%s is closed", s.Name)
+		}
+		i, e := issueIn(b, key)
+		if e != nil {
+			return e
+		}
+		if i.Type == Subtask {
+			return fail("subtasks follow their parent %s", i.ParentKey)
+		}
+		if i.Sprint == sprintID {
+			return nil
+		}
+		if i.Sprint != "" {
+			old := b.sprints[i.Sprint]
+			old.Issues = without(old.Issues, key)
+		}
+		s.Issues = append(s.Issues, key)
+		t.setSprint(b, out, actor, i, sprintID)
+		return nil
+	})
+}
+
+func (t *TaskTracker) StartSprint(sprintID, actor string) error {
+	b, err := t.boardOfSprint(sprintID)
+	if err != nil {
+		return err
+	}
+	return t.write(b, actor, func(out *[]Event) error {
+		s := b.sprints[sprintID]
+		if s.State != Planned {
+			return fail("%s is %s", s.Name, s.State)
+		}
+		for _, id := range b.sprintOrder {
+			if other := b.sprints[id]; other.State == Active {
+				return fail("%s is already active on %s", other.Name, b.Key)
+			}
+		}
+		s.State = Active
+		return nil
+	})
+}
+
+// CompleteSprint closes the sprint. Unfinished issues (and their subtasks) go back to the backlog.
+// It returns their keys.
+func (t *TaskTracker) CompleteSprint(sprintID, actor string) ([]string, error) {
+	b, err := t.boardOfSprint(sprintID)
+	if err != nil {
+		return nil, err
+	}
+	carried := []string{}
+	err = t.write(b, actor, func(out *[]Event) error {
+		s := b.sprints[sprintID]
+		if s.State != Active {
+			return fail("%s is not active", s.Name)
+		}
+		for _, k := range s.Issues {
+			if i := b.issues[k]; !b.Workflow.IsDone(i.Status) {
+				carried = append(carried, k)
+				t.setSprint(b, out, actor, i, "")
+			}
+		}
+		for _, k := range carried {
+			s.Issues = without(s.Issues, k)
+		}
+		s.State = Closed
+		return nil
+	})
+	return carried, err
+}
+
+// ---------------- reads (return copies) ----------------
+
+func (t *TaskTracker) Get(key string) (IssueView, error) {
+	b, err := t.boardOf(key)
+	if err != nil {
+		return IssueView{}, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	i, err := issueIn(b, key)
+	if err != nil {
+		return IssueView{}, err
+	}
+	return i.view(b.Workflow.IsDone(i.Status)), nil
+}
+
+// Search copies a snapshot under the lock, then filters and sorts outside it.
+func (t *TaskTracker) Search(boardKey string, f Filter) []IssueView {
+	b, err := t.board(boardKey)
+	if err != nil {
+		return nil
+	}
+	out := []IssueView{}
+	for _, v := range t.snapshot(b) {
+		if f(v) {
+			out = append(out, v)
+		}
+	}
+	sort.SliceStable(out, func(x, y int) bool { return byPriority(out[x], out[y]) })
+	return out
+}
+
+func (t *TaskTracker) History(key string) []Event {
+	b, err := t.boardOf(key)
+	if err != nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := []Event{}
+	for _, e := range b.log {
+		if e.IssueKey == key {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (t *TaskTracker) ActivityOf(userID string) []Event {
+	t.mu.RLock()
+	boards := make([]*Board, 0, len(t.boards))
+	for _, b := range t.boards {
+		boards = append(boards, b)
+	}
+	t.mu.RUnlock()
+	all := []Event{}
+	for _, b := range boards { // one board lock at a time, never two
+		b.mu.Lock()
+		for _, e := range b.log {
+			if e.Actor == userID {
+				all = append(all, e)
+			}
+		}
+		b.mu.Unlock()
+	}
+	sort.Slice(all, func(x, y int) bool { return all[x].Seq &lt; all[y].Seq }) // oldest first
+	return all
+}
+
+func (t *TaskTracker) StateOfSprint(sprintID string) SprintState {
+	b, err := t.boardOfSprint(sprintID)
+	if err != nil {
+		return Closed
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.sprints[sprintID].State
+}
+
+func (t *TaskTracker) LogSize(boardKey string) int {
+	b, err := t.board(boardKey)
+	if err != nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.log)
+}
+
+// Render draws a Trello-style view: one column per workflow state.
+func (t *TaskTracker) Render(boardKey string) string {
+	b, err := t.board(boardKey)
+	if err != nil {
+		return err.Error()
+	}
+	all := t.Search(boardKey, func(v IssueView) bool { return true }) // one snapshot, sorted by priority
+	active := "none"
+	b.mu.Lock()
+	for _, id := range b.sprintOrder {
+		if b.sprints[id].State == Active {
+			active = b.sprints[id].Name
+			break
+		}
+	}
+	b.mu.Unlock()
+	var sb strings.Builder
+	sb.WriteString(b.Key + " " + b.Name + " [" + b.Workflow.Name + "]  active sprint: " + active + "\n")
+	for _, st := range b.Workflow.States() {
+		col := []IssueView{}
+		for _, v := range all {
+			if v.Status == st {
+				col = append(col, v)
+			}
+		}
+		if len(col) == 0 {
+			sb.WriteString(fmt.Sprintf("  %-11s | -\n", st))
+		}
+		for k, v := range col {
+			name := ""
+			if k == 0 {
+				name = st
+			}
+			sb.WriteString(fmt.Sprintf("  %-11s | %s\n", name, v.Line()))
+		}
+	}
+	return sb.String()
+}
+
+// ---------------- internals ----------------
+
+// write is the template for every change: lock the board, check membership, run the body
+// (validate, change, log), unlock, and only then call the listeners.
+func (t *TaskTracker) write(b *Board, actor string, body func(out *[]Event) error) error {
+	var out []Event
+	err := func() error {
+		b.mu.Lock()
+		defer b.mu.Unlock() // runs when this small function returns, even on an error
+		if !b.members[actor] {
+			return fail("%s is not a member of %s", actor, b.Key)
+		}
+		return body(&amp;out)
+	}()
+	if err != nil {
+		return err
+	}
+	t.mu.RLock()
+	ls := append([]TrackerListener{}, t.listeners...)
+	t.mu.RUnlock()
+	for _, e := range out {
+		for _, l := range ls {
+			l(e)
+		}
+	}
+	return nil
+}
+
+func (t *TaskTracker) newIssue(b *Board, out *[]Event, actor string, typ IssueType, title string, p Priority, parent *Issue) (string, error) {
+	if strings.TrimSpace(title) == "" {
+		return "", fail("title is required")
+	}
+	key := b.Key + "-" + strconv.Itoa(b.nextNumber)
+	b.nextNumber++
+	now := t.clock()
+	i := &amp;Issue{Key: key, Type: typ, Title: title, Priority: p, Status: b.Workflow.Initial,
+		Reporter: actor, CreatedAt: now, UpdatedAt: now, Version: 1}
+	if parent != nil {
+		i.ParentKey, i.Sprint = parent.Key, parent.Sprint
+	}
+	b.issues[key] = i
+	b.order = append(b.order, key)
+	t.log(b, out, actor, key, "CREATED", "", typ.String()+" '"+title+"'")
+	return key, nil
+}
+
+func (t *TaskTracker) setSprint(b *Board, out *[]Event, actor string, i *Issue, sprintID string) {
+	from, to := "backlog", "backlog"
+	if i.Sprint != "" {
+		from = b.sprints[i.Sprint].Name
+	}
+	if sprintID != "" {
+		to = b.sprints[sprintID].Name
+	}
+	i.Sprint = sprintID
+	t.touch(i)
+	t.log(b, out, actor, i.Key, "SPRINT", from, to)
+	for _, k := range i.Subtasks {
+		b.issues[k].Sprint = sprintID
+		t.touch(b.issues[k])
+	}
+}
+
+func (t *TaskTracker) log(b *Board, out *[]Event, actor, key, action, from, to string) {
+	if from == "" {
+		from = "-"
+	}
+	if to == "" {
+		to = "-"
+	}
+	e := Event{Seq: t.seq.Add(1), At: t.clock(), Actor: actor, IssueKey: key, Action: action, From: from, To: to}
+	b.log = append(b.log, e)
+	*out = append(*out, e)
+}
+
+func (t *TaskTracker) touch(i *Issue) {
+	i.Version++
+	i.UpdatedAt = t.clock()
+}
+
+func parsePriority(v string) (Priority, error) {
+	for p, n := range priorityNames {
+		if n == v {
+			return Priority(p), nil
+		}
+	}
+	return Low, fail("unknown priority %s", v)
+}
+
+func (t *TaskTracker) snapshot(b *Board) []IssueView {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	all := make([]IssueView, 0, len(b.order))
+	for _, k := range b.order {
+		i := b.issues[k]
+		all = append(all, i.view(b.Workflow.IsDone(i.Status)))
+	}
+	return all
+}
+
+func (t *TaskTracker) user(id string) error {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if !t.users[id] {
+		return fail("no user %s", id)
+	}
+	return nil
+}
+
+func (t *TaskTracker) board(key string) (*Board, error) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	b := t.boards[key]
+	if b == nil {
+		return nil, fail("no board %s", key)
+	}
+	return b, nil
+}
+
+func (t *TaskTracker) boardOf(issueKey string) (*Board, error) {
+	dash := strings.Index(issueKey, "-")
+	if dash &lt; 0 {
+		return nil, fail("bad issue key %s", issueKey)
+	}
+	return t.board(issueKey[:dash])
+}
+
+func (t *TaskTracker) boardOfSprint(sprintID string) (*Board, error) {
+	t.mu.RLock()
+	bk, ok := t.sprintBoard[sprintID]
+	t.mu.RUnlock()
+	if !ok {
+		return nil, fail("no sprint %s", sprintID)
+	}
+	return t.board(bk)
+}
+
+func issueIn(b *Board, key string) (*Issue, error) {
+	i := b.issues[key]
+	if i == nil {
+		return nil, fail("no issue %s", key)
+	}
+	return i, nil
+}
+
+func without(list []string, x string) []string {
+	out := []string{}
+	for _, v := range list {
+		if v != x {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// kindOf names the error type, so tests can say "expected a TransitionDenied".
+func kindOf(err error) string {
+	var d *TransitionDenied
+	var s *StaleUpdate
+	var t *TrackerError
+	switch {
+	case errors.As(err, &amp;d):
+		return "TransitionDenied"
+	case errors.As(err, &amp;s):
+		return "StaleUpdate"
+	case errors.As(err, &amp;t):
+		return "TrackerError"
+	}
+	return "none"
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p><code>tracker.h</code></p>
+<pre><code class="language-cpp">// Task Tracker facade in C++14: every change goes through TaskTracker, one lock per board.
+#pragma once
+#include "model.h"
+
+// The Observer: notifications, webhooks. The audit log is NOT a listener.
+using TrackerListener = std::function&lt;void(const Event&amp;)&gt;;
+
+// ---------------- the tracker (facade) ----------------
+// The only way to change anything. One lock per board; listeners run after it is released.
+class TaskTracker {
+public:
+    explicit TaskTracker(std::function&lt;long()&gt; clock) : clock_(std::move(clock)) {}
+
+    void addListener(TrackerListener l) { LockGuard g(mu_); listeners_.push_back(std::move(l)); }
+    void addUser(const string&amp; id) {
+        LockGuard g(mu_);
+        if (!users_.insert(id).second) throw TrackerError("user " + id + " exists");
+    }
+    void createBoard(const string&amp; key, const string&amp; nm, Workflow wf, const string&amp; owner) {
+        LockGuard g(mu_);
+        if (!users_.count(owner)) throw TrackerError("no user " + owner);
+        if (boards_.count(key)) throw TrackerError("board " + key + " exists");
+        boards_[key].reset(new Board(key, nm, std::move(wf)));
+        boards_[key]-&gt;members.push_back(owner);
+    }
+    void addMember(const string&amp; boardKey, const string&amp; actor, const string&amp; uid) {
+        user(uid);
+        write(board(boardKey), actor, [&amp;](Board&amp; b, vector&lt;Event&gt;&amp;) { if (!b.member(uid)) b.members.push_back(uid); });
+    }
+    void addGuard(const string&amp; boardKey, TransitionGuard g) {
+        Board&amp; b = board(boardKey);
+        LockGuard l(b.mu);
+        b.guards.push_back(std::move(g));
+    }
+
+    // ---------------- issues ----------------
+    string createIssue(const string&amp; boardKey, const string&amp; actor, IssueType t, const string&amp; title, Priority p) {
+        if (t == IssueType::SUBTASK) throw TrackerError("use addSubtask for subtasks");
+        string key;
+        write(board(boardKey), actor, [&amp;](Board&amp; b, vector&lt;Event&gt;&amp; out) { key = newIssue(b, out, actor, t, title, p, nullptr); });
+        return key;
+    }
+    string addSubtask(const string&amp; parentKey, const string&amp; actor, const string&amp; title) {
+        string key;
+        write(boardOf(parentKey), actor, [&amp;](Board&amp; b, vector&lt;Event&gt;&amp; out) {
+            Issue&amp; parent = issue(b, parentKey);
+            if (parent.type == IssueType::SUBTASK) throw TrackerError("a subtask cannot have subtasks");
+            key = newIssue(b, out, actor, IssueType::SUBTASK, title, parent.priority, &amp;parent);
+            parent.subtasks.push_back(key);   // std::map never moves its values, so the reference is still good
+            touch(parent);
+            log(b, out, actor, parentKey, "SUBTASK_ADDED", "", key);
+        });
+        return key;
+    }
+    void assign(const string&amp; key, const string&amp; actor, const string&amp; assignee) {
+        write(boardOf(key), actor, [&amp;](Board&amp; b, vector&lt;Event&gt;&amp; out) {
+            if (!assignee.empty() &amp;&amp; !b.member(assignee)) throw TrackerError(assignee + " is not a member of " + b.key);
+            Issue&amp; i = issue(b, key);
+            if (i.assignee == assignee) return;
+            log(b, out, actor, key, "ASSIGNED", i.assignee, assignee);
+            i.assignee = assignee;
+            touch(i);
+        });
+    }
+    // expected = the version the caller's screen showed; -1 skips the check.
+    void edit(const string&amp; key, const string&amp; actor, Field f, const string&amp; value, int expected = -1) {
+        write(boardOf(key), actor, [&amp;](Board&amp; b, vector&lt;Event&gt;&amp; out) {
+            Issue&amp; i = issue(b, key);
+            if (expected &gt;= 0 &amp;&amp; expected != i.version)
+                throw StaleUpdate(key + " changed since you loaded it (you have v" + std::to_string(expected) +
+                                  ", current is v" + std::to_string(i.version) + ")");
+            string old;
+            if (f == Field::TITLE) { old = i.title; i.title = value; }
+            else if (f == Field::DESCRIPTION) { old = i.description; i.description = value; }
+            else { Priority p = parsePriority(value); old = name(i.priority); i.priority = p; }
+            touch(i);
+            log(b, out, actor, key, string("EDIT_") + name(f), old, value);
+        });
+    }
+    void addLabel(const string&amp; key, const string&amp; actor, const string&amp; label) {
+        write(boardOf(key), actor, [&amp;](Board&amp; b, vector&lt;Event&gt;&amp; out) {
+            Issue&amp; i = issue(b, key);
+            if (i.labels.insert(label).second) { touch(i); log(b, out, actor, key, "LABEL_ADDED", "", label); }
+        });
+    }
+    // Move along the board's workflow. Checks the transition table first, then every guard.
+    void move(const string&amp; key, const string&amp; actor, const string&amp; to) {
+        write(boardOf(key), actor, [&amp;](Board&amp; b, vector&lt;Event&gt;&amp; out) {
+            Issue&amp; i = issue(b, key);
+            if (i.status == to) return;
+            if (!b.workflow.allows(i.status, to))
+                throw TransitionDenied(key + ": " + i.status + " -&gt; " + to + " is not in the " + b.workflow.name + " workflow");
+            for (const TransitionGuard&amp; g : b.guards) {
+                string why = g(i, to, b);
+                if (!why.empty()) throw TransitionDenied(why);
+            }
+            log(b, out, actor, key, "MOVED", i.status, to);
+            i.status = to;
+            touch(i);
+        });
+    }
+    // Deletes the issue and its subtasks. The audit log keeps their history.
+    vector&lt;string&gt; remove(const string&amp; key, const string&amp; actor) {
+        vector&lt;string&gt; gone;
+        write(boardOf(key), actor, [&amp;](Board&amp; b, vector&lt;Event&gt;&amp; out) {
+            Issue&amp; i = issue(b, key);
+            gone = i.subtasks;
+            gone.push_back(key);
+            if (!i.parent.empty()) { Issue&amp; p = b.issues.at(i.parent); erase(p.subtasks, key); touch(p); }
+            if (!i.sprint.empty()) erase(b.sprints.at(i.sprint).issues, key);
+            for (const string&amp; k : gone) { b.issues.erase(k); erase(b.order, k); log(b, out, actor, k, "REMOVED", "", "deleted"); }
+        });
+        return gone;
+    }
+
+    // ---------------- sprints ----------------
+    string createSprint(const string&amp; boardKey, const string&amp; actor, const string&amp; nm) {
+        string id;
+        write(board(boardKey), actor, [&amp;](Board&amp; b, vector&lt;Event&gt;&amp;) {
+            id = "S" + std::to_string(++sprintIds_);
+            b.sprints[id] = Sprint{id, nm, SprintState::PLANNED, {}};
+            b.sprintOrder.push_back(id);
+            LockGuard g(mu_);
+            sprintBoard_[id] = b.key;
+        });
+        return id;
+    }
+    void addToSprint(const string&amp; sid, const string&amp; actor, const string&amp; key) {
+        write(boardOfSprint(sid), actor, [&amp;](Board&amp; b, vector&lt;Event&gt;&amp; out) {
+            Sprint&amp; s = b.sprints.at(sid);
+            if (s.state == SprintState::CLOSED) throw TrackerError(s.name + " is closed");
+            Issue&amp; i = issue(b, key);
+            if (i.type == IssueType::SUBTASK) throw TrackerError("subtasks follow their parent " + i.parent);
+            if (i.sprint == sid) return;
+            if (!i.sprint.empty()) erase(b.sprints.at(i.sprint).issues, key);
+            s.issues.push_back(key);
+            setSprint(b, out, actor, i, sid);
+        });
+    }
+    void startSprint(const string&amp; sid, const string&amp; actor) {
+        write(boardOfSprint(sid), actor, [&amp;](Board&amp; b, vector&lt;Event&gt;&amp;) {
+            Sprint&amp; s = b.sprints.at(sid);
+            if (s.state != SprintState::PLANNED) throw TrackerError(s.name + " is " + name(s.state));
+            for (const string&amp; id : b.sprintOrder) {
+                const Sprint&amp; other = b.sprints.at(id);
+                if (other.state == SprintState::ACTIVE) throw TrackerError(other.name + " is already active on " + b.key);
+            }
+            s.state = SprintState::ACTIVE;
+        });
+    }
+    // Closes the sprint. Unfinished issues (and their subtasks) go back to the backlog. Returns their keys.
+    vector&lt;string&gt; completeSprint(const string&amp; sid, const string&amp; actor) {
+        vector&lt;string&gt; carried;
+        write(boardOfSprint(sid), actor, [&amp;](Board&amp; b, vector&lt;Event&gt;&amp; out) {
+            Sprint&amp; s = b.sprints.at(sid);
+            if (s.state != SprintState::ACTIVE) throw TrackerError(s.name + " is not active");
+            for (const string&amp; k : s.issues) {
+                Issue&amp; i = b.issues.at(k);
+                if (!b.workflow.isDone(i.status)) { carried.push_back(k); setSprint(b, out, actor, i, ""); }
+            }
+            for (const string&amp; k : carried) erase(s.issues, k);
+            s.state = SprintState::CLOSED;
+        });
+        return carried;
+    }
+
+    // ---------------- reads (return copies) ----------------
+    IssueView get(const string&amp; key) {
+        Board&amp; b = boardOf(key);
+        LockGuard l(b.mu);
+        return view(b, issue(b, key));
+    }
+    // Copy a snapshot under the lock, filter and sort outside it.
+    vector&lt;IssueView&gt; search(const string&amp; boardKey, const Filter&amp; f) {
+        vector&lt;IssueView&gt; out;
+        for (const IssueView&amp; v : snapshot(board(boardKey))) if (f(v)) out.push_back(v);
+        std::stable_sort(out.begin(), out.end(), Filters::byPriority);
+        return out;
+    }
+    vector&lt;Event&gt; history(const string&amp; key) {
+        Board&amp; b = boardOf(key);
+        LockGuard l(b.mu);
+        vector&lt;Event&gt; out;
+        for (const Event&amp; e : b.log) if (e.issue == key) out.push_back(e);
+        return out;
+    }
+    vector&lt;Event&gt; activityOf(const string&amp; uid) {
+        vector&lt;Board*&gt; all;
+        {
+            LockGuard g(mu_);
+            for (auto&amp; kv : boards_) all.push_back(kv.second.get());
+        }
+        vector&lt;Event&gt; out;
+        for (Board* b : all) {   // one board lock at a time, never two
+            LockGuard l(b-&gt;mu);
+            for (const Event&amp; e : b-&gt;log) if (e.actor == uid) out.push_back(e);
+        }
+        std::sort(out.begin(), out.end(), [](const Event&amp; x, const Event&amp; y) { return x.seq &lt; y.seq; });   // oldest first
+        return out;
+    }
+    SprintState sprintState(const string&amp; sid) {
+        Board&amp; b = boardOfSprint(sid);
+        LockGuard l(b.mu);
+        return b.sprints.at(sid).state;
+    }
+    size_t logSize(const string&amp; boardKey) {
+        Board&amp; b = board(boardKey);
+        LockGuard l(b.mu);
+        return b.log.size();
+    }
+    // A Trello-style view: one column per workflow state.
+    string render(const string&amp; boardKey) {
+        Board&amp; b = board(boardKey);
+        vector&lt;IssueView&gt; all = search(boardKey, Filter{[](const IssueView&amp;) { return true; }});   // one snapshot, sorted
+        string active = "none";
+        {
+            LockGuard l(b.mu);
+            for (const string&amp; id : b.sprintOrder)
+                if (b.sprints.at(id).state == SprintState::ACTIVE) { active = b.sprints.at(id).name; break; }
+        }
+        std::ostringstream os;
+        os &lt;&lt; b.key &lt;&lt; " " &lt;&lt; b.name &lt;&lt; " [" &lt;&lt; b.workflow.name &lt;&lt; "]  active sprint: " &lt;&lt; active &lt;&lt; "\n";
+        char buf[200];
+        for (const string&amp; st : b.workflow.states()) {
+            vector&lt;IssueView&gt; col;
+            for (const IssueView&amp; v : all) if (v.status == st) col.push_back(v);
+            if (col.empty()) { std::snprintf(buf, sizeof buf, "  %-11s | -\n", st.c_str()); os &lt;&lt; buf; }
+            for (size_t k = 0; k &lt; col.size(); k++) {
+                std::snprintf(buf, sizeof buf, "  %-11s | %s\n", k == 0 ? st.c_str() : "", col[k].line().c_str());
+                os &lt;&lt; buf;
+            }
+        }
+        return os.str();
+    }
+
+private:
+    std::function&lt;long()&gt; clock_;
+    Mutex mu_;   // guards the four containers below
+    std::set&lt;string&gt; users_;
+    std::map&lt;string, std::unique_ptr&lt;Board&gt;&gt; boards_;
+    std::map&lt;string, string&gt; sprintBoard_;
+    vector&lt;TrackerListener&gt; listeners_;
+    std::atomic&lt;long&gt; seq_{0}, sprintIds_{0};   // counters that many threads can bump safely
+
+    // The template for every change: lock the board, check membership, run the body (validate, change, log),
+    // unlock, and only then call the listeners. If the body throws, nothing is logged and nobody is told.
+    template &lt;class F&gt; void write(Board&amp; b, const string&amp; actor, F body) {
+        vector&lt;Event&gt; out;
+        {
+            LockGuard l(b.mu);
+            if (!b.member(actor)) throw TrackerError(actor + " is not a member of " + b.key);
+            body(b, out);
+        }
+        vector&lt;TrackerListener&gt; ls;
+        {
+            LockGuard g(mu_);
+            ls = listeners_;
+        }
+        for (const Event&amp; e : out) for (const TrackerListener&amp; fn : ls) fn(e);
+    }
+    string newIssue(Board&amp; b, vector&lt;Event&gt;&amp; out, const string&amp; actor, IssueType t, const string&amp; title, Priority p,
+                    const Issue* parent) {
+        if (title.find_first_not_of(' ') == string::npos) throw TrackerError("title is required");
+        string key = b.key + "-" + std::to_string(b.nextNumber++);
+        Issue i;
+        i.key = key; i.type = t; i.title = title; i.priority = p; i.status = b.workflow.initial; i.reporter = actor;
+        i.createdAt = i.updatedAt = clock_();
+        if (parent) { i.parent = parent-&gt;key; i.sprint = parent-&gt;sprint; }
+        b.issues[key] = i;
+        b.order.push_back(key);
+        log(b, out, actor, key, "CREATED", "", string(name(t)) + " '" + title + "'");
+        return key;
+    }
+    void setSprint(Board&amp; b, vector&lt;Event&gt;&amp; out, const string&amp; actor, Issue&amp; i, const string&amp; sid) {
+        string from = i.sprint.empty() ? "backlog" : b.sprints.at(i.sprint).name;
+        string to = sid.empty() ? "backlog" : b.sprints.at(sid).name;
+        i.sprint = sid;
+        touch(i);
+        log(b, out, actor, i.key, "SPRINT", from, to);
+        for (const string&amp; k : i.subtasks) { b.issues.at(k).sprint = sid; touch(b.issues.at(k)); }
+    }
+    void log(Board&amp; b, vector&lt;Event&gt;&amp; out, const string&amp; actor, const string&amp; key, const string&amp; action,
+             const string&amp; from, const string&amp; to) {
+        Event e{++seq_, clock_(), actor, key, action, from.empty() ? "-" : from, to.empty() ? "-" : to};
+        b.log.push_back(e);
+        out.push_back(e);
+    }
+    void touch(Issue&amp; i) { i.version++; i.updatedAt = clock_(); }
+    static void erase(vector&lt;string&gt;&amp; v, const string&amp; k) { v.erase(std::remove(v.begin(), v.end(), k), v.end()); }
+    static Priority parsePriority(const string&amp; v) {
+        for (int p = 0; p &lt; 4; p++) if (v == name((Priority)p)) return (Priority)p;
+        throw TrackerError("unknown priority " + v);
+    }
+    static IssueView view(const Board&amp; b, const Issue&amp; i) {
+        IssueView v;
+        v.key = i.key; v.title = i.title; v.description = i.description; v.status = i.status; v.assignee = i.assignee;
+        v.parent = i.parent; v.sprint = i.sprint; v.type = i.type; v.priority = i.priority;
+        v.done = b.workflow.isDone(i.status); v.version = i.version;
+        v.labels.assign(i.labels.begin(), i.labels.end());
+        v.subtasks = i.subtasks;
+        return v;
+    }
+    vector&lt;IssueView&gt; snapshot(Board&amp; b) {
+        LockGuard l(b.mu);
+        vector&lt;IssueView&gt; all;
+        for (const string&amp; k : b.order) all.push_back(view(b, b.issues.at(k)));
+        return all;
+    }
+    void user(const string&amp; id) {
+        LockGuard g(mu_);
+        if (!users_.count(id)) throw TrackerError("no user " + id);
+    }
+    Board&amp; board(const string&amp; k) {
+        LockGuard g(mu_);
+        auto it = boards_.find(k);
+        if (it == boards_.end()) throw TrackerError("no board " + k);
+        return *it-&gt;second;   // boards are never deleted, so the reference stays good after unlock
+    }
+    Board&amp; boardOf(const string&amp; key) {
+        size_t d = key.find('-');
+        if (d == string::npos) throw TrackerError("bad issue key " + key);
+        return board(key.substr(0, d));
+    }
+    Board&amp; boardOfSprint(const string&amp; sid) {
+        string bk;
+        {
+            LockGuard g(mu_);
+            auto it = sprintBoard_.find(sid);
+            if (it == sprintBoard_.end()) throw TrackerError("no sprint " + sid);
+            bk = it-&gt;second;
+        }
+        return board(bk);
+    }
+    static Issue&amp; issue(Board&amp; b, const string&amp; key) {
+        auto it = b.issues.find(key);
+        if (it == b.issues.end()) throw TrackerError("no issue " + key);
+        return it-&gt;second;
+    }
+};</code></pre>
+    </div>
+  </div>
+  

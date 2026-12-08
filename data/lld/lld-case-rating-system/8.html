@@ -1,0 +1,1086 @@
+
+  <h2>Full code (runs as is)</h2>
+  <p>One file per language, so you can read it top to bottom. <code>main</code> runs each stage as a block of checks, the way you would demo it in the round. All three versions print the same lines and run the same 19 checks. The files are in <code>lld-code/lld-case-rating-system/</code> (java, go, cpp). Each was compiled and run, and the output below is the real output.</p>
+  <div class="callout tip"><p><b>Read in this order</b>:</p><ol><li><code>main</code>: the stage blocks and what each prints.</li><li><code>RatingService.rate</code>: check the input, then add to the all-time bucket and the month bucket.</li><li><code>Rankings</code> (Go and C++: the ranking functions): exact compare, then the tie rules.</li><li><code>CsvExporter</code> and <code>JsonExporter</code>: quoting and escaping.</li><li>Skip on first read: the small <code>Stats</code> and <code>AgentScore</code> classes.</li></ol></div>
+  <p>A few language words you will meet in the code:</p>
+  <ul>
+    <li><b><a href="{{BASE}}interview/glossary#lambda">Lambda</a></b> (Java <code>(a, b) -&gt; ...</code>, Go <code>func(a, b AgentScore) int { ... }</code>, C++ <code>[](...) { ... }</code>): a small function without a name, written right where it is used. Our ranking rules are lambdas.</li>
+    <li><b><code>ConcurrentHashMap.compute</code></b> (Java): a map that many threads may use at once. <code>compute(key, f)</code> reads the old value, runs <code>f</code>, and stores the new value as one safe step for that key.</li>
+    <li><b><code>sync.Mutex</code></b> (Go) and <b><code>lock_guard</code></b> (C++): a lock. Go unlocks with <code>defer mu.Unlock()</code> (<code>defer</code> runs it when the function returns). C++ <code>lock_guard</code> unlocks by itself at the closing brace.</li>
+    <li><b>Goroutine</b> (Go): a light thread, started with <code>go f()</code>. <code>sync.WaitGroup</code> waits until a set of goroutines has finished.</li>
+    <li><b><code>YearMonth</code></b>: a year and a month, used as the map key of a month bucket (Java has it built in; Go and C++ define a small struct).</li>
+  </ul>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// Agent rating system - Java 21. Build and run: javac -d out Main.java &amp;&amp; java -cp out Main
+// Customers rate support agents 1 to 5 stars. We keep sum and count per agent, never the average.
+import java.time.LocalDate;
+import java.time.YearMonth;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+// ---------- model ----------
+/** Running total for one agent in one bucket. Immutable: plus() returns a new Stats. */
+final class Stats {
+    static final Stats EMPTY = new Stats(0, 0);
+    final long sum;     // total stars
+    final long count;   // number of ratings
+    Stats(long sum, long count) { this.sum = sum; this.count = count; }
+    Stats plus(int stars) { return new Stats(sum + stars, count + 1); }
+}
+
+/** One row of a ranking: the agent and its two numbers. */
+final class AgentScore {
+    final String agentId;
+    final long sum;
+    final long count;
+    AgentScore(String agentId, Stats s) { this.agentId = agentId; this.sum = s.sum; this.count = s.count; }
+
+    /** Average rounded half-up to 2 decimals, as text ("4.67"). Whole-number maths only. */
+    String average() {
+        long hundredths = (sum * 200 + count) / (2 * count);
+        return hundredths / 100 + "." + String.format("%02d", hundredths % 100);
+    }
+    @Override public String toString() { return agentId + " " + average() + " (" + count + ")"; }
+}
+
+class RatingException extends IllegalArgumentException {
+    private static final long serialVersionUID = 1L;
+    RatingException(String msg) { super(msg); }
+}
+
+// ---------- ranking rules (Strategy: a Comparator) ----------
+final class Rankings {
+    /** Highest average first. a.sum/a.count vs b.sum/b.count is the same as a.sum*b.count vs b.sum*a.count. */
+    static final Comparator&lt;AgentScore&gt; BY_AVERAGE = (a, b) -&gt; Long.compare(b.sum * a.count, a.sum * b.count);
+
+    /** Default: highest average, then more ratings first, then agent id A to Z. */
+    static final Comparator&lt;AgentScore&gt; DEFAULT = (a, b) -&gt; {
+        int c = BY_AVERAGE.compare(a, b);
+        if (c != 0) return c;
+        if (a.count != b.count) return Long.compare(b.count, a.count);
+        return a.agentId.compareTo(b.agentId);
+    };
+
+    /** Another rule: highest average, then agent id A to Z only. */
+    static final Comparator&lt;AgentScore&gt; ALPHABETICAL_TIES = (a, b) -&gt; {
+        int c = BY_AVERAGE.compare(a, b);
+        return c != 0 ? c : a.agentId.compareTo(b.agentId);
+    };
+
+    /** Follow-up: damped (Bayesian) average, so one lucky 5-star does not top the chart.
+     *  The prior is priorSum / priorCount (3.8 stars worth 10 ratings = 38 / 10).
+     *  Score = (sum + priorSum) / (count + priorCount), compared by cross-multiplying. */
+    static Comparator&lt;AgentScore&gt; bayesian(long priorSum, long priorCount) {
+        if (priorCount &lt;= 0 || priorSum &lt; 0) throw new IllegalArgumentException("prior must be a positive weight");
+        return (a, b) -&gt; {
+            long left = Math.multiplyExact(b.sum + priorSum, a.count + priorCount);  // throws on overflow
+            long right = Math.multiplyExact(a.sum + priorSum, b.count + priorCount);
+            if (left != right) return Long.compare(left, right);
+            return a.agentId.compareTo(b.agentId);
+        };
+    }
+}
+
+// ---------- export formats (Strategy: an interface) ----------
+interface Exporter {
+    String export(List&lt;AgentScore&gt; rows);
+}
+
+final class CsvExporter implements Exporter {
+    public String export(List&lt;AgentScore&gt; rows) {
+        StringBuilder sb = new StringBuilder("agent,average,ratings\n");
+        for (AgentScore r : rows) {
+            sb.append(csv(r.agentId)).append(',').append(r.average()).append(',').append(r.count).append('\n');
+        }
+        return sb.toString();
+    }
+    /** Put quotes around a field that has a comma, a quote or a new line; double any inner quote. */
+    private static String csv(String v) {
+        if (v.contains(",") || v.contains("\"") || v.contains("\n")) return "\"" + v.replace("\"", "\"\"") + "\"";
+        return v;
+    }
+}
+
+final class JsonExporter implements Exporter {
+    public String export(List&lt;AgentScore&gt; rows) {
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i &lt; rows.size(); i++) {
+            AgentScore r = rows.get(i);
+            if (i &gt; 0) sb.append(',');
+            String name = r.agentId.replace("\\", "\\\\").replace("\"", "\\\"");   // escape \ and "
+            sb.append("{\"agent\":\"").append(name).append("\",\"average\":").append(r.average())
+              .append(",\"ratings\":").append(r.count).append('}');
+        }
+        return sb.append(']').toString();
+    }
+}
+
+// ---------- service ----------
+final class RatingService {
+    private final ConcurrentHashMap&lt;String, Stats&gt; allTime = new ConcurrentHashMap&lt;&gt;();
+    private final ConcurrentHashMap&lt;YearMonth, ConcurrentHashMap&lt;String, Stats&gt;&gt; byMonth = new ConcurrentHashMap&lt;&gt;();
+    private final Comparator&lt;AgentScore&gt; ranking;
+
+    RatingService(Comparator&lt;AgentScore&gt; ranking) { this.ranking = ranking; }
+    RatingService() { this(Rankings.DEFAULT); }
+
+    /** Stage 1 + 3: record one rating. Check everything first; a bad rating changes nothing. */
+    void rate(String agentId, int stars, LocalDate date) {
+        if (agentId == null || agentId.isBlank()) throw new RatingException("agent id required");
+        if (stars &lt; 1 || stars &gt; 5) throw new RatingException("stars must be 1..5, got " + stars);
+        if (date == null) throw new RatingException("date required");
+        // compute() runs the update for one key as one safe step, even with many threads.
+        allTime.compute(agentId, (k, s) -&gt; (s == null ? Stats.EMPTY : s).plus(stars));
+        byMonth.computeIfAbsent(YearMonth.from(date), m -&gt; new ConcurrentHashMap&lt;&gt;())
+               .compute(agentId, (k, s) -&gt; (s == null ? Stats.EMPTY : s).plus(stars));
+    }
+
+    /** Stage 1 + 2: every rated agent with the average, highest first. */
+    List&lt;AgentScore&gt; averages() { return rank(allTime); }
+
+    /** Stage 3: the ranking for one month (empty list if nobody was rated that month). */
+    List&lt;AgentScore&gt; bestOfMonth(YearMonth month) {
+        Map&lt;String, Stats&gt; m = byMonth.get(month);
+        if (m == null) return new ArrayList&lt;&gt;();
+        return rank(m);
+    }
+
+    /** Stage 3: everyone tied for first place in a month. */
+    List&lt;String&gt; topAgents(YearMonth month) {
+        List&lt;AgentScore&gt; rows = bestOfMonth(month);
+        List&lt;String&gt; out = new ArrayList&lt;&gt;();
+        for (AgentScore s : rows) {
+            if (Rankings.BY_AVERAGE.compare(s, rows.get(0)) == 0) out.add(s.agentId);
+        }
+        return out;
+    }
+
+    /** Stage 4: turn any ranking into text, in any format. */
+    String export(List&lt;AgentScore&gt; rows, Exporter exporter) { return exporter.export(rows); }
+
+    private List&lt;AgentScore&gt; rank(Map&lt;String, Stats&gt; m) {
+        List&lt;AgentScore&gt; out = new ArrayList&lt;&gt;();
+        for (Map.Entry&lt;String, Stats&gt; e : m.entrySet()) out.add(new AgentScore(e.getKey(), e.getValue()));
+        out.sort(ranking);
+        return out;
+    }
+}
+
+// ---------- demo: each stage is a block of checks, like in the interview ----------
+public class Main {
+    static int passed = 0;
+
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError("FAILED: " + what);
+        passed++;
+    }
+
+    static LocalDate d(String s) { return LocalDate.parse(s); }
+
+    static void rejects(RatingService s, String agent, int stars) {
+        try {
+            s.rate(agent, stars, d("2025-01-01"));
+            check(false, "should reject " + agent + " " + stars);
+        } catch (RatingException e) {
+            System.out.println("rejected: " + e.getMessage());
+            passed++;
+        }
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        // Stage 1: accept ratings, show averages highest first
+        RatingService s = new RatingService();
+        s.rate("alice", 5, d("2025-01-10"));
+        s.rate("alice", 4, d("2025-01-20"));
+        s.rate("bob", 3, d("2025-01-11"));
+        s.rate("carol", 5, d("2025-02-02"));
+        s.rate("carol", 4, d("2025-02-03"));
+        s.rate("carol", 5, d("2025-02-04"));
+        System.out.println("stage 1 averages: " + s.averages());
+        check(s.averages().get(0).agentId.equals("carol"), "carol first");
+        check(s.averages().get(0).average().equals("4.67"), "14 / 3 rounds half-up to 4.67");
+        check(s.averages().get(1).average().equals("4.50"), "alice 4.50, not 4 (integer division bug)");
+
+        // Stage 2: ties. dave has 4.50 from 4 ratings, alice 4.50 from 2: more ratings first
+        s.rate("dave", 5, d("2025-02-10"));
+        s.rate("dave", 4, d("2025-02-11"));
+        s.rate("dave", 5, d("2025-02-12"));
+        s.rate("dave", 4, d("2025-02-13"));
+        System.out.println("stage 2 averages: " + s.averages());
+        check(s.averages().get(1).agentId.equals("dave") &amp;&amp; s.averages().get(2).agentId.equals("alice"),
+              "tie: dave (4 ratings) before alice (2)");
+        RatingService alpha = new RatingService(Rankings.ALPHABETICAL_TIES);
+        alpha.rate("zed", 4, d("2025-01-01"));
+        alpha.rate("amy", 4, d("2025-01-01"));
+        System.out.println("stage 2 alphabetical ties: " + alpha.averages());
+        check(alpha.averages().get(0).agentId.equals("amy"), "alphabetical tie rule");
+
+        // Follow-up: one lucky 5-star against 100 ratings that average 4.90 (prior: 3.8 stars worth 10 ratings)
+        RatingService damped = new RatingService(Rankings.bayesian(38, 10));
+        damped.rate("lucky", 5, d("2025-01-01"));
+        for (int k = 0; k &lt; 100; k++) damped.rate("steady", k &lt; 90 ? 5 : 4, d("2025-01-01"));
+        System.out.println("bayesian (prior 3.8 x 10): " + damped.averages());
+        check(damped.averages().get(0).agentId.equals("steady"), "100 ratings of 4.90 beat one 5");
+
+        // Stage 3: best agents per month
+        System.out.println("stage 3 Jan 2025: " + s.bestOfMonth(YearMonth.of(2025, 1)));
+        System.out.println("stage 3 Feb 2025: " + s.bestOfMonth(YearMonth.of(2025, 2)));
+        System.out.println("stage 3 top of Feb 2025: " + s.topAgents(YearMonth.of(2025, 2)));
+        check(s.bestOfMonth(YearMonth.of(2025, 1)).get(0).agentId.equals("alice"), "alice best in Jan");
+        check(s.topAgents(YearMonth.of(2025, 2)).equals(Arrays.asList("carol")), "carol tops Feb (4.67 &gt; 4.50)");
+        check(s.bestOfMonth(YearMonth.of(2025, 3)).isEmpty(), "no ratings in March: empty list");
+        RatingService june = new RatingService();
+        june.rate("raj", 4, d("2025-06-01"));
+        june.rate("ann", 4, d("2025-06-02"));
+        june.rate("ann", 4, d("2025-06-03"));
+        june.rate("kim", 3, d("2025-06-04"));
+        System.out.println("stage 3 tied top of Jun 2025: " + june.topAgents(YearMonth.of(2025, 6)));
+        check(june.topAgents(YearMonth.of(2025, 6)).equals(Arrays.asList("ann", "raj")), "both tied agents returned");
+
+        // Stage 4: export
+        String csv = s.export(s.averages(), new CsvExporter());
+        String json = s.export(s.bestOfMonth(YearMonth.of(2025, 1)), new JsonExporter());
+        System.out.print("stage 4 csv:\n" + csv);
+        System.out.println("stage 4 json Jan: " + json);
+        check(csv.startsWith("agent,average,ratings\ncarol,4.67,3\n"), "csv header and first row");
+        check(json.equals("[{\"agent\":\"alice\",\"average\":4.50,\"ratings\":2},"
+                + "{\"agent\":\"bob\",\"average\":3.00,\"ratings\":1}]"), "json for January");
+        RatingService q = new RatingService();
+        q.rate("smith, j", 4, d("2025-01-05"));
+        String quoted = q.export(q.averages(), new CsvExporter());
+        System.out.print("stage 4 csv quoting:\n" + quoted);
+        check(quoted.equals("agent,average,ratings\n\"smith, j\",4.00,1\n"), "a name with a comma is quoted");
+
+        // Bad input is rejected and changes nothing
+        rejects(s, "bob", 0);
+        rejects(s, "bob", 6);
+        rejects(s, "", 4);
+        check(s.averages().get(3).count == 1, "bob still has exactly 1 rating");
+
+        // Stage 5: 8 threads x 1000 ratings at the same time; no rating may be lost
+        RatingService c = new RatingService();
+        Thread[] threads = new Thread[8];
+        for (int t = 0; t &lt; 8; t++) {
+            final int stars = t % 5 + 1;
+            threads[t] = new Thread(() -&gt; {
+                for (int k = 0; k &lt; 1000; k++) c.rate("agent" + (k % 3), stars, d("2025-05-01"));
+            });
+            threads[t].start();
+        }
+        for (Thread t : threads) t.join();   // wait for all 8
+        long total = 0;
+        for (AgentScore a : c.averages()) total += a.count;
+        long monthly = 0;
+        for (AgentScore a : c.bestOfMonth(YearMonth.of(2025, 5))) monthly += a.count;
+        System.out.println("stage 5 concurrent: " + c.averages());
+        check(total == 8000, "all 8000 ratings counted");
+        check(monthly == 8000, "all 8000 counted in May too");
+
+        System.out.println("All " + passed + " checks passed");
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// Agent rating system - Go. Run: go vet . &amp;&amp; go run .
+// Customers rate support agents 1 to 5 stars. We keep sum and count per agent, never the average.
+package main
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ---------- model ----------
+
+// Stats is the running total for one agent in one bucket. It is a small value:
+// Plus returns a new Stats and never changes the old one.
+type Stats struct {
+	Sum   int64 // total stars
+	Count int64 // number of ratings
+}
+
+func (s Stats) Plus(stars int) Stats { return Stats{s.Sum + int64(stars), s.Count + 1} }
+
+// AgentScore is one row of a ranking: the agent and its two numbers.
+type AgentScore struct {
+	AgentID string
+	Sum     int64
+	Count   int64
+}
+
+// Average is rounded half-up to 2 decimals, as text ("4.67"). Whole-number maths only.
+func (a AgentScore) Average() string {
+	hundredths := (a.Sum*200 + a.Count) / (2 * a.Count)
+	return fmt.Sprintf("%d.%02d", hundredths/100, hundredths%100)
+}
+
+func (a AgentScore) String() string {
+	return fmt.Sprintf("%s %s (%d)", a.AgentID, a.Average(), a.Count)
+}
+
+// ---------- ranking rules (Strategy: a function) ----------
+
+// Ranking returns a negative number if a goes before b, positive if after, 0 if equal.
+type Ranking func(a, b AgentScore) int
+
+func compare(x, y int64) int {
+	if x &lt; y {
+		return -1
+	}
+	if x &gt; y {
+		return 1
+	}
+	return 0
+}
+
+// ByAverage puts the highest average first. a.Sum/a.Count vs b.Sum/b.Count is the
+// same as a.Sum*b.Count vs b.Sum*a.Count, with no division.
+func ByAverage(a, b AgentScore) int { return compare(b.Sum*a.Count, a.Sum*b.Count) }
+
+// DefaultRanking: highest average, then more ratings first, then agent id A to Z.
+func DefaultRanking(a, b AgentScore) int {
+	if c := ByAverage(a, b); c != 0 {
+		return c
+	}
+	if a.Count != b.Count {
+		return compare(b.Count, a.Count)
+	}
+	return strings.Compare(a.AgentID, b.AgentID)
+}
+
+// AlphabeticalTies: highest average, then agent id A to Z only.
+func AlphabeticalTies(a, b AgentScore) int {
+	if c := ByAverage(a, b); c != 0 {
+		return c
+	}
+	return strings.Compare(a.AgentID, b.AgentID)
+}
+
+// mulExact multiplies and panics on overflow instead of wrapping around.
+func mulExact(x, y int64) int64 {
+	r := x * y
+	if x != 0 &amp;&amp; r/x != y {
+		panic("overflow")
+	}
+	return r
+}
+
+// Bayesian is the follow-up: a damped average, so one lucky 5-star does not top the chart.
+// The prior is priorSum / priorCount (3.8 stars worth 10 ratings = 38 / 10).
+// Score = (sum + priorSum) / (count + priorCount), compared by cross-multiplying.
+func Bayesian(priorSum, priorCount int64) Ranking {
+	if priorCount &lt;= 0 || priorSum &lt; 0 {
+		panic("prior must be a positive weight")
+	}
+	return func(a, b AgentScore) int {
+		left := mulExact(b.Sum+priorSum, a.Count+priorCount)
+		right := mulExact(a.Sum+priorSum, b.Count+priorCount)
+		if left != right {
+			return compare(left, right)
+		}
+		return strings.Compare(a.AgentID, b.AgentID)
+	}
+}
+
+// ---------- export formats (Strategy: an interface) ----------
+
+type Exporter interface {
+	Export(rows []AgentScore) string
+}
+
+type CsvExporter struct{}
+
+func (CsvExporter) Export(rows []AgentScore) string {
+	var sb strings.Builder
+	sb.WriteString("agent,average,ratings\n")
+	for _, r := range rows {
+		fmt.Fprintf(&amp;sb, "%s,%s,%d\n", csvField(r.AgentID), r.Average(), r.Count)
+	}
+	return sb.String()
+}
+
+// csvField puts quotes around a field that has a comma, a quote or a new line; it doubles any inner quote.
+func csvField(v string) string {
+	if strings.ContainsAny(v, ",\"\n") {
+		return "\"" + strings.ReplaceAll(v, "\"", "\"\"") + "\""
+	}
+	return v
+}
+
+type JsonExporter struct{}
+
+func (JsonExporter) Export(rows []AgentScore) string {
+	var sb strings.Builder
+	sb.WriteString("[")
+	for i, r := range rows {
+		if i &gt; 0 {
+			sb.WriteString(",")
+		}
+		name := strings.ReplaceAll(strings.ReplaceAll(r.AgentID, "\\", "\\\\"), "\"", "\\\"") // escape \ and "
+		fmt.Fprintf(&amp;sb, "{\"agent\":\"%s\",\"average\":%s,\"ratings\":%d}", name, r.Average(), r.Count)
+	}
+	sb.WriteString("]")
+	return sb.String()
+}
+
+// ---------- service ----------
+
+// YearMonth is the key of a monthly bucket.
+type YearMonth struct {
+	Year  int
+	Month time.Month
+}
+
+type RatingService struct {
+	mu      sync.Mutex // guards allTime and byMonth
+	allTime map[string]Stats
+	byMonth map[YearMonth]map[string]Stats
+	ranking Ranking
+}
+
+func NewRatingService(ranking Ranking) *RatingService {
+	return &amp;RatingService{
+		allTime: map[string]Stats{},
+		byMonth: map[YearMonth]map[string]Stats{},
+		ranking: ranking,
+	}
+}
+
+// Rate records one rating (stage 1 + 3). Check everything first; a bad rating changes nothing.
+func (s *RatingService) Rate(agentID string, stars int, date time.Time) error {
+	if strings.TrimSpace(agentID) == "" {
+		return errors.New("agent id required")
+	}
+	if stars &lt; 1 || stars &gt; 5 {
+		return fmt.Errorf("stars must be 1..5, got %d", stars)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock() // both maps change inside one lock
+	s.allTime[agentID] = s.allTime[agentID].Plus(stars)
+	key := YearMonth{date.Year(), date.Month()}
+	if s.byMonth[key] == nil {
+		s.byMonth[key] = map[string]Stats{}
+	}
+	s.byMonth[key][agentID] = s.byMonth[key][agentID].Plus(stars)
+	return nil
+}
+
+// Averages lists every rated agent with the average, highest first (stage 1 + 2).
+func (s *RatingService) Averages() []AgentScore {
+	s.mu.Lock()
+	rows := toRows(s.allTime) // copy under the lock
+	s.mu.Unlock()
+	slices.SortFunc(rows, s.ranking) // sort outside the lock
+	return rows
+}
+
+// BestOfMonth ranks one month (stage 3). Empty if nobody was rated that month.
+func (s *RatingService) BestOfMonth(m YearMonth) []AgentScore {
+	s.mu.Lock()
+	rows := toRows(s.byMonth[m]) // a missing month gives a nil map: zero rows
+	s.mu.Unlock()
+	slices.SortFunc(rows, s.ranking)
+	return rows
+}
+
+// TopAgents returns everyone tied for first place in a month (stage 3).
+func (s *RatingService) TopAgents(m YearMonth) []string {
+	rows := s.BestOfMonth(m)
+	out := []string{}
+	for _, r := range rows {
+		if ByAverage(r, rows[0]) == 0 {
+			out = append(out, r.AgentID)
+		}
+	}
+	return out
+}
+
+// Export turns any ranking into text, in any format (stage 4).
+func (s *RatingService) Export(rows []AgentScore, e Exporter) string { return e.Export(rows) }
+
+func toRows(m map[string]Stats) []AgentScore {
+	rows := []AgentScore{}
+	for id, st := range m {
+		rows = append(rows, AgentScore{id, st.Sum, st.Count})
+	}
+	return rows
+}
+
+// ---------- demo: each stage is a block of checks, like in the interview ----------
+
+var passed = 0
+
+func check(ok bool, what string) {
+	if !ok {
+		panic("FAILED: " + what)
+	}
+	passed++
+}
+
+func d(s string) time.Time {
+	t, err := time.Parse("2006-01-02", s)
+	if err != nil {
+		panic(err)
+	}
+	return t
+}
+
+func show(rows []AgentScore) string {
+	parts := []string{}
+	for _, r := range rows {
+		parts = append(parts, r.String())
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+func showIDs(ids []string) string { return "[" + strings.Join(ids, ", ") + "]" }
+
+func mustRate(s *RatingService, agent string, stars int, date string) {
+	if err := s.Rate(agent, stars, d(date)); err != nil {
+		panic(err)
+	}
+}
+
+func rejects(s *RatingService, agent string, stars int) {
+	err := s.Rate(agent, stars, d("2025-01-01"))
+	check(err != nil, "should reject")
+	fmt.Println("rejected:", err)
+}
+
+func main() {
+	// Stage 1: accept ratings, show averages highest first
+	s := NewRatingService(DefaultRanking)
+	mustRate(s, "alice", 5, "2025-01-10")
+	mustRate(s, "alice", 4, "2025-01-20")
+	mustRate(s, "bob", 3, "2025-01-11")
+	mustRate(s, "carol", 5, "2025-02-02")
+	mustRate(s, "carol", 4, "2025-02-03")
+	mustRate(s, "carol", 5, "2025-02-04")
+	fmt.Println("stage 1 averages:", show(s.Averages()))
+	check(s.Averages()[0].AgentID == "carol", "carol first")
+	check(s.Averages()[0].Average() == "4.67", "14 / 3 rounds half-up to 4.67")
+	check(s.Averages()[1].Average() == "4.50", "alice 4.50, not 4 (integer division bug)")
+
+	// Stage 2: ties. dave has 4.50 from 4 ratings, alice 4.50 from 2: more ratings first
+	mustRate(s, "dave", 5, "2025-02-10")
+	mustRate(s, "dave", 4, "2025-02-11")
+	mustRate(s, "dave", 5, "2025-02-12")
+	mustRate(s, "dave", 4, "2025-02-13")
+	fmt.Println("stage 2 averages:", show(s.Averages()))
+	check(s.Averages()[1].AgentID == "dave" &amp;&amp; s.Averages()[2].AgentID == "alice", "tie: dave (4 ratings) before alice (2)")
+	alpha := NewRatingService(AlphabeticalTies)
+	mustRate(alpha, "zed", 4, "2025-01-01")
+	mustRate(alpha, "amy", 4, "2025-01-01")
+	fmt.Println("stage 2 alphabetical ties:", show(alpha.Averages()))
+	check(alpha.Averages()[0].AgentID == "amy", "alphabetical tie rule")
+
+	// Follow-up: one lucky 5-star against 100 ratings that average 4.90 (prior: 3.8 stars worth 10 ratings)
+	damped := NewRatingService(Bayesian(38, 10))
+	mustRate(damped, "lucky", 5, "2025-01-01")
+	for k := 0; k &lt; 100; k++ {
+		stars := 5
+		if k &gt;= 90 {
+			stars = 4
+		}
+		mustRate(damped, "steady", stars, "2025-01-01")
+	}
+	fmt.Println("bayesian (prior 3.8 x 10):", show(damped.Averages()))
+	check(damped.Averages()[0].AgentID == "steady", "100 ratings of 4.90 beat one 5")
+
+	// Stage 3: best agents per month
+	jan, feb := YearMonth{2025, time.January}, YearMonth{2025, time.February}
+	fmt.Println("stage 3 Jan 2025:", show(s.BestOfMonth(jan)))
+	fmt.Println("stage 3 Feb 2025:", show(s.BestOfMonth(feb)))
+	fmt.Println("stage 3 top of Feb 2025:", showIDs(s.TopAgents(feb)))
+	check(s.BestOfMonth(jan)[0].AgentID == "alice", "alice best in Jan")
+	check(slices.Equal(s.TopAgents(feb), []string{"carol"}), "carol tops Feb (4.67 &gt; 4.50)")
+	check(len(s.BestOfMonth(YearMonth{2025, time.March})) == 0, "no ratings in March: empty list")
+	june := NewRatingService(DefaultRanking)
+	mustRate(june, "raj", 4, "2025-06-01")
+	mustRate(june, "ann", 4, "2025-06-02")
+	mustRate(june, "ann", 4, "2025-06-03")
+	mustRate(june, "kim", 3, "2025-06-04")
+	fmt.Println("stage 3 tied top of Jun 2025:", showIDs(june.TopAgents(YearMonth{2025, time.June})))
+	check(slices.Equal(june.TopAgents(YearMonth{2025, time.June}), []string{"ann", "raj"}), "both tied agents returned")
+
+	// Stage 4: export
+	csv := s.Export(s.Averages(), CsvExporter{})
+	json := s.Export(s.BestOfMonth(jan), JsonExporter{})
+	fmt.Print("stage 4 csv:\n" + csv)
+	fmt.Println("stage 4 json Jan:", json)
+	check(strings.HasPrefix(csv, "agent,average,ratings\ncarol,4.67,3\n"), "csv header and first row")
+	check(json == `[{"agent":"alice","average":4.50,"ratings":2},{"agent":"bob","average":3.00,"ratings":1}]`, "json for January")
+	q := NewRatingService(DefaultRanking)
+	mustRate(q, "smith, j", 4, "2025-01-05")
+	quoted := q.Export(q.Averages(), CsvExporter{})
+	fmt.Print("stage 4 csv quoting:\n" + quoted)
+	check(quoted == "agent,average,ratings\n\"smith, j\",4.00,1\n", "a name with a comma is quoted")
+
+	// Bad input is rejected and changes nothing
+	rejects(s, "bob", 0)
+	rejects(s, "bob", 6)
+	rejects(s, "", 4)
+	check(s.Averages()[3].Count == 1, "bob still has exactly 1 rating")
+
+	// Stage 5: 8 goroutines x 1000 ratings at the same time; no rating may be lost
+	c := NewRatingService(DefaultRanking)
+	var wg sync.WaitGroup
+	for t := 0; t &lt; 8; t++ {
+		stars := t%5 + 1
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for k := 0; k &lt; 1000; k++ {
+				mustRate(c, fmt.Sprintf("agent%d", k%3), stars, "2025-05-01")
+			}
+		}()
+	}
+	wg.Wait() // wait for all 8
+	var total, monthly int64
+	for _, a := range c.Averages() {
+		total += a.Count
+	}
+	for _, a := range c.BestOfMonth(YearMonth{2025, time.May}) {
+		monthly += a.Count
+	}
+	fmt.Println("stage 5 concurrent:", show(c.Averages()))
+	check(total == 8000, "all 8000 ratings counted")
+	check(monthly == 8000, "all 8000 counted in May too")
+
+	fmt.Printf("All %d checks passed\n", passed)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Agent rating system - C++14. Build and run: g++ -std=c++14 -Wall -Wextra main.cpp -o main &amp;&amp; ./main
+// Customers rate support agents 1 to 5 stars. We keep sum and count per agent, never the average.
+// Locking: with -DHAVE_STD_MUTEX (Linux: g++ -std=c++14 -pthread -DHAVE_STD_MUTEX main.cpp) the lock is a
+// real std::mutex and stage 5 uses 8 real threads. MinGW.org g++ 6.3 on Windows has no std::mutex or
+// std::thread, so there the lock is an empty class with the same lock()/unlock() and the 8 workers run
+// one after another. Both builds print the same lines.
+#include &lt;algorithm&gt;
+#include &lt;cstdlib&gt;
+#include &lt;functional&gt;
+#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;mutex&gt;   // lock_guard
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+#ifdef HAVE_STD_MUTEX
+#include &lt;thread&gt;
+typedef std::mutex Mutex;
+#else
+struct Mutex { void lock() {} void unlock() {} };   // no threads on MinGW.org g++ 6.3
+#endif
+using namespace std;
+
+// ---------- model ----------
+// Running total for one agent in one bucket. plus() returns a new Stats and never changes the old one.
+struct Stats {
+    long long sum = 0;     // total stars
+    long long count = 0;   // number of ratings
+    Stats plus(int stars) const { Stats s; s.sum = sum + stars; s.count = count + 1; return s; }
+};
+
+// One row of a ranking: the agent and its two numbers.
+struct AgentScore {
+    string agentId;
+    long long sum;
+    long long count;
+
+    // Average rounded half-up to 2 decimals, as text ("4.67"). Whole-number maths only.
+    string average() const {
+        long long hundredths = (sum * 200 + count) / (2 * count);
+        string cents = to_string(hundredths % 100);
+        if (cents.size() &lt; 2) cents = "0" + cents;   // 4.5 -&gt; "4.50", 3 -&gt; "3.00"
+        return to_string(hundredths / 100) + "." + cents;
+    }
+    string str() const { return agentId + " " + average() + " (" + to_string(count) + ")"; }
+};
+
+struct RatingException : invalid_argument {
+    explicit RatingException(const string&amp; msg) : invalid_argument(msg) {}
+};
+
+// ---------- ranking rules (Strategy: a function) ----------
+// A Ranking returns a negative number if a goes before b, positive if after, 0 if equal.
+typedef function&lt;int(const AgentScore&amp;, const AgentScore&amp;)&gt; Ranking;
+
+int compareLL(long long x, long long y) { return x &lt; y ? -1 : (x &gt; y ? 1 : 0); }
+
+// Highest average first. a.sum/a.count vs b.sum/b.count is the same as a.sum*b.count vs b.sum*a.count.
+int byAverage(const AgentScore&amp; a, const AgentScore&amp; b) { return compareLL(b.sum * a.count, a.sum * b.count); }
+
+// Default: highest average, then more ratings first, then agent id A to Z.
+int defaultRanking(const AgentScore&amp; a, const AgentScore&amp; b) {
+    int c = byAverage(a, b);
+    if (c != 0) return c;
+    if (a.count != b.count) return compareLL(b.count, a.count);
+    return a.agentId.compare(b.agentId);
+}
+
+// Another rule: highest average, then agent id A to Z only.
+int alphabeticalTies(const AgentScore&amp; a, const AgentScore&amp; b) {
+    int c = byAverage(a, b);
+    return c != 0 ? c : a.agentId.compare(b.agentId);
+}
+
+// Multiply, and throw on overflow instead of wrapping around.
+long long mulExact(long long x, long long y) {
+    long long r;
+    if (__builtin_mul_overflow(x, y, &amp;r)) throw overflow_error("overflow");
+    return r;
+}
+
+// Follow-up: damped (Bayesian) average, so one lucky 5-star does not top the chart.
+// The prior is priorSum / priorCount (3.8 stars worth 10 ratings = 38 / 10).
+// Score = (sum + priorSum) / (count + priorCount), compared by cross-multiplying.
+Ranking bayesian(long long priorSum, long long priorCount) {
+    if (priorCount &lt;= 0 || priorSum &lt; 0) throw invalid_argument("prior must be a positive weight");
+    return [priorSum, priorCount](const AgentScore&amp; a, const AgentScore&amp; b) {
+        long long left = mulExact(b.sum + priorSum, a.count + priorCount);
+        long long right = mulExact(a.sum + priorSum, b.count + priorCount);
+        if (left != right) return compareLL(left, right);
+        return a.agentId.compare(b.agentId);
+    };
+}
+
+// ---------- export formats (Strategy: an interface) ----------
+struct Exporter {
+    virtual ~Exporter() {}
+    virtual string exportRows(const vector&lt;AgentScore&gt;&amp; rows) const = 0;
+};
+
+// Put quotes around a field that has a comma, a quote or a new line; double any inner quote.
+string csvField(const string&amp; v) {
+    if (v.find_first_of(",\"\n") == string::npos) return v;
+    string out = "\"";
+    for (char ch : v) {
+        if (ch == '"') out += "\"\"";
+        else out += ch;
+    }
+    return out + "\"";
+}
+
+struct CsvExporter : Exporter {
+    string exportRows(const vector&lt;AgentScore&gt;&amp; rows) const override {
+        string out = "agent,average,ratings\n";
+        for (const AgentScore&amp; r : rows) out += csvField(r.agentId) + "," + r.average() + "," + to_string(r.count) + "\n";
+        return out;
+    }
+};
+
+struct JsonExporter : Exporter {
+    string exportRows(const vector&lt;AgentScore&gt;&amp; rows) const override {
+        string out = "[";
+        for (size_t i = 0; i &lt; rows.size(); i++) {
+            if (i &gt; 0) out += ",";
+            string name;
+            for (char ch : rows[i].agentId) {           // escape \ and "
+                if (ch == '\\' || ch == '"') name += '\\';
+                name += ch;
+            }
+            out += "{\"agent\":\"" + name + "\",\"average\":" + rows[i].average() +
+                   ",\"ratings\":" + to_string(rows[i].count) + "}";
+        }
+        return out + "]";
+    }
+};
+
+// ---------- service ----------
+// The key of a monthly bucket. operator&lt; lets it be a std::map key.
+struct YearMonth {
+    int year;
+    int month;
+    bool operator&lt;(const YearMonth&amp; o) const { return year != o.year ? year &lt; o.year : month &lt; o.month; }
+};
+
+struct Date { int year, month, day; };
+
+class RatingService {
+    map&lt;string, Stats&gt; allTime;
+    map&lt;YearMonth, map&lt;string, Stats&gt;&gt; byMonth;
+    Ranking ranking;
+    mutable Mutex mu;   // guards allTime and byMonth
+
+    vector&lt;AgentScore&gt; rank(const map&lt;string, Stats&gt;&amp; m) const {   // m is a private copy
+        vector&lt;AgentScore&gt; out;
+        for (const auto&amp; e : m) out.push_back(AgentScore{e.first, e.second.sum, e.second.count});
+        Ranking r = ranking;
+        sort(out.begin(), out.end(), [&amp;r](const AgentScore&amp; a, const AgentScore&amp; b) { return r(a, b) &lt; 0; });
+        return out;
+    }
+
+public:
+    explicit RatingService(Ranking r = defaultRanking) : ranking(r) {}
+
+    // Stage 1 + 3: record one rating. Check everything first; a bad rating changes nothing.
+    void rate(const string&amp; agentId, int stars, Date date) {
+        if (agentId.find_first_not_of(" \t") == string::npos) throw RatingException("agent id required");
+        if (stars &lt; 1 || stars &gt; 5) throw RatingException("stars must be 1..5, got " + to_string(stars));
+        lock_guard&lt;Mutex&gt; g(mu);   // both maps change inside one lock
+        allTime[agentId] = allTime[agentId].plus(stars);
+        map&lt;string, Stats&gt;&amp; month = byMonth[YearMonth{date.year, date.month}];
+        month[agentId] = month[agentId].plus(stars);
+    }
+
+    // Stage 1 + 2: every rated agent with the average, highest first.
+    vector&lt;AgentScore&gt; averages() const {
+        map&lt;string, Stats&gt; copy;
+        { lock_guard&lt;Mutex&gt; g(mu); copy = allTime; }   // copy under the lock
+        return rank(copy);                              // sort outside the lock
+    }
+
+    // Stage 3: the ranking for one month (empty if nobody was rated that month).
+    vector&lt;AgentScore&gt; bestOfMonth(YearMonth m) const {
+        map&lt;string, Stats&gt; copy;
+        {
+            lock_guard&lt;Mutex&gt; g(mu);
+            auto it = byMonth.find(m);
+            if (it != byMonth.end()) copy = it-&gt;second;
+        }
+        return rank(copy);
+    }
+
+    // Stage 3: everyone tied for first place in a month.
+    vector&lt;string&gt; topAgents(YearMonth m) const {
+        vector&lt;AgentScore&gt; rows = bestOfMonth(m);
+        vector&lt;string&gt; out;
+        for (const AgentScore&amp; r : rows) {
+            if (byAverage(r, rows[0]) == 0) out.push_back(r.agentId);
+        }
+        return out;
+    }
+
+    // Stage 4: turn any ranking into text, in any format.
+    string exportRows(const vector&lt;AgentScore&gt;&amp; rows, const Exporter&amp; e) const { return e.exportRows(rows); }
+};
+
+// ---------- demo: each stage is a block of checks, like in the interview ----------
+static int passed = 0;
+
+void check(bool ok, const string&amp; what) {
+    if (!ok) { cerr &lt;&lt; "FAILED: " &lt;&lt; what &lt;&lt; "\n"; exit(1); }
+    passed++;
+}
+
+Date d(const string&amp; s) { return Date{stoi(s.substr(0, 4)), stoi(s.substr(5, 2)), stoi(s.substr(8, 2))}; }
+
+string show(const vector&lt;AgentScore&gt;&amp; rows) {
+    string out = "[";
+    for (size_t i = 0; i &lt; rows.size(); i++) out += (i &gt; 0 ? ", " : "") + rows[i].str();
+    return out + "]";
+}
+
+string showIds(const vector&lt;string&gt;&amp; ids) {
+    string out = "[";
+    for (size_t i = 0; i &lt; ids.size(); i++) out += (i &gt; 0 ? ", " : "") + ids[i];
+    return out + "]";
+}
+
+void rejects(RatingService&amp; s, const string&amp; agent, int stars) {
+    try {
+        s.rate(agent, stars, d("2025-01-01"));
+        check(false, "should reject " + agent);
+    } catch (const RatingException&amp; e) {
+        cout &lt;&lt; "rejected: " &lt;&lt; e.what() &lt;&lt; "\n";
+        passed++;
+    }
+}
+
+int main() {
+    // Stage 1: accept ratings, show averages highest first
+    RatingService s;
+    s.rate("alice", 5, d("2025-01-10"));
+    s.rate("alice", 4, d("2025-01-20"));
+    s.rate("bob", 3, d("2025-01-11"));
+    s.rate("carol", 5, d("2025-02-02"));
+    s.rate("carol", 4, d("2025-02-03"));
+    s.rate("carol", 5, d("2025-02-04"));
+    cout &lt;&lt; "stage 1 averages: " &lt;&lt; show(s.averages()) &lt;&lt; "\n";
+    check(s.averages()[0].agentId == "carol", "carol first");
+    check(s.averages()[0].average() == "4.67", "14 / 3 rounds half-up to 4.67");
+    check(s.averages()[1].average() == "4.50", "alice 4.50, not 4 (integer division bug)");
+
+    // Stage 2: ties. dave has 4.50 from 4 ratings, alice 4.50 from 2: more ratings first
+    s.rate("dave", 5, d("2025-02-10"));
+    s.rate("dave", 4, d("2025-02-11"));
+    s.rate("dave", 5, d("2025-02-12"));
+    s.rate("dave", 4, d("2025-02-13"));
+    cout &lt;&lt; "stage 2 averages: " &lt;&lt; show(s.averages()) &lt;&lt; "\n";
+    check(s.averages()[1].agentId == "dave" &amp;&amp; s.averages()[2].agentId == "alice", "tie: dave (4 ratings) before alice (2)");
+    RatingService alpha(alphabeticalTies);
+    alpha.rate("zed", 4, d("2025-01-01"));
+    alpha.rate("amy", 4, d("2025-01-01"));
+    cout &lt;&lt; "stage 2 alphabetical ties: " &lt;&lt; show(alpha.averages()) &lt;&lt; "\n";
+    check(alpha.averages()[0].agentId == "amy", "alphabetical tie rule");
+
+    // Follow-up: one lucky 5-star against 100 ratings that average 4.90 (prior: 3.8 stars worth 10 ratings)
+    RatingService damped(bayesian(38, 10));
+    damped.rate("lucky", 5, d("2025-01-01"));
+    for (int k = 0; k &lt; 100; k++) damped.rate("steady", k &lt; 90 ? 5 : 4, d("2025-01-01"));
+    cout &lt;&lt; "bayesian (prior 3.8 x 10): " &lt;&lt; show(damped.averages()) &lt;&lt; "\n";
+    check(damped.averages()[0].agentId == "steady", "100 ratings of 4.90 beat one 5");
+
+    // Stage 3: best agents per month
+    YearMonth jan{2025, 1}, feb{2025, 2};
+    cout &lt;&lt; "stage 3 Jan 2025: " &lt;&lt; show(s.bestOfMonth(jan)) &lt;&lt; "\n";
+    cout &lt;&lt; "stage 3 Feb 2025: " &lt;&lt; show(s.bestOfMonth(feb)) &lt;&lt; "\n";
+    cout &lt;&lt; "stage 3 top of Feb 2025: " &lt;&lt; showIds(s.topAgents(feb)) &lt;&lt; "\n";
+    check(s.bestOfMonth(jan)[0].agentId == "alice", "alice best in Jan");
+    check(s.topAgents(feb) == vector&lt;string&gt;{"carol"}, "carol tops Feb (4.67 &gt; 4.50)");
+    check(s.bestOfMonth(YearMonth{2025, 3}).empty(), "no ratings in March: empty list");
+    RatingService june;
+    june.rate("raj", 4, d("2025-06-01"));
+    june.rate("ann", 4, d("2025-06-02"));
+    june.rate("ann", 4, d("2025-06-03"));
+    june.rate("kim", 3, d("2025-06-04"));
+    cout &lt;&lt; "stage 3 tied top of Jun 2025: " &lt;&lt; showIds(june.topAgents(YearMonth{2025, 6})) &lt;&lt; "\n";
+    check(june.topAgents(YearMonth{2025, 6}) == vector&lt;string&gt;{"ann", "raj"}, "both tied agents returned");
+
+    // Stage 4: export
+    string csv = s.exportRows(s.averages(), CsvExporter());
+    string json = s.exportRows(s.bestOfMonth(jan), JsonExporter());
+    cout &lt;&lt; "stage 4 csv:\n" &lt;&lt; csv;
+    cout &lt;&lt; "stage 4 json Jan: " &lt;&lt; json &lt;&lt; "\n";
+    string head = "agent,average,ratings\ncarol,4.67,3\n";
+    check(csv.compare(0, head.size(), head) == 0, "csv header and first row");
+    check(json == "[{\"agent\":\"alice\",\"average\":4.50,\"ratings\":2},"
+                  "{\"agent\":\"bob\",\"average\":3.00,\"ratings\":1}]", "json for January");
+    RatingService q;
+    q.rate("smith, j", 4, d("2025-01-05"));
+    string quoted = q.exportRows(q.averages(), CsvExporter());
+    cout &lt;&lt; "stage 4 csv quoting:\n" &lt;&lt; quoted;
+    check(quoted == "agent,average,ratings\n\"smith, j\",4.00,1\n", "a name with a comma is quoted");
+
+    // Bad input is rejected and changes nothing
+    rejects(s, "bob", 0);
+    rejects(s, "bob", 6);
+    rejects(s, "", 4);
+    check(s.averages()[3].count == 1, "bob still has exactly 1 rating");
+
+    // Stage 5: 8 workers x 1000 ratings at the same time; no rating may be lost
+    RatingService c;
+    auto work = [&amp;c](int stars) {
+        for (int k = 0; k &lt; 1000; k++) c.rate("agent" + to_string(k % 3), stars, d("2025-05-01"));
+    };
+#ifdef HAVE_STD_MUTEX
+    vector&lt;thread&gt; threads;
+    for (int t = 0; t &lt; 8; t++) threads.emplace_back(work, t % 5 + 1);
+    for (thread&amp; t : threads) t.join();   // wait for all 8
+#else
+    for (int t = 0; t &lt; 8; t++) work(t % 5 + 1);   // no threads on MinGW 6.3: run the 8 workers in turn
+#endif
+    long long total = 0, monthly = 0;
+    for (const AgentScore&amp; a : c.averages()) total += a.count;
+    for (const AgentScore&amp; a : c.bestOfMonth(YearMonth{2025, 5})) monthly += a.count;
+    cout &lt;&lt; "stage 5 concurrent: " &lt;&lt; show(c.averages()) &lt;&lt; "\n";
+    check(total == 8000, "all 8000 ratings counted");
+    check(monthly == 8000, "all 8000 counted in May too");
+
+    cout &lt;&lt; "All " &lt;&lt; passed &lt;&lt; " checks passed\n";
+    return 0;
+}</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li><code>rate</code> has two halves: first every check (id, stars), then the changes (all-time bucket, then month bucket). A failed check changes nothing.</li>
+    <li><code>Stats.plus</code> returns a new Stats with one more rating. The old one is never edited.</li>
+    <li><code>averages</code> and <code>bestOfMonth</code> copy the totals into rows and sort them with the ranking rule given to the constructor.</li>
+    <li><code>topAgents</code> keeps every row whose average equals the first row's average, so a tie for first returns all tied agents.</li>
+    <li>The CSV exporter puts quotes around a name with a comma (<code>"smith, j"</code>); the JSON exporter puts a backslash before <code>"</code> and <code>\</code> in names.</li>
+    <li><code>main</code> runs 19 checks: rounding, ties, the damped (Bayesian) ranking, months, export, rejected input, and 8 workers adding 1,000 ratings each at the same time.</li>
+  </ul>
+  <h3>How to build and run</h3>
+  <p>C++ note: this machine has g++ 6.3 (MinGW, for Windows), which has no <code>std::mutex</code> or <code>std::thread</code>. So by default the C++ file uses a do-nothing lock, and the 8 workers run one after another. On Linux, add <code>-pthread -DHAVE_STD_MUTEX</code>: the same lines then use a real <code>std::mutex</code> and 8 real threads. Both builds were run (the Linux one with g++ 13.3, also under ThreadSanitizer, a tool that reports unsafe sharing between threads, with no reports), and both print the same lines as Java and Go.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre class="terminal"><code>$ javac -d out Main.java &amp;&amp; java -cp out Main
+stage 1 averages: [carol 4.67 (3), alice 4.50 (2), bob 3.00 (1)]
+stage 2 averages: [carol 4.67 (3), dave 4.50 (4), alice 4.50 (2), bob 3.00 (1)]
+stage 2 alphabetical ties: [amy 4.00 (1), zed 4.00 (1)]
+bayesian (prior 3.8 x 10): [steady 4.90 (100), lucky 5.00 (1)]
+stage 3 Jan 2025: [alice 4.50 (2), bob 3.00 (1)]
+stage 3 Feb 2025: [carol 4.67 (3), dave 4.50 (4)]
+stage 3 top of Feb 2025: [carol]
+stage 3 tied top of Jun 2025: [ann, raj]
+stage 4 csv:
+agent,average,ratings
+carol,4.67,3
+dave,4.50,4
+alice,4.50,2
+bob,3.00,1
+stage 4 json Jan: [{"agent":"alice","average":4.50,"ratings":2},{"agent":"bob","average":3.00,"ratings":1}]
+stage 4 csv quoting:
+agent,average,ratings
+"smith, j",4.00,1
+rejected: stars must be 1..5, got 0
+rejected: stars must be 1..5, got 6
+rejected: agent id required
+stage 5 concurrent: [agent0 2.63 (2672), agent1 2.63 (2664), agent2 2.63 (2664)]
+All 19 checks passed</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre class="terminal"><code>$ go vet . &amp;&amp; go run .
+stage 1 averages: [carol 4.67 (3), alice 4.50 (2), bob 3.00 (1)]
+stage 2 averages: [carol 4.67 (3), dave 4.50 (4), alice 4.50 (2), bob 3.00 (1)]
+stage 2 alphabetical ties: [amy 4.00 (1), zed 4.00 (1)]
+bayesian (prior 3.8 x 10): [steady 4.90 (100), lucky 5.00 (1)]
+stage 3 Jan 2025: [alice 4.50 (2), bob 3.00 (1)]
+stage 3 Feb 2025: [carol 4.67 (3), dave 4.50 (4)]
+stage 3 top of Feb 2025: [carol]
+stage 3 tied top of Jun 2025: [ann, raj]
+stage 4 csv:
+agent,average,ratings
+carol,4.67,3
+dave,4.50,4
+alice,4.50,2
+bob,3.00,1
+stage 4 json Jan: [{"agent":"alice","average":4.50,"ratings":2},{"agent":"bob","average":3.00,"ratings":1}]
+stage 4 csv quoting:
+agent,average,ratings
+"smith, j",4.00,1
+rejected: stars must be 1..5, got 0
+rejected: stars must be 1..5, got 6
+rejected: agent id required
+stage 5 concurrent: [agent0 2.63 (2672), agent1 2.63 (2664), agent2 2.63 (2664)]
+All 19 checks passed</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre class="terminal"><code>$ g++ -std=c++14 -Wall -Wextra main.cpp -o main &amp;&amp; ./main
+stage 1 averages: [carol 4.67 (3), alice 4.50 (2), bob 3.00 (1)]
+stage 2 averages: [carol 4.67 (3), dave 4.50 (4), alice 4.50 (2), bob 3.00 (1)]
+stage 2 alphabetical ties: [amy 4.00 (1), zed 4.00 (1)]
+bayesian (prior 3.8 x 10): [steady 4.90 (100), lucky 5.00 (1)]
+stage 3 Jan 2025: [alice 4.50 (2), bob 3.00 (1)]
+stage 3 Feb 2025: [carol 4.67 (3), dave 4.50 (4)]
+stage 3 top of Feb 2025: [carol]
+stage 3 tied top of Jun 2025: [ann, raj]
+stage 4 csv:
+agent,average,ratings
+carol,4.67,3
+dave,4.50,4
+alice,4.50,2
+bob,3.00,1
+stage 4 json Jan: [{"agent":"alice","average":4.50,"ratings":2},{"agent":"bob","average":3.00,"ratings":1}]
+stage 4 csv quoting:
+agent,average,ratings
+"smith, j",4.00,1
+rejected: stars must be 1..5, got 0
+rejected: stars must be 1..5, got 6
+rejected: agent id required
+stage 5 concurrent: [agent0 2.63 (2672), agent1 2.63 (2664), agent2 2.63 (2664)]
+All 19 checks passed</code></pre>
+    </div>
+  </div>
+  <div class="callout note"><p>Read stage 2 against stage 1. dave (4.50 from 4 ratings) moves ahead of alice (4.50 from 2 ratings) because of the tie-break. carol stays first in February because 14/3 is exactly bigger than 18/4. Stage 5 counts all 8,000 ratings, in all time and in May.</p></div>

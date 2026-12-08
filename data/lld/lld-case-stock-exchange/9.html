@@ -1,0 +1,1339 @@
+
+  <h2>Full code</h2>
+  <p>This is the whole program: exchange, broker and price ticker, plus a demo that checks itself (21 checks). The last step of the demo runs 4 threads that place 8000 random orders at the same time, then proves that no money or shares were created or lost and that the book was never left "crossed" (a best bid at or above the best ask, which should have traded).</p>
+  <div class="callout tip"><p><b>Read in this order</b> (the 10-minute path):</p><ol><li>Part 6, the demo: what happens, step by step.</li><li>Part 4, <code>Broker.place</code>: the rules and the money block, then the call to the exchange.</li><li>Part 2, <code>OrderBook.match</code>: price-time priority on two sorted maps of queues. This is the heart (about 30 lines).</li><li>Part 4 again: <code>onTrade</code> (settlement) and <code>release</code>.</li><li>Skip on the first read: the enums and the money formatting.</li></ol></div>
+  <details class="callout note">
+    <summary>Java, Go and C++ side by side (open if one of them is new to you)</summary>
+    <div class="table-wrap"><table class="table">
+      <thead><tr><th>Idea</th><th>Java</th><th>Go</th><th>C++14</th></tr></thead>
+      <tbody>
+        <tr><td>A class</td><td><code>final class Order { ... }</code></td><td>Go has no classes or inheritance: a <code>struct</code> holds the data and methods are attached to it</td><td><code>struct Order { ... };</code> or <code>class</code></td></tr>
+        <tr><td>An interface</td><td><code>interface TradeListener { ... }</code>, then <code>implements</code></td><td><code>type TradeListener interface { ... }</code>; any type with the method fits, no <code>implements</code> needed</td><td>a struct with only pure virtual methods (<code>= 0</code>), then inherit from it</td></tr>
+        <tr><td>A fixed list of values</td><td><code>enum Side { BUY, SELL }</code></td><td>constants with <code>iota</code> (counts 0, 1, 2 ...)</td><td><code>enum class Side { BUY, SELL };</code></td></tr>
+        <tr><td>Sorted map</td><td><code>TreeMap</code> (with <code>Comparator.reverseOrder()</code> for high-first)</td><td>none built in: a <code>map</code> plus a sorted slice of the prices</td><td><code>std::map</code> (with <code>std::greater</code> for high-first)</td></tr>
+        <tr><td>Queue</td><td><code>ArrayDeque</code></td><td>a slice: add with <code>append</code>, take with <code>s[1:]</code></td><td><code>std::deque</code></td></tr>
+        <tr><td>"This is not allowed"</td><td><code>throw new OrderRejected(..)</code></td><td>return an <code>error</code> as the last result</td><td><code>throw OrderRejected(..)</code></td></tr>
+        <tr><td>Lock</td><td><code>ReentrantLock</code>, or <code>synchronized (obj) { ... }</code></td><td><code>sync.Mutex</code> with <code>Lock()</code> / <code>Unlock()</code></td><td><code>std::mutex</code> with a small <code>LockGuard</code> that unlocks at the end of the block</td></tr>
+        <tr><td>A counter many threads add to</td><td><code>AtomicLong</code></td><td><code>atomic.Int64</code></td><td><code>std::atomic&lt;long long&gt;</code></td></tr>
+        <tr><td>Many things at once</td><td><code>new Thread(..).start()</code>, then <code>join()</code></td><td><code>go f()</code> starts a <b>goroutine</b> (a light thread); <code>sync.WaitGroup</code> waits for them</td><td><code>std::thread</code>, then <code>join()</code></td></tr>
+        <tr><td>Who frees an object</td><td>the garbage collector, when nothing points to it</td><td>the garbage collector, same as Java</td><td><code>std::shared_ptr</code> (freed when the last owner lets go) and <code>std::unique_ptr</code> (one owner)</td></tr>
+      </tbody>
+    </table></div>
+  </details>
+  <p>These are the same files that sit in <code>lld-code/lld-case-stock-exchange/</code>. Each language keeps the whole program in one file. The file is shown here in six parts, in the same order in every language. A comment line that starts with <code>// ----------</code> marks where each part begins. All three print exactly the same 22 lines.</p>
+  <h3 id="code-orders">Part 1: orders and trades</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// Stock exchange + broker (trading client) in Java 21, one file.
+// Build and run:  javac Main.java &amp;&amp; java Main
+// Money is kept in paise (1 rupee = 100 paise) in a long, never in a double.
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+import java.util.concurrent.locks.*;
+
+// ---------- 1. orders and trades
+enum Side { BUY, SELL }
+enum OrderType { LIMIT, MARKET }      // LIMIT: "at this price or better". MARKET: "at the best price now"
+enum OrderStatus { OPEN, PARTIALLY_FILLED, FILLED, CANCELLED, REJECTED }
+
+final class Money {
+    // 150050 paise -&gt; "1500.50"
+    static String fmt(long paise) { return String.format("%d.%02d", paise / 100, paise % 100); }
+}
+
+final class Order {
+    final String id, userId, symbol;
+    final Side side;
+    final OrderType type;
+    final long limitPrice;            // paise; a MARKET order does not use it
+    final int qty;
+    final long seq;                   // arrival number: smaller means it came earlier
+    // Changed only while the book's lock is held. volatile: other threads always see the newest value.
+    private volatile int filled = 0;
+    private volatile OrderStatus status = OrderStatus.OPEN;
+
+    Order(String id, String userId, String symbol, Side side, OrderType type, long limitPrice, int qty, long seq) {
+        this.id = id; this.userId = userId; this.symbol = symbol; this.side = side;
+        this.type = type; this.limitPrice = limitPrice; this.qty = qty; this.seq = seq;
+    }
+    int filled() { return filled; }
+    int remaining() { return qty - filled; }
+    OrderStatus status() { return status; }
+    void fill(int q) {
+        filled += q;
+        status = remaining() == 0 ? OrderStatus.FILLED : OrderStatus.PARTIALLY_FILLED;
+    }
+    void cancel() { status = OrderStatus.CANCELLED; }
+    void reject() { status = OrderStatus.REJECTED; }
+    public String toString() {
+        String price = type == OrderType.MARKET ? " MKT" : " @" + Money.fmt(limitPrice);
+        return id + "(" + side + " " + qty + price + ", filled " + filled + ", " + status + ")";
+    }
+}
+
+// One match between a buyer and a seller. It never changes after it is made.
+final class Trade {
+    final long id;
+    final String symbol, buyOrderId, sellOrderId, buyer, seller;
+    final long price;
+    final int qty;
+    Trade(long id, String symbol, Order buy, Order sell, long price, int qty) {
+        this.id = id; this.symbol = symbol; this.buyOrderId = buy.id; this.sellOrderId = sell.id;
+        this.buyer = buy.userId; this.seller = sell.userId; this.price = price; this.qty = qty;
+    }
+    public String toString() {
+        return "T" + id + " " + symbol + " " + qty + " @ " + Money.fmt(price) + " (" + buyOrderId + " x " + sellOrderId + ")";
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// Stock exchange + broker (trading client) in Go, one file.
+// Run:  go run main.go
+// Money is kept in paise (1 rupee = 100 paise) in an int64, never in a float.
+package main
+
+import (
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+// ---------- 1. orders and trades
+type Side int
+type OrderType int
+type OrderStatus int
+
+const (
+	Buy Side = iota
+	Sell
+)
+const (
+	Limit  OrderType = iota // "at this price or better"
+	Market                  // "at the best price now"
+)
+const (
+	Open OrderStatus = iota
+	PartiallyFilled
+	Filled
+	Cancelled
+	Rejected
+)
+
+func (s Side) String() string { return [...]string{"BUY", "SELL"}[s] }
+func (s OrderStatus) String() string {
+	return [...]string{"OPEN", "PARTIALLY_FILLED", "FILLED", "CANCELLED", "REJECTED"}[s]
+}
+
+// Money formats paise: 150050 -&gt; "1500.50".
+func Money(paise int64) string { return fmt.Sprintf("%d.%02d", paise/100, paise%100) }
+
+type Order struct {
+	ID, UserID, Symbol string
+	Side               Side
+	Type               OrderType
+	LimitPrice         int64 // paise; a Market order does not use it
+	Qty                int
+	Seq                int64 // arrival number: smaller means it came earlier
+	// Filled and Status change only while the book's lock is held.
+	Filled int
+	Status OrderStatus
+}
+
+func (o *Order) Remaining() int { return o.Qty - o.Filled }
+func (o *Order) Fill(q int) {
+	o.Filled += q
+	if o.Remaining() == 0 {
+		o.Status = Filled
+	} else {
+		o.Status = PartiallyFilled
+	}
+}
+func (o *Order) String() string {
+	price := " MKT"
+	if o.Type == Limit {
+		price = " @" + Money(o.LimitPrice)
+	}
+	return fmt.Sprintf("%s(%s %d%s, filled %d, %s)", o.ID, o.Side, o.Qty, price, o.Filled, o.Status)
+}
+
+// Trade is one match between a buyer and a seller. It never changes after it is made.
+type Trade struct {
+	ID                                             int64
+	Symbol, BuyOrderID, SellOrderID, Buyer, Seller string
+	Price                                          int64
+	Qty                                            int
+}
+
+func (t Trade) String() string {
+	return fmt.Sprintf("T%d %s %d @ %s (%s x %s)", t.ID, t.Symbol, t.Qty, Money(t.Price), t.BuyOrderID, t.SellOrderID)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Stock exchange + broker (trading client) in C++14, one file.
+// Windows (MinGW g++ 6.3): g++ -std=c++14 -Wall -Wextra -O2 -o main.exe main.cpp &amp;&amp; main.exe
+// Linux (real locks):      g++ -std=c++14 -Wall -Wextra -O2 -pthread -DHAVE_STD_MUTEX -o main main.cpp &amp;&amp; ./main
+// Money is kept in paise (1 rupee = 100 paise) in a long long, never in a double.
+#include &lt;algorithm&gt;
+#include &lt;atomic&gt;
+#include &lt;cstdlib&gt;
+#include &lt;deque&gt;
+#include &lt;functional&gt;
+#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+// With -DHAVE_STD_MUTEX (Linux) the lock is a real std::mutex and step 7 uses 4 real threads.
+// MinGW.org g++ 6.3 on Windows has no std::mutex or std::thread, so there the lock is an empty class
+// with the same lock()/unlock() and the 4 workers of step 7 run one after another.
+#ifdef HAVE_STD_MUTEX
+#include &lt;mutex&gt;
+#include &lt;thread&gt;
+typedef std::mutex Mutex;
+#else
+struct Mutex { void lock() {} void unlock() {} };
+#endif
+
+// Holds the lock until the end of the { } block, then releases it (even if an error is thrown).
+class LockGuard {
+    Mutex&amp; m_;
+public:
+    explicit LockGuard(Mutex&amp; m) : m_(m) { m_.lock(); }
+    ~LockGuard() { m_.unlock(); }
+    LockGuard(const LockGuard&amp;) = delete;
+    LockGuard&amp; operator=(const LockGuard&amp;) = delete;
+};
+
+// ---------- 1. orders and trades
+enum class Side { BUY, SELL };
+enum class OrderType { LIMIT, MARKET };   // LIMIT: "at this price or better". MARKET: "at the best price now"
+enum class OrderStatus { OPEN, PARTIALLY_FILLED, FILLED, CANCELLED, REJECTED };
+
+const char* name(Side s) { return s == Side::BUY ? "BUY" : "SELL"; }
+const char* name(OrderStatus s) {
+    static const char* names[] = {"OPEN", "PARTIALLY_FILLED", "FILLED", "CANCELLED", "REJECTED"};
+    return names[static_cast&lt;int&gt;(s)];
+}
+
+// 150050 paise -&gt; "1500.50"
+std::string money(long long paise) {
+    long long cents = paise % 100;
+    return std::to_string(paise / 100) + "." + (cents &lt; 10 ? "0" : "") + std::to_string(cents);
+}
+
+struct Order {
+    std::string id, userId, symbol;
+    Side side;
+    OrderType type;
+    long long limitPrice;             // paise; a MARKET order does not use it
+    int qty;
+    long long seq;                    // arrival number: smaller means it came earlier
+    // filled and status change only while the book's lock is held
+    int filled = 0;
+    OrderStatus status = OrderStatus::OPEN;
+
+    int remaining() const { return qty - filled; }
+    void fill(int q) {
+        filled += q;
+        status = remaining() == 0 ? OrderStatus::FILLED : OrderStatus::PARTIALLY_FILLED;
+    }
+    std::string str() const {
+        std::string price = type == OrderType::MARKET ? " MKT" : " @" + money(limitPrice);
+        return id + "(" + name(side) + " " + std::to_string(qty) + price + ", filled " +
+               std::to_string(filled) + ", " + name(status) + ")";
+    }
+};
+
+// One match between a buyer and a seller. It never changes after it is made.
+struct Trade {
+    long long id;
+    std::string symbol, buyOrderId, sellOrderId, buyer, seller;
+    long long price;
+    int qty;
+    std::string str() const {
+        return "T" + std::to_string(id) + " " + symbol + " " + std::to_string(qty) + " @ " + money(price) +
+               " (" + buyOrderId + " x " + sellOrderId + ")";
+    }
+};
+
+typedef std::shared_ptr&lt;Order&gt; OrderPtr;</code></pre>
+    </div>
+  </div>
+  <ul>
+    <li><code>Order</code> keeps what was asked (side, type, price, quantity) and what has happened so far (<code>filled</code>, <code>status</code>). <code>fill(q)</code> moves the status to PARTIALLY_FILLED or FILLED.</li>
+    <li><code>seq</code> is the arrival number. We do not need to compare it in the book, because the queue at each price already keeps arrival order, but it is useful for replay and audits.</li>
+    <li>In Java, <code>filled</code> and <code>status</code> are <code>volatile</code>: a write by one thread is always seen by other threads. They are only written while the book lock is held.</li>
+    <li>The C++ file starts with a lock helper. On Linux it is a real <code>std::mutex</code>. The Windows compiler used here (MinGW g++ 6.3) has no <code>std::mutex</code>, so there it is an empty stand-in and the demo runs without threads.</li>
+  </ul>
+  <h3 id="code-book">Part 2: the order book (matching)</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// ---------- 2. the order book
+// One book per stock. Each side maps a price to a queue of orders, oldest first.
+final class OrderBook {
+    final String symbol;
+    private final TreeMap&lt;Long, ArrayDeque&lt;Order&gt;&gt; bids = new TreeMap&lt;&gt;(Comparator.reverseOrder()); // buyers: highest first
+    private final TreeMap&lt;Long, ArrayDeque&lt;Order&gt;&gt; asks = new TreeMap&lt;&gt;();                          // sellers: lowest first
+    private final Map&lt;String, Order&gt; resting = new HashMap&lt;&gt;();   // id -&gt; order waiting in the book
+    private long lastPrice;
+    final ReentrantLock lock = new ReentrantLock(true);           // one order at a time per stock
+
+    OrderBook(String symbol, long openPrice) { this.symbol = symbol; this.lastPrice = openPrice; }
+    long lastPrice() { return lastPrice; }
+
+    // Match the incoming order. What is left waits in the book (LIMIT) or is cancelled (MARKET).
+    List&lt;Trade&gt; match(Order in, AtomicLong tradeIds) {
+        List&lt;Trade&gt; trades = new ArrayList&lt;&gt;();
+        TreeMap&lt;Long, ArrayDeque&lt;Order&gt;&gt; other = in.side == Side.BUY ? asks : bids;
+        while (in.remaining() &gt; 0 &amp;&amp; !other.isEmpty()) {
+            long price = other.firstKey();                        // best price on the other side
+            if (in.type == OrderType.LIMIT &amp;&amp; !crosses(in, price)) break;
+            ArrayDeque&lt;Order&gt; level = other.get(price);
+            Order maker = level.peekFirst();                      // the oldest order at that price
+            int q = Math.min(in.remaining(), maker.remaining());
+            in.fill(q);
+            maker.fill(q);
+            lastPrice = price;                                    // the trade is at the waiting order's price
+            Order buy = in.side == Side.BUY ? in : maker;
+            Order sell = in.side == Side.BUY ? maker : in;
+            trades.add(new Trade(tradeIds.incrementAndGet(), symbol, buy, sell, price, q));
+            if (maker.remaining() == 0) { level.pollFirst(); resting.remove(maker.id); }
+            if (level.isEmpty()) other.remove(price);             // never keep an empty price level
+        }
+        if (in.remaining() &gt; 0) {
+            if (in.type == OrderType.LIMIT) {
+                TreeMap&lt;Long, ArrayDeque&lt;Order&gt;&gt; mine = in.side == Side.BUY ? bids : asks;
+                ArrayDeque&lt;Order&gt; level = mine.get(in.limitPrice);
+                if (level == null) { level = new ArrayDeque&lt;&gt;(); mine.put(in.limitPrice, level); }
+                level.addLast(in);                                // join the back of the queue
+                resting.put(in.id, in);
+            } else {
+                in.cancel();                                      // market order: fill now or never (IOC)
+            }
+        }
+        return trades;
+    }
+    // A buy crosses when it pays at least the ask; a sell crosses when it takes at most the bid.
+    private static boolean crosses(Order in, long price) {
+        return in.side == Side.BUY ? in.limitPrice &gt;= price : in.limitPrice &lt;= price;
+    }
+    Order cancel(String orderId) {
+        Order o = resting.remove(orderId);
+        if (o == null) return null;                               // already filled or cancelled
+        TreeMap&lt;Long, ArrayDeque&lt;Order&gt;&gt; side = o.side == Side.BUY ? bids : asks;
+        ArrayDeque&lt;Order&gt; level = side.get(o.limitPrice);
+        level.remove(o);
+        if (level.isEmpty()) side.remove(o.limitPrice);
+        o.cancel();
+        return o;
+    }
+    long bestBid() { return bids.isEmpty() ? -1 : bids.firstKey(); }   // -1 means "none"
+    long bestAsk() { return asks.isEmpty() ? -1 : asks.firstKey(); }
+    String depth() {                                              // asks high to low, then bids high to low
+        StringBuilder sb = new StringBuilder(symbol + " asks:");
+        for (Map.Entry&lt;Long, ArrayDeque&lt;Order&gt;&gt; e : asks.descendingMap().entrySet())
+            sb.append(' ').append(Money.fmt(e.getKey())).append('x').append(sum(e.getValue()));
+        sb.append(" | bids:");
+        for (Map.Entry&lt;Long, ArrayDeque&lt;Order&gt;&gt; e : bids.entrySet())
+            sb.append(' ').append(Money.fmt(e.getKey())).append('x').append(sum(e.getValue()));
+        return sb.toString();
+    }
+    private static int sum(ArrayDeque&lt;Order&gt; level) {
+        int s = 0;
+        for (Order o : level) s += o.remaining();
+        return s;
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// ---------- 2. the order book
+// One book per stock. Each side maps a price to a queue of orders, oldest first.
+// Go has no sorted map, so each side also keeps a sorted slice of its prices.
+type bookSide struct {
+	levels map[int64][]*Order
+	prices []int64 // sorted so that prices[0] is the best price
+	desc   bool    // true for bids (highest first)
+}
+
+func newSide(desc bool) *bookSide { return &amp;bookSide{levels: map[int64][]*Order{}, desc: desc} }
+func (s *bookSide) empty() bool   { return len(s.prices) == 0 }
+func (s *bookSide) best() int64   { return s.prices[0] }
+func (s *bookSide) add(price int64, o *Order) {
+	if _, ok := s.levels[price]; !ok { // a new price level: insert it in sorted order
+		i := sort.Search(len(s.prices), func(i int) bool {
+			if s.desc {
+				return s.prices[i] &lt; price
+			}
+			return s.prices[i] &gt; price
+		})
+		s.prices = append(s.prices, 0)
+		copy(s.prices[i+1:], s.prices[i:])
+		s.prices[i] = price
+	}
+	s.levels[price] = append(s.levels[price], o) // join the back of the queue
+}
+func (s *bookSide) removeLevel(price int64) { // never keep an empty price level
+	delete(s.levels, price)
+	for i, p := range s.prices {
+		if p == price {
+			s.prices = append(s.prices[:i], s.prices[i+1:]...)
+			return
+		}
+	}
+}
+
+type OrderBook struct {
+	mu        sync.Mutex // one order at a time per stock
+	Symbol    string
+	bids      *bookSide         // buyers: highest first
+	asks      *bookSide         // sellers: lowest first
+	resting   map[string]*Order // id -&gt; order waiting in the book
+	lastPrice int64
+}
+
+func NewOrderBook(symbol string, openPrice int64) *OrderBook {
+	return &amp;OrderBook{Symbol: symbol, bids: newSide(true), asks: newSide(false),
+		resting: map[string]*Order{}, lastPrice: openPrice}
+}
+
+// match matches the incoming order. What is left waits in the book (Limit) or is cancelled (Market).
+// The caller holds b.mu.
+func (b *OrderBook) match(in *Order, tradeIDs *atomic.Int64) []Trade {
+	var trades []Trade
+	other := b.bids
+	if in.Side == Buy {
+		other = b.asks
+	}
+	for in.Remaining() &gt; 0 &amp;&amp; !other.empty() {
+		price := other.best() // best price on the other side
+		if in.Type == Limit &amp;&amp; !crosses(in, price) {
+			break
+		}
+		maker := other.levels[price][0] // the oldest order at that price
+		q := min(in.Remaining(), maker.Remaining())
+		in.Fill(q)
+		maker.Fill(q)
+		b.lastPrice = price // the trade is at the waiting order's price
+		buy, sell := in, maker
+		if in.Side == Sell {
+			buy, sell = maker, in
+		}
+		trades = append(trades, Trade{ID: tradeIDs.Add(1), Symbol: b.Symbol, BuyOrderID: buy.ID,
+			SellOrderID: sell.ID, Buyer: buy.UserID, Seller: sell.UserID, Price: price, Qty: q})
+		if maker.Remaining() == 0 {
+			other.levels[price] = other.levels[price][1:]
+			delete(b.resting, maker.ID)
+		}
+		if len(other.levels[price]) == 0 {
+			other.removeLevel(price)
+		}
+	}
+	if in.Remaining() &gt; 0 {
+		if in.Type == Limit {
+			mine := b.asks
+			if in.Side == Buy {
+				mine = b.bids
+			}
+			mine.add(in.LimitPrice, in)
+			b.resting[in.ID] = in
+		} else {
+			in.Status = Cancelled // market order: fill now or never (IOC)
+		}
+	}
+	return trades
+}
+
+// crosses: a buy crosses when it pays at least the ask; a sell when it takes at most the bid.
+func crosses(in *Order, price int64) bool {
+	if in.Side == Buy {
+		return in.LimitPrice &gt;= price
+	}
+	return in.LimitPrice &lt;= price
+}
+
+func (b *OrderBook) cancel(orderID string) *Order {
+	o, ok := b.resting[orderID]
+	if !ok {
+		return nil // already filled or cancelled
+	}
+	delete(b.resting, orderID)
+	side := b.asks
+	if o.Side == Buy {
+		side = b.bids
+	}
+	level := side.levels[o.LimitPrice]
+	for i, x := range level {
+		if x == o {
+			side.levels[o.LimitPrice] = append(level[:i:i], level[i+1:]...)
+			break
+		}
+	}
+	if len(side.levels[o.LimitPrice]) == 0 {
+		side.removeLevel(o.LimitPrice)
+	}
+	o.Status = Cancelled
+	return o
+}
+
+// BestBid and BestAsk return -1 when that side is empty.
+func (b *OrderBook) BestBid() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.bids.empty() {
+		return -1
+	}
+	return b.bids.best()
+}
+func (b *OrderBook) BestAsk() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.asks.empty() {
+		return -1
+	}
+	return b.asks.best()
+}
+
+// Depth prints asks high to low, then bids high to low.
+func (b *OrderBook) Depth() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var sb strings.Builder
+	sb.WriteString(b.Symbol + " asks:")
+	for i := len(b.asks.prices) - 1; i &gt;= 0; i-- {
+		p := b.asks.prices[i]
+		fmt.Fprintf(&amp;sb, " %sx%d", Money(p), sum(b.asks.levels[p]))
+	}
+	sb.WriteString(" | bids:")
+	for _, p := range b.bids.prices {
+		fmt.Fprintf(&amp;sb, " %sx%d", Money(p), sum(b.bids.levels[p]))
+	}
+	return sb.String()
+}
+
+func sum(level []*Order) int {
+	s := 0
+	for _, o := range level {
+		s += o.Remaining()
+	}
+	return s
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// ---------- 2. the order book
+// One book per stock. Each side maps a price to a queue of orders, oldest first.
+class OrderBook {
+    typedef std::deque&lt;OrderPtr&gt; Level;
+    std::map&lt;long long, Level, std::greater&lt;long long&gt;&gt; bids_;   // buyers: highest first
+    std::map&lt;long long, Level&gt; asks_;                            // sellers: lowest first
+    std::map&lt;std::string, OrderPtr&gt; resting_;                    // id -&gt; order waiting in the book
+    long long lastPrice_;
+
+    // A buy crosses when it pays at least the ask; a sell crosses when it takes at most the bid.
+    static bool crosses(const Order&amp; in, long long price) {
+        return in.side == Side::BUY ? in.limitPrice &gt;= price : in.limitPrice &lt;= price;
+    }
+    // The loop is the same for both sides; a template lets it take either kind of map.
+    template &lt;class Side_&gt;
+    void sweep(Order&amp; in, Side_&amp; other, std::atomic&lt;long long&gt;&amp; tradeIds, std::vector&lt;Trade&gt;&amp; out) {
+        while (in.remaining() &gt; 0 &amp;&amp; !other.empty()) {
+            auto best = other.begin();                            // best price on the other side
+            long long price = best-&gt;first;
+            if (in.type == OrderType::LIMIT &amp;&amp; !crosses(in, price)) break;
+            Level&amp; level = best-&gt;second;
+            Order&amp; maker = *level.front();                        // the oldest order at that price
+            int q = std::min(in.remaining(), maker.remaining());
+            in.fill(q);
+            maker.fill(q);
+            lastPrice_ = price;                                   // the trade is at the waiting order's price
+            const Order&amp; buy = in.side == Side::BUY ? in : maker;
+            const Order&amp; sell = in.side == Side::BUY ? maker : in;
+            out.push_back(Trade{++tradeIds, symbol, buy.id, sell.id, buy.userId, sell.userId, price, q});
+            if (maker.remaining() == 0) { resting_.erase(maker.id); level.pop_front(); }
+            if (level.empty()) other.erase(best);                 // never keep an empty price level
+        }
+    }
+    template &lt;class Side_&gt;
+    static void removeFrom(Side_&amp; side, const OrderPtr&amp; o) {
+        auto it = side.find(o-&gt;limitPrice);
+        Level&amp; level = it-&gt;second;
+        level.erase(std::find(level.begin(), level.end(), o));
+        if (level.empty()) side.erase(it);
+    }
+    template &lt;class Side_&gt;
+    static int sum(const Side_&amp; side, long long price) {
+        int s = 0;
+        for (const OrderPtr&amp; o : side.at(price)) s += o-&gt;remaining();
+        return s;
+    }
+public:
+    const std::string symbol;
+    Mutex lock;                                                   // one order at a time per stock
+
+    OrderBook(const std::string&amp; sym, long long openPrice) : lastPrice_(openPrice), symbol(sym) {}
+    long long lastPrice() const { return lastPrice_; }
+
+    // Match the incoming order. What is left waits in the book (LIMIT) or is cancelled (MARKET).
+    std::vector&lt;Trade&gt; match(const OrderPtr&amp; in, std::atomic&lt;long long&gt;&amp; tradeIds) {
+        std::vector&lt;Trade&gt; trades;
+        if (in-&gt;side == Side::BUY) sweep(*in, asks_, tradeIds, trades);
+        else sweep(*in, bids_, tradeIds, trades);
+        if (in-&gt;remaining() &gt; 0) {
+            if (in-&gt;type == OrderType::LIMIT) {
+                if (in-&gt;side == Side::BUY) bids_[in-&gt;limitPrice].push_back(in);   // join the back of the queue
+                else asks_[in-&gt;limitPrice].push_back(in);
+                resting_[in-&gt;id] = in;
+            } else {
+                in-&gt;status = OrderStatus::CANCELLED;              // market order: fill now or never (IOC)
+            }
+        }
+        return trades;
+    }
+    OrderPtr cancel(const std::string&amp; orderId) {
+        auto it = resting_.find(orderId);
+        if (it == resting_.end()) return nullptr;                 // already filled or cancelled
+        OrderPtr o = it-&gt;second;
+        resting_.erase(it);
+        if (o-&gt;side == Side::BUY) removeFrom(bids_, o);
+        else removeFrom(asks_, o);
+        o-&gt;status = OrderStatus::CANCELLED;
+        return o;
+    }
+    long long bestBid() const { return bids_.empty() ? -1 : bids_.begin()-&gt;first; }   // -1 means "none"
+    long long bestAsk() const { return asks_.empty() ? -1 : asks_.begin()-&gt;first; }
+    std::string depth() const {                                   // asks high to low, then bids high to low
+        std::string s = symbol + " asks:";
+        for (auto it = asks_.rbegin(); it != asks_.rend(); ++it)
+            s += " " + money(it-&gt;first) + "x" + std::to_string(sum(asks_, it-&gt;first));
+        s += " | bids:";
+        for (auto it = bids_.begin(); it != bids_.end(); ++it)
+            s += " " + money(it-&gt;first) + "x" + std::to_string(sum(bids_, it-&gt;first));
+        return s;
+    }
+};</code></pre>
+    </div>
+  </div>
+  <ul>
+    <li><code>other</code> is the opposite side: asks for a buy, bids for a sell. Its first key is always the best price.</li>
+    <li>The loop stops when the order is filled, the other side is empty, or (for a limit order) the best price no longer <b>crosses</b>.</li>
+    <li><code>maker</code> is the first order in the queue at that price: the oldest. Both orders are filled by <code>min(remaining, remaining)</code>, and the trade uses the maker's price.</li>
+    <li>A filled maker leaves its queue, and an empty queue leaves the map. Whatever is left of a limit order joins the back of its own queue. A market order's leftover is cancelled.</li>
+    <li>The Go version keeps a sorted slice of prices next to the map, because Go has no sorted map. Adding a new price uses <code>sort.Search</code> to find its place.</li>
+  </ul>
+  <h3 id="code-exchange">Part 3: the exchange</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// ---------- 3. the exchange
+// Observer: anyone who wants to hear about trades (broker, price ticker, alerts).
+interface TradeListener { void onTrade(Trade t); }
+
+final class Exchange {
+    private final ConcurrentHashMap&lt;String, OrderBook&gt; books = new ConcurrentHashMap&lt;&gt;();
+    private final List&lt;TradeListener&gt; listeners = new CopyOnWriteArrayList&lt;&gt;();
+    private final AtomicLong seq = new AtomicLong(), tradeIds = new AtomicLong();
+
+    void listStock(String symbol, long openPrice) {
+        if (books.putIfAbsent(symbol, new OrderBook(symbol, openPrice)) != null)
+            throw new IllegalArgumentException("already listed: " + symbol);
+    }
+    void subscribe(TradeListener l) { listeners.add(l); }
+    long nextSeq() { return seq.incrementAndGet(); }
+    OrderBook book(String symbol) {
+        OrderBook b = books.get(symbol);
+        if (b == null) throw new IllegalArgumentException("unknown symbol " + symbol);
+        return b;
+    }
+    long lastPrice(String symbol) {
+        OrderBook b = book(symbol);
+        b.lock.lock();
+        try { return b.lastPrice(); } finally { b.lock.unlock(); }
+    }
+    List&lt;Trade&gt; submit(Order o) {
+        OrderBook b = book(o.symbol);
+        b.lock.lock();                                            // one order at a time for this stock
+        try {
+            List&lt;Trade&gt; trades = b.match(o, tradeIds);
+            for (Trade t : trades)                                // tell every listener, in trade order
+                for (TradeListener l : listeners) l.onTrade(t);
+            return trades;
+        } finally { b.lock.unlock(); }
+    }
+    Order cancel(String symbol, String orderId) {
+        OrderBook b = book(symbol);
+        b.lock.lock();
+        try { return b.cancel(orderId); } finally { b.lock.unlock(); }
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// ---------- 3. the exchange
+// TradeListener is the Observer: anyone who wants to hear about trades.
+type TradeListener interface {
+	OnTrade(t Trade)
+}
+
+type Exchange struct {
+	mu        sync.Mutex // guards books and listeners (held only for a moment)
+	books     map[string]*OrderBook
+	listeners []TradeListener
+	seq       atomic.Int64
+	tradeIDs  atomic.Int64
+}
+
+func NewExchange() *Exchange { return &amp;Exchange{books: map[string]*OrderBook{}} }
+
+func (e *Exchange) ListStock(symbol string, openPrice int64) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, ok := e.books[symbol]; ok {
+		return errors.New("already listed: " + symbol)
+	}
+	e.books[symbol] = NewOrderBook(symbol, openPrice)
+	return nil
+}
+func (e *Exchange) Subscribe(l TradeListener) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.listeners = append(e.listeners, l)
+}
+func (e *Exchange) NextSeq() int64 { return e.seq.Add(1) }
+func (e *Exchange) Book(symbol string) *OrderBook {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	b, ok := e.books[symbol]
+	if !ok {
+		panic("unknown symbol " + symbol)
+	}
+	return b
+}
+func (e *Exchange) LastPrice(symbol string) int64 {
+	b := e.Book(symbol)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.lastPrice
+}
+func (e *Exchange) Submit(o *Order) []Trade {
+	b := e.Book(o.Symbol)
+	e.mu.Lock()
+	listeners := append([]TradeListener(nil), e.listeners...) // a copy, so we can let go of e.mu
+	e.mu.Unlock()
+	b.mu.Lock() // one order at a time for this stock
+	defer b.mu.Unlock()
+	trades := b.match(o, &amp;e.tradeIDs)
+	for _, t := range trades { // tell every listener, in trade order
+		for _, l := range listeners {
+			l.OnTrade(t)
+		}
+	}
+	return trades
+}
+func (e *Exchange) Cancel(symbol, orderID string) *Order {
+	b := e.Book(symbol)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.cancel(orderID)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// ---------- 3. the exchange
+// Observer: anyone who wants to hear about trades (broker, price ticker, alerts).
+// A struct with only pure virtual methods (= 0) is how C++ writes an interface.
+struct TradeListener {
+    virtual ~TradeListener() {}
+    virtual void onTrade(const Trade&amp; t) = 0;
+};
+
+class Exchange {
+    Mutex mu_;                                                    // guards books_ and listeners_ (held only for a moment)
+    std::map&lt;std::string, std::unique_ptr&lt;OrderBook&gt;&gt; books_;
+    std::vector&lt;TradeListener*&gt; listeners_;                       // not owned
+    std::atomic&lt;long long&gt; seq_{0}, tradeIds_{0};
+public:
+    void listStock(const std::string&amp; symbol, long long openPrice) {
+        LockGuard g(mu_);
+        if (books_.count(symbol)) throw std::invalid_argument("already listed: " + symbol);
+        books_[symbol] = std::make_unique&lt;OrderBook&gt;(symbol, openPrice);
+    }
+    void subscribe(TradeListener* l) { LockGuard g(mu_); listeners_.push_back(l); }
+    long long nextSeq() { return ++seq_; }
+    OrderBook&amp; book(const std::string&amp; symbol) {
+        LockGuard g(mu_);
+        auto it = books_.find(symbol);
+        if (it == books_.end()) throw std::invalid_argument("unknown symbol " + symbol);
+        return *it-&gt;second;
+    }
+    long long lastPrice(const std::string&amp; symbol) {
+        OrderBook&amp; b = book(symbol);
+        LockGuard g(b.lock);
+        return b.lastPrice();
+    }
+    std::vector&lt;Trade&gt; submit(const OrderPtr&amp; o) {
+        OrderBook&amp; b = book(o-&gt;symbol);
+        std::vector&lt;TradeListener*&gt; listeners;
+        { LockGuard g(mu_); listeners = listeners_; }             // a copy, so we can let go of mu_
+        LockGuard g(b.lock);                                      // one order at a time for this stock
+        std::vector&lt;Trade&gt; trades = b.match(o, tradeIds_);
+        for (const Trade&amp; t : trades)                             // tell every listener, in trade order
+            for (TradeListener* l : listeners) l-&gt;onTrade(t);
+        return trades;
+    }
+    OrderPtr cancel(const std::string&amp; symbol, const std::string&amp; orderId) {
+        OrderBook&amp; b = book(symbol);
+        LockGuard g(b.lock);
+        return b.cancel(orderId);
+    }
+};</code></pre>
+    </div>
+  </div>
+  <ul>
+    <li>One <code>OrderBook</code> per stock. <code>submit</code> takes that book's lock, so orders for one stock are matched one at a time.</li>
+    <li>After matching, every trade goes to every listener, still under the book lock. That keeps settlement in the same order as the trades.</li>
+    <li><code>lastPrice</code> also takes the book lock, because matching changes the last price.</li>
+    <li>In Go and C++, the exchange's own small lock guards the map of books and the listener list. It is held only for a moment and never while waiting for another lock.</li>
+  </ul>
+  <h3 id="code-broker">Part 4: the broker (accounts, rules, settlement)</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// ---------- 4. the broker
+// One user's wallet. Free money can be spent; blocked money is kept for open orders.
+final class Account {
+    final String userId;
+    long cash, blockedCash;                                       // paise
+    final Map&lt;String, Integer&gt; shares = new HashMap&lt;&gt;(), blockedShares = new HashMap&lt;&gt;();
+    Account(String userId, long cash) { this.userId = userId; this.cash = cash; }
+    static void add(Map&lt;String, Integer&gt; m, String symbol, int delta) { m.put(symbol, m.getOrDefault(symbol, 0) + delta); }
+    int free(String symbol) { return shares.getOrDefault(symbol, 0); }
+    synchronized String describe(String symbol) {
+        return userId + ": cash " + Money.fmt(cash) + ", blocked " + Money.fmt(blockedCash) + ", " + symbol + " "
+                + free(symbol) + " shares, blocked " + blockedShares.getOrDefault(symbol, 0);
+    }
+}
+
+class OrderRejected extends RuntimeException {
+    OrderRejected(String reason) { super(reason); }
+}
+
+// Checks before an order goes to the exchange. Each rule is one small class; all of them run, in order.
+interface OrderRule { void check(Order o, Account a, long lastPrice, long blockPerShare); }
+
+final class QuantityRule implements OrderRule {
+    public void check(Order o, Account a, long last, long block) {
+        if (o.qty &lt;= 0) throw new OrderRejected("quantity must be positive");
+    }
+}
+final class PriceBandRule implements OrderRule {                  // limit price within +-band% of the last trade
+    private final int bandPercent;
+    PriceBandRule(int bandPercent) { this.bandPercent = bandPercent; }
+    public void check(Order o, Account a, long last, long block) {
+        if (o.type == OrderType.MARKET) return;
+        long lo = last * (100 - bandPercent) / 100, hi = last * (100 + bandPercent) / 100;
+        if (o.limitPrice &lt; lo || o.limitPrice &gt; hi)
+            throw new OrderRejected("price " + Money.fmt(o.limitPrice) + " outside band " + Money.fmt(lo) + "-" + Money.fmt(hi));
+    }
+}
+final class FundsRule implements OrderRule {
+    public void check(Order o, Account a, long last, long block) {
+        if (o.side == Side.BUY &amp;&amp; a.cash &lt; block * o.qty) throw new OrderRejected("insufficient funds");
+        if (o.side == Side.SELL &amp;&amp; a.free(o.symbol) &lt; o.qty) throw new OrderRejected("insufficient shares");
+    }
+}
+
+// The trading client (think Zerodha): users, wallets, orders and history. It settles every trade it hears about.
+final class Broker implements TradeListener {
+    private final Exchange ex;
+    private final int bandPercent;
+    private final Map&lt;String, Account&gt; accounts = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Order&gt; orders = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Long&gt; blockPerShare = new ConcurrentHashMap&lt;&gt;();   // order id -&gt; paise blocked per share
+    private final Map&lt;String, List&lt;Trade&gt;&gt; history = new ConcurrentHashMap&lt;&gt;();
+    private final List&lt;OrderRule&gt; rules;
+    private final AtomicLong ids = new AtomicLong();
+
+    Broker(Exchange ex, int bandPercent) {
+        this.ex = ex;
+        this.bandPercent = bandPercent;
+        this.rules = List.of(new QuantityRule(), new PriceBandRule(bandPercent), new FundsRule());
+        ex.subscribe(this);
+    }
+    void register(String userId, long cash) {
+        accounts.put(userId, new Account(userId, cash));
+        history.put(userId, new CopyOnWriteArrayList&lt;&gt;());
+    }
+    void depositShares(String userId, String symbol, int qty) {
+        Account a = acct(userId);
+        synchronized (a) { Account.add(a.shares, symbol, qty); }
+    }
+    Account acct(String userId) {
+        Account a = accounts.get(userId);
+        if (a == null) throw new IllegalArgumentException("unknown user " + userId);
+        return a;
+    }
+
+    Order place(String userId, String symbol, Side side, OrderType type, long limitPrice, int qty) {
+        Account a = acct(userId);
+        long last = ex.lastPrice(symbol);
+        // money to block per share: the limit price, or the top of the band for a market order
+        long block = type == OrderType.LIMIT ? limitPrice : last * (100 + bandPercent) / 100;
+        Order o = new Order("O" + ids.incrementAndGet(), userId, symbol, side, type, limitPrice, qty, ex.nextSeq());
+        orders.put(o.id, o);
+        synchronized (a) {                                        // check and block as one step
+            try {
+                for (OrderRule r : rules) r.check(o, a, last, block);
+            } catch (OrderRejected e) {
+                o.reject();
+                throw e;
+            }
+            if (side == Side.BUY) { a.cash -= block * qty; a.blockedCash += block * qty; }
+            else { Account.add(a.shares, symbol, -qty); Account.add(a.blockedShares, symbol, qty); }
+        }                                                         // account lock released BEFORE the book lock
+        blockPerShare.put(o.id, block);
+        ex.submit(o);                                             // trades settle in onTrade()
+        if (o.type == OrderType.MARKET &amp;&amp; o.status() == OrderStatus.CANCELLED) release(o);   // IOC remainder
+        return o;
+    }
+
+    boolean cancel(String userId, String orderId) {
+        Order o = orders.get(orderId);
+        if (o == null || !o.userId.equals(userId)) return false; // not yours
+        Order c = ex.cancel(o.symbol, orderId);
+        if (c == null) return false;                              // already filled or cancelled
+        release(c);
+        return true;
+    }
+
+    private void release(Order o) {                               // give back what is still blocked
+        Account a = acct(o.userId);
+        int rem = o.remaining();
+        synchronized (a) {
+            if (o.side == Side.BUY) {
+                long amount = blockPerShare.get(o.id) * rem;
+                a.blockedCash -= amount;
+                a.cash += amount;
+            } else {
+                Account.add(a.blockedShares, o.symbol, -rem);
+                Account.add(a.shares, o.symbol, rem);
+            }
+        }
+    }
+
+    // Settlement. Runs under the book lock; takes one account lock at a time, never two together.
+    public void onTrade(Trade t) {
+        Account buyer = acct(t.buyer), seller = acct(t.seller);
+        long blocked = blockPerShare.get(t.buyOrderId);
+        synchronized (buyer) {
+            buyer.blockedCash -= blocked * t.qty;
+            buyer.cash += (blocked - t.price) * t.qty;            // refund the gap if it traded cheaper
+            Account.add(buyer.shares, t.symbol, t.qty);
+        }
+        synchronized (seller) {
+            Account.add(seller.blockedShares, t.symbol, -t.qty);
+            seller.cash += t.price * t.qty;
+        }
+        history.get(t.buyer).add(t);
+        history.get(t.seller).add(t);
+    }
+    List&lt;Trade&gt; tradesOf(String userId) { return history.get(userId); }
+    Collection&lt;Account&gt; accounts() { return accounts.values(); }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// ---------- 4. the broker
+// Account is one user's wallet. Free money can be spent; blocked money is kept for open orders.
+type Account struct {
+	mu            sync.Mutex
+	UserID        string
+	Cash, Blocked int64 // paise
+	Shares        map[string]int
+	BlockedShares map[string]int
+}
+
+func (a *Account) Describe(symbol string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return fmt.Sprintf("%s: cash %s, blocked %s, %s %d shares, blocked %d",
+		a.UserID, Money(a.Cash), Money(a.Blocked), symbol, a.Shares[symbol], a.BlockedShares[symbol])
+}
+
+// OrderRule is a check before an order goes to the exchange. All rules run, in order.
+type OrderRule interface {
+	Check(o *Order, a *Account, lastPrice, blockPerShare int64) error
+}
+
+type QuantityRule struct{}
+
+func (QuantityRule) Check(o *Order, a *Account, last, block int64) error {
+	if o.Qty &lt;= 0 {
+		return errors.New("quantity must be positive")
+	}
+	return nil
+}
+
+type PriceBandRule struct{ BandPercent int64 } // limit price within +-band% of the last trade
+
+func (r PriceBandRule) Check(o *Order, a *Account, last, block int64) error {
+	if o.Type == Market {
+		return nil
+	}
+	lo, hi := last*(100-r.BandPercent)/100, last*(100+r.BandPercent)/100
+	if o.LimitPrice &lt; lo || o.LimitPrice &gt; hi {
+		return fmt.Errorf("price %s outside band %s-%s", Money(o.LimitPrice), Money(lo), Money(hi))
+	}
+	return nil
+}
+
+type FundsRule struct{}
+
+func (FundsRule) Check(o *Order, a *Account, last, block int64) error {
+	if o.Side == Buy &amp;&amp; a.Cash &lt; block*int64(o.Qty) {
+		return errors.New("insufficient funds")
+	}
+	if o.Side == Sell &amp;&amp; a.Shares[o.Symbol] &lt; o.Qty {
+		return errors.New("insufficient shares")
+	}
+	return nil
+}
+
+// Broker is the trading client (think Zerodha): users, wallets, orders and history.
+// It settles every trade it hears about.
+type Broker struct {
+	ex            *Exchange
+	bandPercent   int64
+	rules         []OrderRule
+	mu            sync.Mutex // guards the maps below; held only for a moment, never while waiting for another lock
+	accounts      map[string]*Account
+	orders        map[string]*Order
+	blockPerShare map[string]int64 // order id -&gt; paise blocked per share
+	history       map[string][]Trade
+	nextID        int64
+}
+
+func NewBroker(ex *Exchange, bandPercent int64) *Broker {
+	b := &amp;Broker{ex: ex, bandPercent: bandPercent,
+		rules:    []OrderRule{QuantityRule{}, PriceBandRule{bandPercent}, FundsRule{}},
+		accounts: map[string]*Account{}, orders: map[string]*Order{},
+		blockPerShare: map[string]int64{}, history: map[string][]Trade{}}
+	ex.Subscribe(b)
+	return b
+}
+
+func (b *Broker) Register(userID string, cash int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.accounts[userID] = &amp;Account{UserID: userID, Cash: cash, Shares: map[string]int{}, BlockedShares: map[string]int{}}
+}
+func (b *Broker) DepositShares(userID, symbol string, qty int) {
+	a := b.Acct(userID)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.Shares[symbol] += qty
+}
+func (b *Broker) Acct(userID string) *Account {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	a, ok := b.accounts[userID]
+	if !ok {
+		panic("unknown user " + userID)
+	}
+	return a
+}
+
+// Place checks and blocks money or shares, then sends the order to the exchange.
+// A rejected order is kept (status REJECTED) and the reason comes back as the error.
+func (b *Broker) Place(userID, symbol string, side Side, typ OrderType, limitPrice int64, qty int) (*Order, error) {
+	a := b.Acct(userID)
+	last := b.ex.LastPrice(symbol)
+	// money to block per share: the limit price, or the top of the band for a market order
+	block := limitPrice
+	if typ == Market {
+		block = last * (100 + b.bandPercent) / 100
+	}
+	b.mu.Lock()
+	b.nextID++
+	o := &amp;Order{ID: fmt.Sprintf("O%d", b.nextID), UserID: userID, Symbol: symbol, Side: side, Type: typ,
+		LimitPrice: limitPrice, Qty: qty, Seq: b.ex.NextSeq(), Status: Open}
+	b.orders[o.ID] = o
+	b.blockPerShare[o.ID] = block
+	b.mu.Unlock()
+
+	a.mu.Lock() // check and block as one step
+	for _, r := range b.rules {
+		if err := r.Check(o, a, last, block); err != nil {
+			o.Status = Rejected
+			a.mu.Unlock()
+			return o, err
+		}
+	}
+	if side == Buy {
+		a.Cash -= block * int64(qty)
+		a.Blocked += block * int64(qty)
+	} else {
+		a.Shares[symbol] -= qty
+		a.BlockedShares[symbol] += qty
+	}
+	a.mu.Unlock() // account lock released BEFORE the book lock
+
+	b.ex.Submit(o) // trades settle in OnTrade
+	if o.Type == Market &amp;&amp; o.Status == Cancelled {
+		b.release(o) // IOC remainder
+	}
+	return o, nil
+}
+
+func (b *Broker) Cancel(userID, orderID string) bool {
+	b.mu.Lock()
+	o, ok := b.orders[orderID]
+	b.mu.Unlock()
+	if !ok || o.UserID != userID {
+		return false // not yours
+	}
+	c := b.ex.Cancel(o.Symbol, orderID)
+	if c == nil {
+		return false // already filled or cancelled
+	}
+	b.release(c)
+	return true
+}
+
+// release gives back what is still blocked for an order that will not trade any more.
+func (b *Broker) release(o *Order) {
+	a := b.Acct(o.UserID)
+	b.mu.Lock()
+	block := b.blockPerShare[o.ID]
+	b.mu.Unlock()
+	rem := o.Remaining()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if o.Side == Buy {
+		a.Blocked -= block * int64(rem)
+		a.Cash += block * int64(rem)
+	} else {
+		a.BlockedShares[o.Symbol] -= rem
+		a.Shares[o.Symbol] += rem
+	}
+}
+
+// OnTrade is settlement. It runs under the book lock and takes one account lock at a time, never two.
+func (b *Broker) OnTrade(t Trade) {
+	buyer, seller := b.Acct(t.Buyer), b.Acct(t.Seller)
+	b.mu.Lock()
+	blocked := b.blockPerShare[t.BuyOrderID]
+	b.mu.Unlock()
+	q := int64(t.Qty)
+	buyer.mu.Lock()
+	buyer.Blocked -= blocked * q
+	buyer.Cash += (blocked - t.Price) * q // refund the gap if it traded cheaper
+	buyer.Shares[t.Symbol] += t.Qty
+	buyer.mu.Unlock()
+	seller.mu.Lock()
+	seller.BlockedShares[t.Symbol] -= t.Qty
+	seller.Cash += t.Price * q
+	seller.mu.Unlock()
+	b.mu.Lock()
+	b.history[t.Buyer] = append(b.history[t.Buyer], t)
+	b.history[t.Seller] = append(b.history[t.Seller], t)
+	b.mu.Unlock()
+}
+
+func (b *Broker) TradesOf(userID string) []Trade {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]Trade(nil), b.history[userID]...)
+}
+func (b *Broker) Accounts() []*Account {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var all []*Account
+	for _, a := range b.accounts {
+		all = append(all, a)
+	}
+	return all
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// ---------- 4. the broker
+// One user's wallet. Free money can be spent; blocked money is kept for open orders.
+struct Account {
+    Mutex mu;
+    std::string userId;
+    long long cash = 0, blockedCash = 0;                         // paise
+    std::map&lt;std::string, int&gt; shares, blockedShares;
+    std::string describe(const std::string&amp; symbol) {
+        LockGuard g(mu);
+        return userId + ": cash " + money(cash) + ", blocked " + money(blockedCash) + ", " + symbol + " " +
+               std::to_string(shares[symbol]) + " shares, blocked " + std::to_string(blockedShares[symbol]);
+    }
+};
+
+struct OrderRejected : std::runtime_error {
+    explicit OrderRejected(const std::string&amp; reason) : std::runtime_error(reason) {}
+};
+
+// Checks before an order goes to the exchange. Each rule is one small class; all of them run, in order.
+struct OrderRule {
+    virtual ~OrderRule() {}
+    virtual void check(const Order&amp; o, Account&amp; a, long long lastPrice, long long blockPerShare) const = 0;
+};
+
+struct QuantityRule : OrderRule {
+    void check(const Order&amp; o, Account&amp;, long long, long long) const override {
+        if (o.qty &lt;= 0) throw OrderRejected("quantity must be positive");
+    }
+};
+struct PriceBandRule : OrderRule {                                // limit price within +-band% of the last trade
+    long long bandPercent;
+    explicit PriceBandRule(long long band) : bandPercent(band) {}
+    void check(const Order&amp; o, Account&amp;, long long last, long long) const override {
+        if (o.type == OrderType::MARKET) return;
+        long long lo = last * (100 - bandPercent) / 100, hi = last * (100 + bandPercent) / 100;
+        if (o.limitPrice &lt; lo || o.limitPrice &gt; hi)
+            throw OrderRejected("price " + money(o.limitPrice) + " outside band " + money(lo) + "-" + money(hi));
+    }
+};
+struct FundsRule : OrderRule {
+    void check(const Order&amp; o, Account&amp; a, long long, long long block) const override {
+        if (o.side == Side::BUY &amp;&amp; a.cash &lt; block * o.qty) throw OrderRejected("insufficient funds");
+        if (o.side == Side::SELL &amp;&amp; a.shares[o.symbol] &lt; o.qty) throw OrderRejected("insufficient shares");
+    }
+};
+
+// The trading client (think Zerodha): users, wallets, orders and history. It settles every trade it hears about.
+class Broker : public TradeListener {
+    Exchange&amp; ex_;
+    long long bandPercent_;
+    std::vector&lt;std::unique_ptr&lt;OrderRule&gt;&gt; rules_;
+    Mutex mu_;                    // guards the maps below; held only for a moment, never while waiting for another lock
+    std::map&lt;std::string, std::unique_ptr&lt;Account&gt;&gt; accounts_;
+    std::map&lt;std::string, OrderPtr&gt; orders_;
+    std::map&lt;std::string, long long&gt; blockPerShare_;             // order id -&gt; paise blocked per share
+    std::map&lt;std::string, std::vector&lt;Trade&gt;&gt; history_;
+    long long nextId_ = 0;
+
+    // give back what is still blocked for an order that will not trade any more
+    void release(const Order&amp; o) {
+        Account&amp; a = acct(o.userId);
+        long long block;
+        { LockGuard g(mu_); block = blockPerShare_[o.id]; }
+        int rem = o.remaining();
+        LockGuard g(a.mu);
+        if (o.side == Side::BUY) {
+            a.blockedCash -= block * rem;
+            a.cash += block * rem;
+        } else {
+            a.blockedShares[o.symbol] -= rem;
+            a.shares[o.symbol] += rem;
+        }
+    }
+public:
+    Broker(Exchange&amp; ex, long long bandPercent) : ex_(ex), bandPercent_(bandPercent) {
+        rules_.push_back(std::make_unique&lt;QuantityRule&gt;());
+        rules_.push_back(std::make_unique&lt;PriceBandRule&gt;(bandPercent));
+        rules_.push_back(std::make_unique&lt;FundsRule&gt;());
+        ex.subscribe(this);
+    }
+    void registerUser(const std::string&amp; userId, long long cash) {
+        LockGuard g(mu_);
+        std::unique_ptr&lt;Account&gt; a(new Account());
+        a-&gt;userId = userId;
+        a-&gt;cash = cash;
+        accounts_[userId] = std::move(a);
+    }
+    void depositShares(const std::string&amp; userId, const std::string&amp; symbol, int qty) {
+        Account&amp; a = acct(userId);
+        LockGuard g(a.mu);
+        a.shares[symbol] += qty;
+    }
+    Account&amp; acct(const std::string&amp; userId) {
+        LockGuard g(mu_);
+        auto it = accounts_.find(userId);
+        if (it == accounts_.end()) throw std::invalid_argument("unknown user " + userId);
+        return *it-&gt;second;
+    }
+
+    OrderPtr place(const std::string&amp; userId, const std::string&amp; symbol, Side side, OrderType type,
+                   long long limitPrice, int qty) {
+        Account&amp; a = acct(userId);
+        long long last = ex_.lastPrice(symbol);
+        // money to block per share: the limit price, or the top of the band for a market order
+        long long block = type == OrderType::LIMIT ? limitPrice : last * (100 + bandPercent_) / 100;
+        OrderPtr o = std::make_shared&lt;Order&gt;();
+        o-&gt;userId = userId; o-&gt;symbol = symbol; o-&gt;side = side; o-&gt;type = type;
+        o-&gt;limitPrice = limitPrice; o-&gt;qty = qty; o-&gt;seq = ex_.nextSeq();
+        {
+            LockGuard g(mu_);
+            o-&gt;id = "O" + std::to_string(++nextId_);
+            orders_[o-&gt;id] = o;
+            blockPerShare_[o-&gt;id] = block;
+        }
+        {
+            LockGuard g(a.mu);                                    // check and block as one step
+            try {
+                for (const auto&amp; r : rules_) r-&gt;check(*o, a, last, block);
+            } catch (const OrderRejected&amp;) {
+                o-&gt;status = OrderStatus::REJECTED;
+                throw;
+            }
+            if (side == Side::BUY) { a.cash -= block * qty; a.blockedCash += block * qty; }
+            else { a.shares[symbol] -= qty; a.blockedShares[symbol] += qty; }
+        }                                                         // account lock released BEFORE the book lock
+        ex_.submit(o);                                            // trades settle in onTrade()
+        if (o-&gt;type == OrderType::MARKET &amp;&amp; o-&gt;status == OrderStatus::CANCELLED) release(*o);   // IOC remainder
+        return o;
+    }
+
+    bool cancel(const std::string&amp; userId, const std::string&amp; orderId) {
+        OrderPtr o;
+        {
+            LockGuard g(mu_);
+            auto it = orders_.find(orderId);
+            if (it != orders_.end()) o = it-&gt;second;
+        }
+        if (!o || o-&gt;userId != userId) return false;              // not yours
+        OrderPtr c = ex_.cancel(o-&gt;symbol, orderId);
+        if (!c) return false;                                     // already filled or cancelled
+        release(*c);
+        return true;
+    }
+
+    // Settlement. Runs under the book lock; takes one account lock at a time, never two together.
+    void onTrade(const Trade&amp; t) override {
+        Account&amp; buyer = acct(t.buyer);
+        Account&amp; seller = acct(t.seller);
+        long long blocked;
+        { LockGuard g(mu_); blocked = blockPerShare_[t.buyOrderId]; }
+        {
+            LockGuard g(buyer.mu);
+            buyer.blockedCash -= blocked * t.qty;
+            buyer.cash += (blocked - t.price) * t.qty;            // refund the gap if it traded cheaper
+            buyer.shares[t.symbol] += t.qty;
+        }
+        {
+            LockGuard g(seller.mu);
+            seller.blockedShares[t.symbol] -= t.qty;
+            seller.cash += t.price * t.qty;
+        }
+        LockGuard g(mu_);
+        history_[t.buyer].push_back(t);
+        history_[t.seller].push_back(t);
+    }
+    std::vector&lt;Trade&gt; tradesOf(const std::string&amp; userId) { LockGuard g(mu_); return history_[userId]; }
+    std::vector&lt;Account*&gt; accounts() {
+        LockGuard g(mu_);
+        std::vector&lt;Account*&gt; all;
+        for (auto&amp; kv : accounts_) all.push_back(kv.second.get());
+        return all;
+    }
+};</code></pre>
+    </div>
+  </div>
+  <ul>
+    <li><code>Account</code> has free and blocked cash, and free and blocked shares, just like the canteen card.</li>
+    <li><code>place</code> decides how much to block per share: the limit price, or for a market order the top of the price band (the worst price it could pay). Then, under the account lock, it runs every rule and blocks. The lock is released <b>before</b> the order goes to the exchange.</li>
+    <li><code>onTrade</code> is settlement. The buyer pays the trade price out of the blocked money and gets back the gap. The seller's blocked shares go, and cash arrives. It locks the buyer, unlocks, then locks the seller: never two account locks at once.</li>
+    <li><code>release</code> gives back what is still blocked when an order will not trade any more: after a cancel, or for a market order's leftover.</li>
+    <li><code>cancel</code> refuses an order that belongs to someone else, and returns false the second time (the order is no longer in the book).</li>
+  </ul>
+  

@@ -1,0 +1,1499 @@
+<h3 id="full-listing">The full code</h3>
+  <p>One file per language, top to bottom. In a real round, split it into folders such as <code>model/</code>, <code>rules/</code>, <code>discount/</code>, <code>pricing/</code> and <code>service/</code>, plus <code>Main</code> (see <a href="{{BASE}}lld/lld-int-code-layout">code layout</a>). The same files live in <code>lld-code/lld-case-shopping-cart/</code> in this repo. Each one was compiled and run, and the output below is the real output. All three print exactly the same lines and pass the same 9 checks.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// Shopping cart with coupons - Java version.
+// Patterns: Specification (Rule), Strategy (DiscountStrategy), Decorator (PriceCalculator layers).
+import java.time.LocalDate;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+
+// ---------- money: whole paise (1 rupee = 100 paise), turned into text only when printing ----------
+final class Money {
+    private Money() {}
+    static long rupees(long r) { return r * 100; }
+    static String fmt(long paise) { return String.format("%d.%02d", paise / 100, paise % 100); }
+}
+
+enum Category { ELECTRONICS, FASHION, GROCERY }
+
+final class Product {
+    final String id, name;
+    final Category category;
+    final long pricePaise;
+    Product(String id, String name, Category category, long pricePaise) {
+        this.id = id; this.name = name; this.category = category; this.pricePaise = pricePaise;
+    }
+}
+
+// Every "no" from the shop is a ShopException with a message the user can read.
+class ShopException extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+    ShopException(String msg) { super(msg); }
+}
+
+// ---------- inventory: check every line first, then take them all, under one lock ----------
+final class Inventory {
+    private final Map&lt;String, Integer&gt; stock = new HashMap&lt;&gt;();
+    synchronized void add(String productId, int qty) { stock.put(productId, available(productId) + qty); }
+    synchronized int available(String productId) { return stock.getOrDefault(productId, 0); }
+    synchronized void reserveAll(List&lt;CartLine&gt; lines) {
+        for (CartLine l : lines)                               // 1. check all lines
+            if (available(l.product.id) &lt; l.qty)
+                throw new ShopException("out of stock: " + l.product.name);
+        for (CartLine l : lines)                               // 2. only then change stock
+            stock.put(l.product.id, available(l.product.id) - l.qty);
+    }
+}
+
+// ---------- cart ----------
+final class CartLine {
+    final Product product;
+    final int qty;
+    CartLine(Product product, int qty) { this.product = product; this.qty = qty; }
+    long total() { return product.pricePaise * qty; }
+}
+
+// Plain data. ShopService locks the cart (synchronized (cart)) before it reads or changes it.
+final class Cart {
+    final String userId;
+    final LinkedHashMap&lt;String, CartLine&gt; lines = new LinkedHashMap&lt;&gt;();   // keeps the order items were added
+    final List&lt;String&gt; coupons = new ArrayList&lt;&gt;();                         // codes, in the order applied
+    Cart(String userId) { this.userId = userId; }
+    int qtyOf(String productId) { CartLine l = lines.get(productId); return l == null ? 0 : l.qty; }
+    void setQty(Product p, int qty) {
+        if (qty &lt; 0) throw new ShopException("quantity cannot be negative");
+        if (qty == 0) lines.remove(p.id); else lines.put(p.id, new CartLine(p, qty));
+    }
+}
+
+// ---------- what a rule or a discount is allowed to look at ----------
+final class PricingContext {
+    final String userId;
+    final LocalDate today;
+    final int pastOrders;
+    final Map&lt;String, Integer&gt; couponUses;   // code -&gt; times this user already used it
+    final List&lt;CartLine&gt; lines;
+    final long subtotal;
+    PricingContext(String userId, LocalDate today, int pastOrders, Map&lt;String, Integer&gt; couponUses, List&lt;CartLine&gt; lines) {
+        this.userId = userId; this.today = today; this.pastOrders = pastOrders;
+        this.couponUses = couponUses; this.lines = lines;
+        long s = 0;
+        for (CartLine l : lines) s += l.total();
+        this.subtotal = s;
+    }
+    long subtotalOf(Category c) {
+        long s = 0;
+        for (CartLine l : lines) if (l.product.category == c) s += l.total();
+        return s;
+    }
+}
+
+// ---------- Specification: small rules you can join with and() ----------
+interface Rule {
+    // "" means the rule holds; any other text is the reason it does not.
+    String violation(PricingContext ctx);
+
+    default Rule and(Rule other) {
+        return ctx -&gt; {
+            String v = violation(ctx);
+            return v.isEmpty() ? other.violation(ctx) : v;
+        };
+    }
+    static Rule minSubtotal(long paise) {
+        return ctx -&gt; ctx.subtotal &gt;= paise ? "" : "needs a cart value of at least " + Money.fmt(paise);
+    }
+    static Rule hasCategory(Category c) {
+        return ctx -&gt; ctx.subtotalOf(c) &gt; 0 ? "" : "needs a " + c + " item in the cart";
+    }
+    static Rule firstOrderOnly() {
+        return ctx -&gt; ctx.pastOrders == 0 ? "" : "is for the first order only";
+    }
+    static Rule validUntil(LocalDate last) {
+        return ctx -&gt; !ctx.today.isAfter(last) ? "" : "expired on " + last;
+    }
+}
+
+// ---------- Strategy: how much a coupon takes off ----------
+interface DiscountStrategy {
+    long discount(PricingContext ctx, long runningTotal);
+}
+
+final class FlatOff implements DiscountStrategy {
+    private final long paise;
+    FlatOff(long paise) { this.paise = paise; }
+    public long discount(PricingContext ctx, long running) { return Math.min(paise, running); }
+}
+
+final class PercentOff implements DiscountStrategy {
+    private final long basisPoints, capPaise;   // 1000 basis points = 10%; cap 0 = no cap
+    PercentOff(long basisPoints, long capPaise) { this.basisPoints = basisPoints; this.capPaise = capPaise; }
+    public long discount(PricingContext ctx, long running) {
+        long d = running * basisPoints / 10000;  // whole-number division rounds down
+        return capPaise &gt; 0 ? Math.min(d, capPaise) : d;
+    }
+}
+
+final class CategoryPercentOff implements DiscountStrategy {
+    private final Category category;
+    private final long basisPoints;
+    CategoryPercentOff(Category category, long basisPoints) { this.category = category; this.basisPoints = basisPoints; }
+    public long discount(PricingContext ctx, long running) {
+        return Math.min(ctx.subtotalOf(category) * basisPoints / 10000, running);
+    }
+}
+
+// A coupon = a Rule (when it applies) + a DiscountStrategy (how much it takes off).
+final class Coupon {
+    final String code;
+    final Rule rule;
+    final DiscountStrategy strategy;
+    final int priority;          // lower runs first: item offers before cart offers
+    final boolean stackable;     // false = cannot be used together with other coupons
+    final int maxUsesPerUser;
+    Coupon(String code, Rule rule, DiscountStrategy strategy, int priority, boolean stackable, int maxUsesPerUser) {
+        this.code = code; this.rule = rule; this.strategy = strategy;
+        this.priority = priority; this.stackable = stackable; this.maxUsesPerUser = maxUsesPerUser;
+    }
+    String whyNot(PricingContext ctx) {
+        if (ctx.couponUses.getOrDefault(code, 0) &gt;= maxUsesPerUser) return "already used";
+        return rule.violation(ctx);
+    }
+}
+
+// ---------- the bill: never changed; each layer makes a new, longer bill ----------
+final class Discount {
+    final String code;
+    final long amount;
+    Discount(String code, long amount) { this.code = code; this.amount = amount; }
+}
+
+final class Bill {
+    final long subtotal;
+    final List&lt;Discount&gt; discounts;
+    final List&lt;String&gt; notes;
+    Bill(long subtotal, List&lt;Discount&gt; discounts, List&lt;String&gt; notes) {
+        this.subtotal = subtotal;
+        this.discounts = Collections.unmodifiableList(discounts);
+        this.notes = Collections.unmodifiableList(notes);
+    }
+    long total() {
+        long t = subtotal;
+        for (Discount d : discounts) t -= d.amount;
+        return t;
+    }
+    Bill withDiscount(String code, long amount) {
+        List&lt;Discount&gt; d = new ArrayList&lt;&gt;(discounts);
+        d.add(new Discount(code, amount));
+        return new Bill(subtotal, d, notes);
+    }
+    Bill withNote(String note) {
+        List&lt;String&gt; n = new ArrayList&lt;&gt;(notes);
+        n.add(note);
+        return new Bill(subtotal, discounts, n);
+    }
+}
+
+// ---------- Decorator: price = base price wrapped by one layer per coupon ----------
+interface PriceCalculator { Bill calculate(PricingContext ctx); }
+
+final class BasePrice implements PriceCalculator {
+    public Bill calculate(PricingContext ctx) { return new Bill(ctx.subtotal, new ArrayList&lt;&gt;(), new ArrayList&lt;&gt;()); }
+}
+
+final class CouponLayer implements PriceCalculator {
+    private final PriceCalculator inner;   // the layer it wraps
+    private final Coupon coupon;
+    CouponLayer(PriceCalculator inner, Coupon coupon) { this.inner = inner; this.coupon = coupon; }
+    public Bill calculate(PricingContext ctx) {
+        Bill bill = inner.calculate(ctx);                      // first let the inner layers work
+        String why = coupon.whyNot(ctx);
+        if (!why.isEmpty()) return bill.withNote(coupon.code + " not applied: " + why);
+        long d = Math.min(coupon.strategy.discount(ctx, bill.total()), bill.total());   // never below 0
+        if (d == 0) return bill.withNote(coupon.code + " gives nothing on this cart");
+        return bill.withDiscount(coupon.code, d);
+    }
+}
+
+final class Order {
+    final String id, userId;
+    final List&lt;CartLine&gt; lines;
+    final Bill bill;
+    Order(String id, String userId, List&lt;CartLine&gt; lines, Bill bill) {
+        this.id = id; this.userId = userId; this.lines = lines; this.bill = bill;
+    }
+}
+
+// ---------- facade: the one class the outside world calls ----------
+final class ShopService {
+    // ConcurrentHashMap: a map that many threads can read and write safely.
+    private final Map&lt;String, Product&gt; catalog = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Coupon&gt; coupons = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Cart&gt; carts = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Map&lt;String, Integer&gt;&gt; uses = new ConcurrentHashMap&lt;&gt;();   // user -&gt; code -&gt; times
+    private final Map&lt;String, Integer&gt; orderCount = new ConcurrentHashMap&lt;&gt;();
+    private final Inventory inventory = new Inventory();
+    private final AtomicInteger orderSeq = new AtomicInteger();   // a counter that is safe to add to from many threads
+    private volatile LocalDate today;                              // volatile: every thread sees the newest value
+
+    ShopService(LocalDate today) { this.today = today; }
+    void setToday(LocalDate d) { today = d; }
+
+    void addProduct(Product p, int stock) { catalog.put(p.id, p); inventory.add(p.id, stock); }
+    void addCoupon(Coupon c) { coupons.put(c.code, c); }
+    int stockOf(String productId) { return inventory.available(productId); }
+
+    private Cart cart(String userId) { return carts.computeIfAbsent(userId, id -&gt; new Cart(id)); }   // get, or create and store
+    private Product product(String id) {
+        Product p = catalog.get(id);
+        if (p == null) throw new ShopException("unknown product " + id);
+        return p;
+    }
+
+    void addItem(String userId, String productId, int qty) {
+        if (qty &lt;= 0) throw new ShopException("quantity must be positive");
+        Product p = product(productId);
+        Cart c = cart(userId);
+        synchronized (c) {
+            int want = c.qtyOf(productId) + qty;
+            int left = inventory.available(productId);
+            if (want &gt; left) throw new ShopException("only " + left + " " + p.name + " left");   // early check; checkout checks again
+            c.setQty(p, want);
+        }
+    }
+    void updateQty(String userId, String productId, int qty) {   // 0 removes the line
+        Product p = product(productId);
+        Cart c = cart(userId);
+        synchronized (c) { c.setQty(p, qty); }
+    }
+    void removeItem(String userId, String productId) { updateQty(userId, productId, 0); }
+
+    private PricingContext context(Cart c) {
+        return new PricingContext(c.userId, today, orderCount.getOrDefault(c.userId, 0),
+                new HashMap&lt;&gt;(uses.getOrDefault(c.userId, new HashMap&lt;&gt;())), new ArrayList&lt;&gt;(c.lines.values()));
+    }
+
+    void applyCoupon(String userId, String code) {
+        Coupon coupon = coupons.get(code);
+        if (coupon == null) throw new ShopException("unknown coupon " + code);
+        Cart c = cart(userId);
+        synchronized (c) {
+            if (c.coupons.contains(code)) throw new ShopException(code + " is already applied");
+            boolean exclusiveThere = false;
+            for (String x : c.coupons) if (!coupons.get(x).stackable) exclusiveThere = true;
+            if (!c.coupons.isEmpty() &amp;&amp; (!coupon.stackable || exclusiveThere))
+                throw new ShopException(code + " cannot be combined with " + String.join(",", c.coupons));
+            String why = coupon.whyNot(context(c));
+            if (!why.isEmpty()) throw new ShopException(code + " " + why);
+            c.coupons.add(code);
+        }
+    }
+
+    Bill price(String userId) {
+        Cart c = cart(userId);
+        synchronized (c) { return priceLocked(c); }
+    }
+
+    // Caller must hold the cart lock.
+    private Bill priceLocked(Cart c) {
+        List&lt;Coupon&gt; list = new ArrayList&lt;&gt;();
+        for (String code : c.coupons) list.add(coupons.get(code));
+        // sort by priority, then by code, so the typing order never changes the total
+        list.sort((a, b) -&gt; a.priority != b.priority ? Integer.compare(a.priority, b.priority) : a.code.compareTo(b.code));
+        PriceCalculator calc = new BasePrice();
+        for (Coupon k : list) calc = new CouponLayer(calc, k);   // wrap: the last one added is the outermost
+        return calc.calculate(context(c));
+    }
+
+    Order checkout(String userId) {
+        Cart c = cart(userId);
+        synchronized (c) {                                     // lock order: cart first, then inventory
+            if (c.lines.isEmpty()) throw new ShopException("cart is empty");
+            List&lt;CartLine&gt; lines = new ArrayList&lt;&gt;(c.lines.values());
+            Bill bill = priceLocked(c);                        // price again with fresh rules
+            inventory.reserveAll(lines);                       // throws before anything changes
+            Map&lt;String, Integer&gt; mine = uses.computeIfAbsent(userId, k -&gt; new ConcurrentHashMap&lt;&gt;());
+            for (Discount d : bill.discounts) mine.put(d.code, mine.getOrDefault(d.code, 0) + 1);
+            orderCount.put(userId, orderCount.getOrDefault(userId, 0) + 1);
+            c.lines.clear();
+            c.coupons.clear();
+            return new Order("O" + orderSeq.incrementAndGet(), userId, lines, bill);
+        }
+    }
+}
+
+// ---------- demo driver with checks ----------
+public class Main {
+    static int checks = 0;
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError("check failed: " + what);
+        checks++;
+    }
+    static void print(ShopService s, String user) {
+        Bill b = s.price(user);
+        System.out.printf("  %-22s %10s%n", "Subtotal", Money.fmt(b.subtotal));
+        for (Discount d : b.discounts) System.out.printf("  %-22s %10s%n", "- " + d.code, Money.fmt(d.amount));
+        for (String n : b.notes) System.out.println("  note: " + n);
+        System.out.printf("  %-22s %10s%n", "Total", Money.fmt(b.total()));
+    }
+    static void tryApply(ShopService s, String user, String code) {
+        try { s.applyCoupon(user, code); System.out.println("apply " + code + " -&gt; ok"); }
+        catch (ShopException e) { System.out.println("apply " + code + " -&gt; rejected: " + e.getMessage()); }
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        ShopService shop = new ShopService(LocalDate.of(2026, 11, 23));
+        shop.addProduct(new Product("P1", "Laptop", Category.ELECTRONICS, Money.rupees(50000)), 2);
+        shop.addProduct(new Product("P2", "Headphones", Category.ELECTRONICS, Money.rupees(2000)), 5);
+        shop.addProduct(new Product("P3", "T-shirt", Category.FASHION, Money.rupees(799)), 10);
+
+        shop.addCoupon(new Coupon("FASHION20", Rule.hasCategory(Category.FASHION),
+                new CategoryPercentOff(Category.FASHION, 2000), 10, true, 99));
+        shop.addCoupon(new Coupon("SAVE10", Rule.validUntil(LocalDate.of(2026, 11, 30)),
+                new PercentOff(1000, Money.rupees(500)), 20, true, 99));
+        shop.addCoupon(new Coupon("FLAT200", Rule.minSubtotal(Money.rupees(1000)),
+                new FlatOff(Money.rupees(200)), 30, false, 99));
+        shop.addCoupon(new Coupon("NEWUSER", Rule.firstOrderOnly().and(Rule.validUntil(LocalDate.of(2026, 12, 31))),
+                new FlatOff(Money.rupees(100)), 30, true, 1));
+
+        System.out.println("== u1: Laptop x1, T-shirt x2");
+        shop.addItem("u1", "P1", 1);
+        shop.addItem("u1", "P3", 1);
+        shop.updateQty("u1", "P3", 2);         // change your mind: 2 T-shirts
+        tryApply(shop, "u1", "FASHION20");
+        tryApply(shop, "u1", "SAVE10");
+        tryApply(shop, "u1", "FLAT200");
+        print(shop, "u1");
+        Bill b1 = shop.price("u1");
+        check(b1.subtotal == 5159800, "subtotal");
+        check(b1.discounts.get(0).amount == 31960, "20% of fashion only");
+        check(b1.discounts.get(1).amount == 50000, "10% capped at 500");
+        Order o1 = shop.checkout("u1");
+        System.out.println("checkout u1 -&gt; " + o1.id + " paid " + Money.fmt(o1.bill.total()));
+        check(o1.bill.total() == 5077840, "u1 total");
+        check(shop.stockOf("P1") == 1 &amp;&amp; shop.stockOf("P3") == 8, "stock decremented");
+
+        System.out.println("== u2: small cart, then the cart changes after a coupon");
+        shop.addItem("u2", "P3", 1);
+        tryApply(shop, "u2", "FLAT200");
+        tryApply(shop, "u2", "FASHION20");
+        tryApply(shop, "u2", "NEWUSER");
+        shop.addItem("u2", "P2", 1);
+        shop.removeItem("u2", "P3");
+        print(shop, "u2");
+        Order o2 = shop.checkout("u2");
+        System.out.println("checkout u2 -&gt; " + o2.id + " paid " + Money.fmt(o2.bill.total()));
+        check(o2.bill.total() == 190000, "FASHION20 dropped, NEWUSER kept");
+        shop.addItem("u2", "P3", 1);
+        tryApply(shop, "u2", "NEWUSER");
+        check(shop.price("u2").discounts.isEmpty(), "NEWUSER once only");
+
+        System.out.println("== bad input");
+        try { shop.addItem("u5", "P2", 9); } catch (ShopException e) { System.out.println("add 9 Headphones -&gt; " + e.getMessage()); }
+        try { shop.checkout("u6"); } catch (ShopException e) { System.out.println("checkout empty cart -&gt; " + e.getMessage()); }
+        shop.setToday(LocalDate.of(2026, 12, 1));
+        shop.addItem("u5", "P2", 1);
+        tryApply(shop, "u5", "SAVE10");
+        check(shop.price("u5").total() == 200000, "expired coupon not applied");
+
+        System.out.println("== race: u3 and u4 both buy the last laptop");
+        shop.addItem("u3", "P1", 1);
+        shop.addItem("u4", "P1", 1);
+        String[] users = {"u3", "u4"};
+        boolean[] won = new boolean[2];          // each thread writes only its own slot
+        Thread[] threads = new Thread[2];
+        for (int i = 0; i &lt; 2; i++) {
+            final int me = i;
+            threads[i] = new Thread(() -&gt; {
+                try { shop.checkout(users[me]); won[me] = true; } catch (ShopException e) { won[me] = false; }
+            });
+            threads[i].start();
+        }
+        for (Thread t : threads) t.join();       // wait for both to finish
+        int ok = (won[0] ? 1 : 0) + (won[1] ? 1 : 0);
+        System.out.println("succeeded: " + ok + ", out of stock: " + (2 - ok) + ", laptops left: " + shop.stockOf("P1"));
+        check(ok == 1 &amp;&amp; shop.stockOf("P1") == 0, "exactly one wins the last unit");
+
+        System.out.println("All " + checks + " checks passed");
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// Shopping cart with coupons - Go version.
+// Patterns: Specification (Rule), Strategy (DiscountStrategy), Decorator (PriceCalculator layers).
+// Go has no classes: a struct holds the data, methods hang off the struct, and an interface
+// lists the methods a type must have.
+package main
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ---------- money: whole paise (1 rupee = 100 paise), turned into text only when printing ----------
+func Rupees(r int64) int64 { return r * 100 }
+
+func FmtMoney(paise int64) string { return fmt.Sprintf("%d.%02d", paise/100, paise%100) }
+
+type Category string
+
+const (
+	Electronics Category = "ELECTRONICS"
+	Fashion     Category = "FASHION"
+	Grocery     Category = "GROCERY"
+)
+
+type Product struct {
+	ID, Name   string
+	Category   Category
+	PricePaise int64
+}
+
+// Every "no" from the shop is a ShopError with a message the user can read.
+type ShopError struct{ Msg string }
+
+func (e *ShopError) Error() string { return e.Msg }
+
+func fail(format string, args ...any) error { return &amp;ShopError{fmt.Sprintf(format, args...)} }
+
+func Date(y, m, d int) time.Time { return time.Date(y, time.Month(m), d, 0, 0, 0, 0, time.UTC) }
+
+// ---------- inventory: check every line first, then take them all, under one lock ----------
+type Inventory struct {
+	mu    sync.Mutex
+	stock map[string]int
+}
+
+func NewInventory() *Inventory { return &amp;Inventory{stock: map[string]int{}} }
+
+func (inv *Inventory) Add(productID string, qty int) {
+	inv.mu.Lock()
+	defer inv.mu.Unlock() // defer: run this when the function returns
+	inv.stock[productID] += qty
+}
+
+func (inv *Inventory) Available(productID string) int {
+	inv.mu.Lock()
+	defer inv.mu.Unlock()
+	return inv.stock[productID]
+}
+
+func (inv *Inventory) ReserveAll(lines []CartLine) error {
+	inv.mu.Lock()
+	defer inv.mu.Unlock()
+	for _, l := range lines { // 1. check all lines
+		if inv.stock[l.Product.ID] &lt; l.Qty {
+			return fail("out of stock: %s", l.Product.Name)
+		}
+	}
+	for _, l := range lines { // 2. only then change stock
+		inv.stock[l.Product.ID] -= l.Qty
+	}
+	return nil
+}
+
+// ---------- cart ----------
+type CartLine struct {
+	Product *Product
+	Qty     int
+}
+
+func (l CartLine) Total() int64 { return l.Product.PricePaise * int64(l.Qty) }
+
+// ShopService locks cart.mu before it reads or changes the cart.
+type Cart struct {
+	mu      sync.Mutex
+	UserID  string
+	Lines   []CartLine // keeps the order items were added
+	Coupons []string   // codes, in the order applied
+}
+
+func (c *Cart) QtyOf(productID string) int {
+	for _, l := range c.Lines {
+		if l.Product.ID == productID {
+			return l.Qty
+		}
+	}
+	return 0
+}
+
+func (c *Cart) SetQty(p *Product, qty int) error {
+	if qty &lt; 0 {
+		return fail("quantity cannot be negative")
+	}
+	for i, l := range c.Lines {
+		if l.Product.ID == p.ID {
+			if qty == 0 {
+				c.Lines = append(c.Lines[:i], c.Lines[i+1:]...) // remove line i
+			} else {
+				c.Lines[i].Qty = qty
+			}
+			return nil
+		}
+	}
+	if qty &gt; 0 {
+		c.Lines = append(c.Lines, CartLine{p, qty})
+	}
+	return nil
+}
+
+// ---------- what a rule or a discount is allowed to look at ----------
+type PricingContext struct {
+	UserID     string
+	Today      time.Time
+	PastOrders int
+	CouponUses map[string]int // code -&gt; times this user already used it
+	Lines      []CartLine
+	Subtotal   int64
+}
+
+func (ctx *PricingContext) SubtotalOf(c Category) int64 {
+	var s int64
+	for _, l := range ctx.Lines {
+		if l.Product.Category == c {
+			s += l.Total()
+		}
+	}
+	return s
+}
+
+// ---------- Specification: small rules you can join with And() ----------
+// A Rule returns "" when it holds; any other text is the reason it does not.
+type Rule func(ctx *PricingContext) string
+
+func (r Rule) And(other Rule) Rule {
+	return func(ctx *PricingContext) string {
+		if v := r(ctx); v != "" {
+			return v
+		}
+		return other(ctx)
+	}
+}
+
+func MinSubtotal(paise int64) Rule {
+	return func(ctx *PricingContext) string {
+		if ctx.Subtotal &gt;= paise {
+			return ""
+		}
+		return "needs a cart value of at least " + FmtMoney(paise)
+	}
+}
+
+func HasCategory(c Category) Rule {
+	return func(ctx *PricingContext) string {
+		if ctx.SubtotalOf(c) &gt; 0 {
+			return ""
+		}
+		return "needs a " + string(c) + " item in the cart"
+	}
+}
+
+func FirstOrderOnly() Rule {
+	return func(ctx *PricingContext) string {
+		if ctx.PastOrders == 0 {
+			return ""
+		}
+		return "is for the first order only"
+	}
+}
+
+func ValidUntil(last time.Time) Rule {
+	return func(ctx *PricingContext) string {
+		if !ctx.Today.After(last) {
+			return ""
+		}
+		return "expired on " + last.Format("2006-01-02")
+	}
+}
+
+// ---------- Strategy: how much a coupon takes off ----------
+type DiscountStrategy interface {
+	Discount(ctx *PricingContext, running int64) int64
+}
+
+type FlatOff struct{ Paise int64 }
+
+func (f FlatOff) Discount(_ *PricingContext, running int64) int64 { return min(f.Paise, running) }
+
+type PercentOff struct{ BasisPoints, CapPaise int64 } // 1000 basis points = 10%; cap 0 = no cap
+
+func (p PercentOff) Discount(_ *PricingContext, running int64) int64 {
+	d := running * p.BasisPoints / 10000 // whole-number division rounds down
+	if p.CapPaise &gt; 0 {
+		return min(d, p.CapPaise)
+	}
+	return d
+}
+
+type CategoryPercentOff struct {
+	Category    Category
+	BasisPoints int64
+}
+
+func (c CategoryPercentOff) Discount(ctx *PricingContext, running int64) int64 {
+	return min(ctx.SubtotalOf(c.Category)*c.BasisPoints/10000, running)
+}
+
+// A coupon = a Rule (when it applies) + a DiscountStrategy (how much it takes off).
+type Coupon struct {
+	Code           string
+	Rule           Rule
+	Strategy       DiscountStrategy
+	Priority       int  // lower runs first: item offers before cart offers
+	Stackable      bool // false = cannot be used together with other coupons
+	MaxUsesPerUser int
+}
+
+func (k *Coupon) WhyNot(ctx *PricingContext) string {
+	if ctx.CouponUses[k.Code] &gt;= k.MaxUsesPerUser {
+		return "already used"
+	}
+	return k.Rule(ctx)
+}
+
+// ---------- the bill: never changed; each layer makes a new, longer bill ----------
+type Discount struct {
+	Code   string
+	Amount int64
+}
+
+type Bill struct {
+	Subtotal  int64
+	Discounts []Discount
+	Notes     []string
+}
+
+func (b Bill) Total() int64 {
+	t := b.Subtotal
+	for _, d := range b.Discounts {
+		t -= d.Amount
+	}
+	return t
+}
+
+func (b Bill) WithDiscount(code string, amount int64) Bill {
+	d := append([]Discount{}, b.Discounts...) // copy, then add
+	return Bill{b.Subtotal, append(d, Discount{code, amount}), b.Notes}
+}
+
+func (b Bill) WithNote(note string) Bill {
+	n := append([]string{}, b.Notes...)
+	return Bill{b.Subtotal, b.Discounts, append(n, note)}
+}
+
+// ---------- Decorator: price = base price wrapped by one layer per coupon ----------
+type PriceCalculator interface {
+	Calculate(ctx *PricingContext) Bill
+}
+
+type BasePrice struct{}
+
+func (BasePrice) Calculate(ctx *PricingContext) Bill { return Bill{Subtotal: ctx.Subtotal} }
+
+type CouponLayer struct {
+	Inner  PriceCalculator // the layer it wraps
+	Coupon *Coupon
+}
+
+func (cl CouponLayer) Calculate(ctx *PricingContext) Bill {
+	bill := cl.Inner.Calculate(ctx) // first let the inner layers work
+	if why := cl.Coupon.WhyNot(ctx); why != "" {
+		return bill.WithNote(cl.Coupon.Code + " not applied: " + why)
+	}
+	d := min(cl.Coupon.Strategy.Discount(ctx, bill.Total()), bill.Total()) // never below 0
+	if d == 0 {
+		return bill.WithNote(cl.Coupon.Code + " gives nothing on this cart")
+	}
+	return bill.WithDiscount(cl.Coupon.Code, d)
+}
+
+type Order struct {
+	ID, UserID string
+	Lines      []CartLine
+	Bill       Bill
+}
+
+// ---------- facade: the one type the outside world calls ----------
+type ShopService struct {
+	mu         sync.Mutex // guards the maps below and today (held only for short moments)
+	catalog    map[string]*Product
+	coupons    map[string]*Coupon
+	carts      map[string]*Cart
+	uses       map[string]map[string]int // user -&gt; code -&gt; times
+	orderCount map[string]int
+	orderSeq   int
+	today      time.Time
+	inventory  *Inventory
+}
+
+func NewShopService(today time.Time) *ShopService {
+	return &amp;ShopService{catalog: map[string]*Product{}, coupons: map[string]*Coupon{}, carts: map[string]*Cart{},
+		uses: map[string]map[string]int{}, orderCount: map[string]int{}, today: today, inventory: NewInventory()}
+}
+
+func (s *ShopService) SetToday(d time.Time) { s.mu.Lock(); s.today = d; s.mu.Unlock() }
+
+func (s *ShopService) AddProduct(p Product, stock int) {
+	s.mu.Lock()
+	s.catalog[p.ID] = &amp;p
+	s.mu.Unlock()
+	s.inventory.Add(p.ID, stock)
+}
+
+func (s *ShopService) AddCoupon(c Coupon) { s.mu.Lock(); s.coupons[c.Code] = &amp;c; s.mu.Unlock() }
+
+func (s *ShopService) StockOf(productID string) int { return s.inventory.Available(productID) }
+
+// cart gets the user's cart, or creates and stores it.
+func (s *ShopService) cart(userID string) *Cart {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.carts[userID]
+	if !ok {
+		c = &amp;Cart{UserID: userID}
+		s.carts[userID] = c
+	}
+	return c
+}
+
+func (s *ShopService) product(id string) (*Product, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.catalog[id]
+	if !ok {
+		return nil, fail("unknown product %s", id)
+	}
+	return p, nil
+}
+
+func (s *ShopService) coupon(code string) *Coupon {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.coupons[code]
+}
+
+func (s *ShopService) AddItem(userID, productID string, qty int) error {
+	if qty &lt;= 0 {
+		return fail("quantity must be positive")
+	}
+	p, err := s.product(productID)
+	if err != nil {
+		return err
+	}
+	c := s.cart(userID)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	want := c.QtyOf(productID) + qty
+	if left := s.inventory.Available(productID); want &gt; left { // early check; checkout checks again
+		return fail("only %d %s left", left, p.Name)
+	}
+	return c.SetQty(p, want)
+}
+
+// UpdateQty sets the quantity of one line; 0 removes the line.
+func (s *ShopService) UpdateQty(userID, productID string, qty int) error {
+	p, err := s.product(productID)
+	if err != nil {
+		return err
+	}
+	c := s.cart(userID)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.SetQty(p, qty)
+}
+
+func (s *ShopService) RemoveItem(userID, productID string) error {
+	return s.UpdateQty(userID, productID, 0)
+}
+
+// context copies what the rules need. Caller must hold the cart lock.
+func (s *ShopService) context(c *Cart) *PricingContext {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	uses := map[string]int{}
+	for code, n := range s.uses[c.UserID] {
+		uses[code] = n
+	}
+	lines := append([]CartLine{}, c.Lines...)
+	var sub int64
+	for _, l := range lines {
+		sub += l.Total()
+	}
+	return &amp;PricingContext{c.UserID, s.today, s.orderCount[c.UserID], uses, lines, sub}
+}
+
+func (s *ShopService) ApplyCoupon(userID, code string) error {
+	k := s.coupon(code)
+	if k == nil {
+		return fail("unknown coupon %s", code)
+	}
+	c := s.cart(userID)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	exclusiveThere := false
+	for _, x := range c.Coupons {
+		if x == code {
+			return fail("%s is already applied", code)
+		}
+		if !s.coupon(x).Stackable {
+			exclusiveThere = true
+		}
+	}
+	if len(c.Coupons) &gt; 0 &amp;&amp; (!k.Stackable || exclusiveThere) {
+		return fail("%s cannot be combined with %s", code, strings.Join(c.Coupons, ","))
+	}
+	if why := k.WhyNot(s.context(c)); why != "" {
+		return fail("%s %s", code, why)
+	}
+	c.Coupons = append(c.Coupons, code)
+	return nil
+}
+
+func (s *ShopService) Price(userID string) Bill {
+	c := s.cart(userID)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return s.priceLocked(c)
+}
+
+// priceLocked builds the layers and runs them. Caller must hold the cart lock.
+func (s *ShopService) priceLocked(c *Cart) Bill {
+	var list []*Coupon
+	for _, code := range c.Coupons {
+		list = append(list, s.coupon(code))
+	}
+	// sort by priority, then by code, so the typing order never changes the total
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].Priority != list[j].Priority {
+			return list[i].Priority &lt; list[j].Priority
+		}
+		return list[i].Code &lt; list[j].Code
+	})
+	var calc PriceCalculator = BasePrice{}
+	for _, k := range list {
+		calc = CouponLayer{calc, k} // wrap: the last one added is the outermost
+	}
+	return calc.Calculate(s.context(c))
+}
+
+func (s *ShopService) Checkout(userID string) (Order, error) {
+	c := s.cart(userID)
+	c.mu.Lock() // lock order: cart first, then inventory
+	defer c.mu.Unlock()
+	if len(c.Lines) == 0 {
+		return Order{}, fail("cart is empty")
+	}
+	lines := append([]CartLine{}, c.Lines...)
+	bill := s.priceLocked(c) // price again with fresh rules
+	if err := s.inventory.ReserveAll(lines); err != nil {
+		return Order{}, err // nothing has changed
+	}
+	s.mu.Lock()
+	if s.uses[userID] == nil {
+		s.uses[userID] = map[string]int{}
+	}
+	for _, d := range bill.Discounts {
+		s.uses[userID][d.Code]++
+	}
+	s.orderCount[userID]++
+	s.orderSeq++
+	id := fmt.Sprintf("O%d", s.orderSeq)
+	s.mu.Unlock()
+	c.Lines, c.Coupons = nil, nil
+	return Order{id, userID, lines, bill}, nil
+}
+
+// ---------- demo driver with checks ----------
+var checks = 0
+
+func check(ok bool, what string) {
+	if !ok {
+		panic("check failed: " + what)
+	}
+	checks++
+}
+
+func printBill(s *ShopService, user string) {
+	b := s.Price(user)
+	fmt.Printf("  %-22s %10s\n", "Subtotal", FmtMoney(b.Subtotal))
+	for _, d := range b.Discounts {
+		fmt.Printf("  %-22s %10s\n", "- "+d.Code, FmtMoney(d.Amount))
+	}
+	for _, n := range b.Notes {
+		fmt.Println("  note: " + n)
+	}
+	fmt.Printf("  %-22s %10s\n", "Total", FmtMoney(b.Total()))
+}
+
+func tryApply(s *ShopService, user, code string) {
+	if err := s.ApplyCoupon(user, code); err != nil {
+		fmt.Println("apply " + code + " -&gt; rejected: " + err.Error())
+	} else {
+		fmt.Println("apply " + code + " -&gt; ok")
+	}
+}
+
+// must stops the demo if a step that should work fails.
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func main() {
+	shop := NewShopService(Date(2026, 11, 23))
+	shop.AddProduct(Product{"P1", "Laptop", Electronics, Rupees(50000)}, 2)
+	shop.AddProduct(Product{"P2", "Headphones", Electronics, Rupees(2000)}, 5)
+	shop.AddProduct(Product{"P3", "T-shirt", Fashion, Rupees(799)}, 10)
+
+	shop.AddCoupon(Coupon{"FASHION20", HasCategory(Fashion), CategoryPercentOff{Fashion, 2000}, 10, true, 99})
+	shop.AddCoupon(Coupon{"SAVE10", ValidUntil(Date(2026, 11, 30)), PercentOff{1000, Rupees(500)}, 20, true, 99})
+	shop.AddCoupon(Coupon{"FLAT200", MinSubtotal(Rupees(1000)), FlatOff{Rupees(200)}, 30, false, 99})
+	shop.AddCoupon(Coupon{"NEWUSER", FirstOrderOnly().And(ValidUntil(Date(2026, 12, 31))), FlatOff{Rupees(100)}, 30, true, 1})
+
+	fmt.Println("== u1: Laptop x1, T-shirt x2")
+	must(shop.AddItem("u1", "P1", 1))
+	must(shop.AddItem("u1", "P3", 1))
+	must(shop.UpdateQty("u1", "P3", 2)) // change your mind: 2 T-shirts
+	tryApply(shop, "u1", "FASHION20")
+	tryApply(shop, "u1", "SAVE10")
+	tryApply(shop, "u1", "FLAT200")
+	printBill(shop, "u1")
+	b1 := shop.Price("u1")
+	check(b1.Subtotal == 5159800, "subtotal")
+	check(b1.Discounts[0].Amount == 31960, "20% of fashion only")
+	check(b1.Discounts[1].Amount == 50000, "10% capped at 500")
+	o1, err := shop.Checkout("u1")
+	must(err)
+	fmt.Println("checkout u1 -&gt; " + o1.ID + " paid " + FmtMoney(o1.Bill.Total()))
+	check(o1.Bill.Total() == 5077840, "u1 total")
+	check(shop.StockOf("P1") == 1 &amp;&amp; shop.StockOf("P3") == 8, "stock decremented")
+
+	fmt.Println("== u2: small cart, then the cart changes after a coupon")
+	must(shop.AddItem("u2", "P3", 1))
+	tryApply(shop, "u2", "FLAT200")
+	tryApply(shop, "u2", "FASHION20")
+	tryApply(shop, "u2", "NEWUSER")
+	must(shop.AddItem("u2", "P2", 1))
+	must(shop.RemoveItem("u2", "P3"))
+	printBill(shop, "u2")
+	o2, err := shop.Checkout("u2")
+	must(err)
+	fmt.Println("checkout u2 -&gt; " + o2.ID + " paid " + FmtMoney(o2.Bill.Total()))
+	check(o2.Bill.Total() == 190000, "FASHION20 dropped, NEWUSER kept")
+	must(shop.AddItem("u2", "P3", 1))
+	tryApply(shop, "u2", "NEWUSER")
+	check(len(shop.Price("u2").Discounts) == 0, "NEWUSER once only")
+
+	fmt.Println("== bad input")
+	if err := shop.AddItem("u5", "P2", 9); err != nil {
+		fmt.Println("add 9 Headphones -&gt; " + err.Error())
+	}
+	if _, err := shop.Checkout("u6"); err != nil {
+		fmt.Println("checkout empty cart -&gt; " + err.Error())
+	}
+	shop.SetToday(Date(2026, 12, 1))
+	must(shop.AddItem("u5", "P2", 1))
+	tryApply(shop, "u5", "SAVE10")
+	check(shop.Price("u5").Total() == 200000, "expired coupon not applied")
+
+	fmt.Println("== race: u3 and u4 both buy the last laptop")
+	must(shop.AddItem("u3", "P1", 1))
+	must(shop.AddItem("u4", "P1", 1))
+	users := []string{"u3", "u4"}
+	won := make([]bool, 2) // each goroutine writes only its own slot
+	var wg sync.WaitGroup  // WaitGroup: wait until all goroutines are done
+	for i := range users {
+		wg.Add(1)
+		go func(me int) { // go: run this function at the same time as the rest
+			defer wg.Done()
+			_, err := shop.Checkout(users[me])
+			won[me] = err == nil
+		}(i)
+	}
+	wg.Wait()
+	ok := 0
+	for _, w := range won {
+		if w {
+			ok++
+		}
+	}
+	fmt.Printf("succeeded: %d, out of stock: %d, laptops left: %d\n", ok, 2-ok, shop.StockOf("P1"))
+	check(ok == 1 &amp;&amp; shop.StockOf("P1") == 0, "exactly one wins the last unit")
+
+	fmt.Printf("All %d checks passed\n", checks)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Shopping cart with coupons - C++14 version.
+// Patterns: Specification (Rule), Strategy (DiscountStrategy), Decorator (PriceCalculator layers).
+#include &lt;algorithm&gt;
+#include &lt;cstdio&gt;
+#include &lt;cstdlib&gt;
+#include &lt;functional&gt;
+#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+// Locking: with -DHAVE_STD_MUTEX (Linux: g++ -std=c++14 -pthread -DHAVE_STD_MUTEX main.cpp) the lock is a
+// real std::mutex and the race demo uses real threads. MinGW.org g++ 6.3 on Windows has no std::mutex or
+// std::thread, so there the lock is an empty class with the same lock()/unlock() and the two buyers
+// run one after another. The SAME locking code compiles both ways.
+#ifdef HAVE_STD_MUTEX
+#include &lt;mutex&gt;
+#include &lt;thread&gt;
+typedef std::mutex Mutex;
+#else
+struct Mutex { void lock() {} void unlock() {} };
+#endif
+
+// Holds the lock until the end of the { } block, then releases it (even if an error is thrown).
+class LockGuard {
+    Mutex&amp; m_;
+public:
+    explicit LockGuard(Mutex&amp; m) : m_(m) { m_.lock(); }
+    ~LockGuard() { m_.unlock(); }
+};
+
+// ---------- money: whole paise (1 rupee = 100 paise), turned into text only when printing ----------
+typedef long long Paise;
+Paise rupees(long long r) { return r * 100; }
+std::string fmtMoney(Paise p) {
+    std::string cents = std::to_string(p % 100);
+    return std::to_string(p / 100) + "." + (cents.size() &lt; 2 ? "0" : "") + cents;
+}
+
+// Every "no" from the shop is a ShopError with a message the user can read.
+struct ShopError : std::runtime_error {
+    explicit ShopError(const std::string&amp; m) : std::runtime_error(m) {}
+};
+
+enum class Category { ELECTRONICS, FASHION, GROCERY };
+const char* name(Category c) {
+    switch (c) {
+        case Category::ELECTRONICS: return "ELECTRONICS";
+        case Category::FASHION: return "FASHION";
+        default: return "GROCERY";
+    }
+}
+
+// Dates are whole numbers like 20261130 (yyyymmdd): easy to compare with &lt; and &gt;.
+std::string fmtDate(int d) {
+    char buf[16];
+    std::snprintf(buf, sizeof buf, "%04d-%02d-%02d", d / 10000, d / 100 % 100, d % 100);
+    return buf;
+}
+
+struct Product {
+    std::string id, name;
+    Category category;
+    Paise price;
+};
+
+struct CartLine {
+    const Product* product;
+    int qty;
+    Paise total() const { return product-&gt;price * qty; }
+};
+
+// ---------- inventory: check every line first, then take them all, under one lock ----------
+class Inventory {
+    Mutex mu_;
+    std::map&lt;std::string, int&gt; stock_;
+public:
+    void add(const std::string&amp; productId, int qty) { LockGuard g(mu_); stock_[productId] += qty; }
+    int available(const std::string&amp; productId) {
+        LockGuard g(mu_);
+        auto it = stock_.find(productId);
+        return it == stock_.end() ? 0 : it-&gt;second;
+    }
+    void reserveAll(const std::vector&lt;CartLine&gt;&amp; lines) {
+        LockGuard g(mu_);
+        for (const CartLine&amp; l : lines)                        // 1. check all lines
+            if (stock_[l.product-&gt;id] &lt; l.qty) throw ShopError("out of stock: " + l.product-&gt;name);
+        for (const CartLine&amp; l : lines) stock_[l.product-&gt;id] -= l.qty;   // 2. only then change stock
+    }
+};
+
+// ShopService locks cart.mu before it reads or changes the cart.
+struct Cart {
+    Mutex mu;
+    std::string userId;
+    std::vector&lt;CartLine&gt; lines;       // keeps the order items were added
+    std::vector&lt;std::string&gt; coupons;  // codes, in the order applied
+    int qtyOf(const std::string&amp; productId) const {
+        for (const CartLine&amp; l : lines) if (l.product-&gt;id == productId) return l.qty;
+        return 0;
+    }
+    void setQty(const Product* p, int qty) {
+        if (qty &lt; 0) throw ShopError("quantity cannot be negative");
+        for (size_t i = 0; i &lt; lines.size(); i++)
+            if (lines[i].product-&gt;id == p-&gt;id) {
+                if (qty == 0) lines.erase(lines.begin() + i); else lines[i].qty = qty;
+                return;
+            }
+        if (qty &gt; 0) lines.push_back(CartLine{p, qty});
+    }
+};
+
+// ---------- what a rule or a discount is allowed to look at ----------
+struct PricingContext {
+    std::string userId;
+    int today;
+    int pastOrders;
+    std::map&lt;std::string, int&gt; couponUses;   // code -&gt; times this user already used it
+    std::vector&lt;CartLine&gt; lines;
+    Paise subtotal;
+    Paise subtotalOf(Category c) const {
+        Paise s = 0;
+        for (const CartLine&amp; l : lines) if (l.product-&gt;category == c) s += l.total();
+        return s;
+    }
+};
+
+// ---------- Specification: small rules you can join with &amp;&amp; ----------
+// violation returns "" when the rule holds; any other text is the reason it does not.
+struct Rule {
+    std::function&lt;std::string(const PricingContext&amp;)&gt; violation;
+    Rule operator&amp;&amp;(const Rule&amp; other) const {
+        auto a = violation, b = other.violation;
+        return Rule{[a, b](const PricingContext&amp; c) {
+            std::string v = a(c);
+            return v.empty() ? b(c) : v;
+        }};
+    }
+};
+Rule minSubtotal(Paise p) {
+    return Rule{[p](const PricingContext&amp; c) {
+        return c.subtotal &gt;= p ? std::string() : "needs a cart value of at least " + fmtMoney(p);
+    }};
+}
+Rule hasCategory(Category cat) {
+    return Rule{[cat](const PricingContext&amp; c) {
+        return c.subtotalOf(cat) &gt; 0 ? std::string() : std::string("needs a ") + name(cat) + " item in the cart";
+    }};
+}
+Rule firstOrderOnly() {
+    return Rule{[](const PricingContext&amp; c) {
+        return c.pastOrders == 0 ? std::string() : std::string("is for the first order only");
+    }};
+}
+Rule validUntil(int last) {
+    return Rule{[last](const PricingContext&amp; c) {
+        return c.today &lt;= last ? std::string() : "expired on " + fmtDate(last);
+    }};
+}
+
+// ---------- Strategy: how much a coupon takes off ----------
+struct DiscountStrategy {
+    virtual ~DiscountStrategy() {}
+    virtual Paise discount(const PricingContext&amp; ctx, Paise running) const = 0;
+};
+struct FlatOff : DiscountStrategy {
+    Paise amount;
+    explicit FlatOff(Paise a) : amount(a) {}
+    Paise discount(const PricingContext&amp;, Paise running) const override { return std::min(amount, running); }
+};
+struct PercentOff : DiscountStrategy {
+    long long basisPoints; Paise cap;   // 1000 basis points = 10%; cap 0 = no cap
+    PercentOff(long long bp, Paise c) : basisPoints(bp), cap(c) {}
+    Paise discount(const PricingContext&amp;, Paise running) const override {
+        Paise d = running * basisPoints / 10000;   // whole-number division rounds down
+        return cap &gt; 0 ? std::min(d, cap) : d;
+    }
+};
+struct CategoryPercentOff : DiscountStrategy {
+    Category category; long long basisPoints;
+    CategoryPercentOff(Category c, long long bp) : category(c), basisPoints(bp) {}
+    Paise discount(const PricingContext&amp; ctx, Paise running) const override {
+        return std::min(ctx.subtotalOf(category) * basisPoints / 10000, running);
+    }
+};
+
+// A coupon = a Rule (when it applies) + a DiscountStrategy (how much it takes off).
+struct Coupon {
+    std::string code;
+    Rule rule;
+    std::shared_ptr&lt;DiscountStrategy&gt; strategy;
+    int priority;        // lower runs first: item offers before cart offers
+    bool stackable;      // false = cannot be used together with other coupons
+    int maxUsesPerUser;
+    std::string whyNot(const PricingContext&amp; ctx) const {
+        auto it = ctx.couponUses.find(code);
+        if (it != ctx.couponUses.end() &amp;&amp; it-&gt;second &gt;= maxUsesPerUser) return "already used";
+        return rule.violation(ctx);
+    }
+};
+
+// ---------- the bill: a plain value; each layer gets a copy and adds to it ----------
+struct Discount { std::string code; Paise amount; };
+struct Bill {
+    Paise subtotal = 0;
+    std::vector&lt;Discount&gt; discounts;
+    std::vector&lt;std::string&gt; notes;
+    Paise total() const {
+        Paise t = subtotal;
+        for (const Discount&amp; d : discounts) t -= d.amount;
+        return t;
+    }
+};
+
+// ---------- Decorator: price = base price wrapped by one layer per coupon ----------
+struct PriceCalculator {
+    virtual ~PriceCalculator() {}
+    virtual Bill calculate(const PricingContext&amp; ctx) const = 0;
+};
+struct BasePrice : PriceCalculator {
+    Bill calculate(const PricingContext&amp; ctx) const override { Bill b; b.subtotal = ctx.subtotal; return b; }
+};
+struct CouponLayer : PriceCalculator {
+    std::unique_ptr&lt;PriceCalculator&gt; inner;   // the layer it wraps (owned)
+    const Coupon* coupon;
+    CouponLayer(std::unique_ptr&lt;PriceCalculator&gt; in, const Coupon* c) : inner(std::move(in)), coupon(c) {}
+    Bill calculate(const PricingContext&amp; ctx) const override {
+        Bill b = inner-&gt;calculate(ctx);                          // first let the inner layers work
+        std::string why = coupon-&gt;whyNot(ctx);
+        if (!why.empty()) { b.notes.push_back(coupon-&gt;code + " not applied: " + why); return b; }
+        Paise d = std::min(coupon-&gt;strategy-&gt;discount(ctx, b.total()), b.total());   // never below 0
+        if (d == 0) b.notes.push_back(coupon-&gt;code + " gives nothing on this cart");
+        else b.discounts.push_back(Discount{coupon-&gt;code, d});
+        return b;
+    }
+};
+
+struct Order { std::string id, userId; std::vector&lt;CartLine&gt; lines; Bill bill; };
+
+// ---------- facade: the one class the outside world calls ----------
+class ShopService {
+    Mutex mu_;   // guards the maps below and today_ (held only for short moments)
+    std::map&lt;std::string, Product&gt; catalog_;
+    std::map&lt;std::string, Coupon&gt; coupons_;
+    std::map&lt;std::string, std::unique_ptr&lt;Cart&gt;&gt; carts_;
+    std::map&lt;std::string, std::map&lt;std::string, int&gt;&gt; uses_;   // user -&gt; code -&gt; times
+    std::map&lt;std::string, int&gt; orderCount_;
+    int orderSeq_ = 0;
+    int today_;
+    Inventory inventory_;
+
+    // Gets the user's cart, or creates and stores it.
+    Cart&amp; cart(const std::string&amp; userId) {
+        LockGuard g(mu_);
+        std::unique_ptr&lt;Cart&gt;&amp; c = carts_[userId];
+        if (!c) { c.reset(new Cart()); c-&gt;userId = userId; }
+        return *c;
+    }
+    const Product* product(const std::string&amp; id) {
+        LockGuard g(mu_);
+        auto it = catalog_.find(id);
+        if (it == catalog_.end()) throw ShopError("unknown product " + id);
+        return &amp;it-&gt;second;
+    }
+    const Coupon* coupon(const std::string&amp; code) {
+        LockGuard g(mu_);
+        auto it = coupons_.find(code);
+        return it == coupons_.end() ? nullptr : &amp;it-&gt;second;
+    }
+    // Copies what the rules need. Caller must hold the cart lock.
+    PricingContext context(const Cart&amp; c) {
+        LockGuard g(mu_);
+        Paise sub = 0;
+        for (const CartLine&amp; l : c.lines) sub += l.total();
+        return PricingContext{c.userId, today_, orderCount_[c.userId], uses_[c.userId], c.lines, sub};
+    }
+    // Builds the layers and runs them. Caller must hold the cart lock.
+    Bill priceLocked(const Cart&amp; c) {
+        std::vector&lt;const Coupon*&gt; list;
+        for (const std::string&amp; code : c.coupons) list.push_back(coupon(code));
+        // sort by priority, then by code, so the typing order never changes the total
+        std::sort(list.begin(), list.end(), [](const Coupon* a, const Coupon* b) {
+            return a-&gt;priority != b-&gt;priority ? a-&gt;priority &lt; b-&gt;priority : a-&gt;code &lt; b-&gt;code;
+        });
+        std::unique_ptr&lt;PriceCalculator&gt; calc(new BasePrice());
+        for (const Coupon* k : list) calc.reset(new CouponLayer(std::move(calc), k));   // last one = outermost
+        return calc-&gt;calculate(context(c));
+    }
+
+public:
+    explicit ShopService(int today) : today_(today) {}
+    void setToday(int d) { LockGuard g(mu_); today_ = d; }
+
+    void addProduct(const Product&amp; p, int stock) {
+        { LockGuard g(mu_); catalog_[p.id] = p; }
+        inventory_.add(p.id, stock);
+    }
+    void addCoupon(const Coupon&amp; c) { LockGuard g(mu_); coupons_[c.code] = c; }
+    int stockOf(const std::string&amp; productId) { return inventory_.available(productId); }
+
+    void addItem(const std::string&amp; userId, const std::string&amp; productId, int qty) {
+        if (qty &lt;= 0) throw ShopError("quantity must be positive");
+        const Product* p = product(productId);
+        Cart&amp; c = cart(userId);
+        LockGuard g(c.mu);
+        int want = c.qtyOf(productId) + qty;
+        int left = inventory_.available(productId);
+        if (want &gt; left) throw ShopError("only " + std::to_string(left) + " " + p-&gt;name + " left");   // early check
+        c.setQty(p, want);
+    }
+    void updateQty(const std::string&amp; userId, const std::string&amp; productId, int qty) {   // 0 removes the line
+        const Product* p = product(productId);
+        Cart&amp; c = cart(userId);
+        LockGuard g(c.mu);
+        c.setQty(p, qty);
+    }
+    void removeItem(const std::string&amp; userId, const std::string&amp; productId) { updateQty(userId, productId, 0); }
+
+    void applyCoupon(const std::string&amp; userId, const std::string&amp; code) {
+        const Coupon* k = coupon(code);
+        if (!k) throw ShopError("unknown coupon " + code);
+        Cart&amp; c = cart(userId);
+        LockGuard g(c.mu);
+        bool exclusiveThere = false;
+        std::string list;
+        for (const std::string&amp; x : c.coupons) {
+            if (x == code) throw ShopError(code + " is already applied");
+            if (!coupon(x)-&gt;stackable) exclusiveThere = true;
+            list += (list.empty() ? "" : ",") + x;
+        }
+        if (!c.coupons.empty() &amp;&amp; (!k-&gt;stackable || exclusiveThere))
+            throw ShopError(code + " cannot be combined with " + list);
+        std::string why = k-&gt;whyNot(context(c));
+        if (!why.empty()) throw ShopError(code + " " + why);
+        c.coupons.push_back(code);
+    }
+
+    Bill price(const std::string&amp; userId) {
+        Cart&amp; c = cart(userId);
+        LockGuard g(c.mu);
+        return priceLocked(c);
+    }
+
+    Order checkout(const std::string&amp; userId) {
+        Cart&amp; c = cart(userId);
+        LockGuard g(c.mu);                                     // lock order: cart first, then inventory
+        if (c.lines.empty()) throw ShopError("cart is empty");
+        std::vector&lt;CartLine&gt; lines = c.lines;
+        Bill bill = priceLocked(c);                            // price again with fresh rules
+        inventory_.reserveAll(lines);                          // throws before anything changes
+        std::string id;
+        {
+            LockGuard m(mu_);
+            for (const Discount&amp; d : bill.discounts) uses_[userId][d.code]++;
+            orderCount_[userId]++;
+            id = "O" + std::to_string(++orderSeq_);
+        }
+        c.lines.clear();
+        c.coupons.clear();
+        return Order{id, userId, lines, bill};
+    }
+};
+
+// ---------- demo driver with checks ----------
+static int checks = 0;
+void check(bool ok, const char* what) {
+    if (!ok) { std::cerr &lt;&lt; "check failed: " &lt;&lt; what &lt;&lt; "\n"; std::exit(1); }
+    ++checks;
+}
+void printBill(ShopService&amp; s, const std::string&amp; user) {
+    Bill b = s.price(user);
+    std::printf("  %-22s %10s\n", "Subtotal", fmtMoney(b.subtotal).c_str());
+    for (const Discount&amp; d : b.discounts) std::printf("  %-22s %10s\n", ("- " + d.code).c_str(), fmtMoney(d.amount).c_str());
+    for (const std::string&amp; n : b.notes) std::printf("  note: %s\n", n.c_str());
+    std::printf("  %-22s %10s\n", "Total", fmtMoney(b.total()).c_str());
+}
+void tryApply(ShopService&amp; s, const std::string&amp; user, const std::string&amp; code) {
+    try { s.applyCoupon(user, code); std::printf("apply %s -&gt; ok\n", code.c_str()); }
+    catch (const ShopError&amp; e) { std::printf("apply %s -&gt; rejected: %s\n", code.c_str(), e.what()); }
+}
+
+int main() {
+    ShopService shop(20261123);
+    shop.addProduct(Product{"P1", "Laptop", Category::ELECTRONICS, rupees(50000)}, 2);
+    shop.addProduct(Product{"P2", "Headphones", Category::ELECTRONICS, rupees(2000)}, 5);
+    shop.addProduct(Product{"P3", "T-shirt", Category::FASHION, rupees(799)}, 10);
+
+    shop.addCoupon(Coupon{"FASHION20", hasCategory(Category::FASHION),
+                          std::make_shared&lt;CategoryPercentOff&gt;(Category::FASHION, 2000), 10, true, 99});
+    shop.addCoupon(Coupon{"SAVE10", validUntil(20261130), std::make_shared&lt;PercentOff&gt;(1000, rupees(500)), 20, true, 99});
+    shop.addCoupon(Coupon{"FLAT200", minSubtotal(rupees(1000)), std::make_shared&lt;FlatOff&gt;(rupees(200)), 30, false, 99});
+    shop.addCoupon(Coupon{"NEWUSER", firstOrderOnly() &amp;&amp; validUntil(20261231), std::make_shared&lt;FlatOff&gt;(rupees(100)), 30, true, 1});
+
+    std::printf("== u1: Laptop x1, T-shirt x2\n");
+    shop.addItem("u1", "P1", 1);
+    shop.addItem("u1", "P3", 1);
+    shop.updateQty("u1", "P3", 2);         // change your mind: 2 T-shirts
+    tryApply(shop, "u1", "FASHION20");
+    tryApply(shop, "u1", "SAVE10");
+    tryApply(shop, "u1", "FLAT200");
+    printBill(shop, "u1");
+    Bill b1 = shop.price("u1");
+    check(b1.subtotal == 5159800, "subtotal");
+    check(b1.discounts[0].amount == 31960, "20% of fashion only");
+    check(b1.discounts[1].amount == 50000, "10% capped at 500");
+    Order o1 = shop.checkout("u1");
+    std::printf("checkout u1 -&gt; %s paid %s\n", o1.id.c_str(), fmtMoney(o1.bill.total()).c_str());
+    check(o1.bill.total() == 5077840, "u1 total");
+    check(shop.stockOf("P1") == 1 &amp;&amp; shop.stockOf("P3") == 8, "stock decremented");
+
+    std::printf("== u2: small cart, then the cart changes after a coupon\n");
+    shop.addItem("u2", "P3", 1);
+    tryApply(shop, "u2", "FLAT200");
+    tryApply(shop, "u2", "FASHION20");
+    tryApply(shop, "u2", "NEWUSER");
+    shop.addItem("u2", "P2", 1);
+    shop.removeItem("u2", "P3");
+    printBill(shop, "u2");
+    Order o2 = shop.checkout("u2");
+    std::printf("checkout u2 -&gt; %s paid %s\n", o2.id.c_str(), fmtMoney(o2.bill.total()).c_str());
+    check(o2.bill.total() == 190000, "FASHION20 dropped, NEWUSER kept");
+    shop.addItem("u2", "P3", 1);
+    tryApply(shop, "u2", "NEWUSER");
+    check(shop.price("u2").discounts.empty(), "NEWUSER once only");
+
+    std::printf("== bad input\n");
+    try { shop.addItem("u5", "P2", 9); } catch (const ShopError&amp; e) { std::printf("add 9 Headphones -&gt; %s\n", e.what()); }
+    try { shop.checkout("u6"); } catch (const ShopError&amp; e) { std::printf("checkout empty cart -&gt; %s\n", e.what()); }
+    shop.setToday(20261201);
+    shop.addItem("u5", "P2", 1);
+    tryApply(shop, "u5", "SAVE10");
+    check(shop.price("u5").total() == 200000, "expired coupon not applied");
+
+    std::printf("== race: u3 and u4 both buy the last laptop\n");
+    shop.addItem("u3", "P1", 1);
+    shop.addItem("u4", "P1", 1);
+    const char* users[2] = {"u3", "u4"};
+    bool won[2] = {false, false};   // each buyer writes only its own slot
+    auto buy = [&amp;](int me) {
+        try { shop.checkout(users[me]); won[me] = true; } catch (const ShopError&amp;) { won[me] = false; }
+    };
+#ifdef HAVE_STD_MUTEX
+    std::thread t0(buy, 0), t1(buy, 1);
+    t0.join();
+    t1.join();   // wait for both to finish
+#else
+    buy(0);      // no threads on MinGW 6.3: one after the other
+    buy(1);
+#endif
+    int ok = (won[0] ? 1 : 0) + (won[1] ? 1 : 0);
+    std::printf("succeeded: %d, out of stock: %d, laptops left: %d\n", ok, 2 - ok, shop.stockOf("P1"));
+    check(ok == 1 &amp;&amp; shop.stockOf("P1") == 0, "exactly one wins the last unit");
+
+    std::printf("All %d checks passed\n", checks);
+    return 0;
+}</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li><code>Rule</code> returns <code>""</code> when it holds and a reason when it does not. <code>and</code> joins two rules: the first reason found wins.</li>
+    <li><code>Coupon.whyNot</code> first checks the per-user limit, then the rule. <code>CouponLayer</code> calls it on every price, so a coupon that stopped fitting gives a note, not money.</li>
+    <li><code>priceLocked</code> sorts the coupons by priority (then by code), wraps <code>BasePrice</code> in one <code>CouponLayer</code> per coupon, and runs the outer layer. Each layer takes at most the running total, so the total never goes below 0.</li>
+    <li><code>checkout</code> has three parts: check (empty cart? price again), take stock for all lines at once (<code>reserveAll</code>), then record. A failed checkout changes nothing.</li>
+    <li>The last part of <code>main</code> starts two buyers at once (threads in Java and C++, goroutines in Go) for one laptop. Exactly one wins.</li>
+  </ul>
+  

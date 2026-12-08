@@ -1,0 +1,281 @@
+
+        <h2>Deep dives</h2>
+
+        <h3>1. Search scoped to one dark store</h3>
+        <p><b>Everyday example first.</b> A library catalogue lists every book the city owns. But you only care about books on the shelf at <i>your</i> branch, today. A good library app first finds matching titles, then hides the ones your branch does not have.</p>
+        <p>A normal shopping search ranks the whole catalogue. Here a result is useless unless it is in stock <i>at this store</i>, now. Three designs, each with a cost:</p>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>Design</th><th>How</th><th>Pros</th><th>Cons</th></tr></thead>
+          <tbody>
+            <tr><td><b>A. One document per (store, SKU)</b></td><td>Index 6 million documents with <code>store_id</code> and <code>in_stock</code>; the query filters <code>store_id = X AND in_stock</code></td><td>One query; exact filtering and paging; ranking can use store sales</td><td>Every stock change is an index update (visible after about 1 s); product text copied 1,000 times; heavy rebuilds</td></tr>
+            <tr><td><b>B. Catalogue index + stock filter</b></td><td>Elasticsearch returns the top 200 product IDs (one document per SKU); a filter drops IDs not in the store's in-stock set in Redis; return the top 20</td><td>Small index; stock changes touch only Redis; very fresh</td><td>Later pages may run out of in-stock hits (fetch more); two hops</td></tr>
+            <tr><td><b>C. Per-store in-memory index</b></td><td>Each store's ~6,000 SKUs fit in a few MB; a search service keeps them in memory, sharded by store</td><td>Fastest; per-store ranking is easy</td><td>You build and run your own search service</td></tr>
+          </tbody>
+        </table></div>
+        <p><b>My pick and why:</b> B for text search. A store's 6,000 SKUs are a big share of what people search for, so 200 candidates almost always contain 20 that are in stock. For category pages, I precompute a short list per store (a store's "Dairy" shelf) and rebuild it on every stock event. In-stock flags may be a few seconds late at most; the reservation step catches the rest.</p>
+        <div class="callout tip"><p><b>Short TTL plus invalidation, both.</b> <b>Invalidation</b> = deleting or updating a cached value as soon as the real one changes. The Swiggy SDE-3 report mentions exactly this: a short-TTL inventory cache with invalidation on dark-store updates (<a href="https://leetcode.com/discuss/post/7377393/" target="_blank" rel="noopener">post</a>). Invalidation alone is fragile: one lost event means a wrong answer forever. A TTL alone is either stale (long TTL) or expensive (short TTL). Events give freshness; the TTL limits the damage when an event is lost.</p></div>
+
+        <h3>2. Reserving stock: the last packet of milk</h3>
+        <p><b>Everyday example first.</b> Two friends shout "I'll take the last samosa!" at the canteen at the same moment. The cook must give it to exactly one. The fair way: whoever's name the cook writes down first gets it, and the cook checks the tray in the same moment she writes the name.</p>
+        <p>Two customers check out the last two packets of milk at once, each with a cart of 8 lines. Options:</p>
+        <ul>
+          <li><b>Conditional update per line (my default):</b> in one transaction on the store's shard, for each line run <code>UPDATE store_inventory SET reserved = reserved + :q WHERE store_id = :s AND sku_id = :k AND on_hand - reserved - safety_buf &gt;= :q</code>. Do the lines in sku_id order to avoid <a href="{{BASE}}interview/glossary#deadlock">deadlocks</a> (two carts each waiting forever for a row the other has locked). If any line changes 0 rows, roll back and return the short lines. Each row lock lasts microseconds.</li>
+          <li><b>Pessimistic</b> (<code>SELECT ... FOR UPDATE</code> on all lines, check, update): just as correct, but locks are held longer and deadlocks are more likely. Only worth it when the check needs logic SQL cannot express (bundles, substitutions).</li>
+          <li><b>Optimistic with versions:</b> read all rows, compute, write <code>WHERE version = :v</code>, retry on conflict. Fine for slow-selling SKUs; bad for milk at 7 am, where most attempts clash and retry.</li>
+          <li><b>Redis-first reservation</b> (a <b>Lua script</b>, a tiny program Redis runs as one unbreakable step, that lowers a per-store counter): fastest. But Redis becomes a second copy of the truth that must be fixed up after every <a href="{{BASE}}interview/glossary#failover">failover</a> (a backup server taking over). Use it only as a gate in front of one extremely hot SKU (a viral launch), with the database still the record.</li>
+        </ul>
+        <p><b>When to reserve?</b> At add-to-cart (early) or at checkout (late)? Reserving at add-to-cart locks stock in thousands of carts that are never bought. Reserving at checkout risks "sorry, gone" at the last step. Most quick-commerce apps reserve at checkout with a short timer, and show "only 2 left" hints earlier. Say this trade-off out loud.</p>
+        <p><b>Release:</b> unpaid reservations expire after a few minutes (a sweeper job using <code>SKIP LOCKED</code>, which means "skip rows another worker has locked", so two sweepers never clash). Cancellations release at once. Every reserve and release is an <code>inventory_movement</code> row with a unique ID, so a retried message is applied only once.</p>
+
+        <h4>The idea as tiny code</h4>
+        <p>This small program keeps two stock rows in memory. <code>reserveCart</code> checks every line first and changes nothing if any line is short, like a transaction that rolls back. The last lines show the "least slack first" rule from deep dive 4.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+
+public class CartDemo {
+    // One row of store_inventory for one SKU in one dark store.
+    static class Stock {
+        String sku;
+        int onHand, reserved, buffer;
+        Stock(String sku, int onHand, int reserved, int buffer) {
+            this.sku = sku; this.onHand = onHand; this.reserved = reserved; this.buffer = buffer;
+        }
+        // ATP = available to promise
+        int atp() { return onHand - reserved - buffer; }
+    }
+
+    // Reserve every line of the cart, or none of them (like one transaction).
+    // Returns the SKUs that are short; an empty list means success.
+    static List&lt;String&gt; reserveCart(Stock[] rows, int[] qty) {
+        List&lt;String&gt; shortSkus = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; rows.length; i++) {
+            if (rows[i].atp() &lt; qty[i]) shortSkus.add(rows[i].sku);
+        }
+        if (!shortSkus.isEmpty()) return shortSkus;          // roll back: change nothing
+        for (int i = 0; i &lt; rows.length; i++) rows[i].reserved += qty[i];
+        return shortSkus;
+    }
+
+    // Slack = minutes left before the promise, minus pick time and ride time.
+    static int slack(int promiseIn, int pick, int ride) { return promiseIn - pick - ride; }
+
+    public static void main(String[] args) {
+        Stock milk = new Stock("milk", 3, 1, 1);    // ATP = 3 - 1 - 1 = 1
+        Stock bread = new Stock("bread", 10, 2, 0); // ATP = 8
+        Stock[] cart = {bread, milk};               // locked in name order
+        System.out.println("cart 1 short: " + reserveCart(cart, new int[]{1, 1}));
+        System.out.println("cart 2 short: " + reserveCart(cart, new int[]{1, 1}));
+        System.out.println("milk reserved=" + milk.reserved + " bread reserved=" + bread.reserved);
+
+        // Two orders at peak: A is near, B is far. Both were promised in 10 minutes.
+        int a = slack(10, 3, 2);   // 5 minutes to spare
+        int b = slack(10, 3, 6);   // 1 minute to spare
+        System.out.println("slack A=" + a + " B=" + b + " -&gt; pick " + (b &lt; a ? "B" : "A") + " first");
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import "fmt"
+
+// Stock is one row of store_inventory for one SKU in one dark store.
+type Stock struct {
+	SKU                      string
+	OnHand, Reserved, Buffer int
+}
+
+// ATP = available to promise.
+func (s *Stock) ATP() int { return s.OnHand - s.Reserved - s.Buffer }
+
+// ReserveCart reserves every line, or none of them (like one transaction).
+// It returns the SKUs that are short; an empty list means success.
+func ReserveCart(rows []*Stock, qty []int) []string {
+	short := []string{}
+	for i, r := range rows {
+		if r.ATP() &lt; qty[i] {
+			short = append(short, r.SKU)
+		}
+	}
+	if len(short) &gt; 0 {
+		return short // roll back: change nothing
+	}
+	for i, r := range rows {
+		r.Reserved += qty[i]
+	}
+	return short
+}
+
+// Slack = minutes left before the promise, minus pick time and ride time.
+func Slack(promiseIn, pick, ride int) int { return promiseIn - pick - ride }
+
+func main() {
+	milk := &amp;Stock{"milk", 3, 1, 1}    // ATP = 3 - 1 - 1 = 1
+	bread := &amp;Stock{"bread", 10, 2, 0} // ATP = 8
+	cart := []*Stock{bread, milk}      // locked in name order
+	fmt.Println("cart 1 short:", ReserveCart(cart, []int{1, 1}))
+	fmt.Println("cart 2 short:", ReserveCart(cart, []int{1, 1}))
+	fmt.Printf("milk reserved=%d bread reserved=%d\n", milk.Reserved, bread.Reserved)
+
+	// Two orders at peak: A is near, B is far. Both were promised in 10 minutes.
+	a := Slack(10, 3, 2) // 5 minutes to spare
+	b := Slack(10, 3, 6) // 1 minute to spare
+	first := "A"
+	if b &lt; a {
+		first = "B"
+	}
+	fmt.Printf("slack A=%d B=%d -&gt; pick %s first\n", a, b, first)
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;iostream&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+
+// One row of store_inventory for one SKU in one dark store.
+struct Stock {
+    std::string sku;
+    int onHand, reserved, buffer;
+    int atp() const { return onHand - reserved - buffer; } // available to promise
+};
+
+// Reserve every line of the cart, or none of them (like one transaction).
+// Returns the SKUs that are short; an empty list means success.
+std::vector&lt;std::string&gt; reserveCart(std::vector&lt;Stock*&gt;&amp; rows, const std::vector&lt;int&gt;&amp; qty) {
+    std::vector&lt;std::string&gt; shortSkus;
+    for (size_t i = 0; i &lt; rows.size(); i++) {
+        if (rows[i]-&gt;atp() &lt; qty[i]) shortSkus.push_back(rows[i]-&gt;sku);
+    }
+    if (!shortSkus.empty()) return shortSkus;               // roll back: change nothing
+    for (size_t i = 0; i &lt; rows.size(); i++) rows[i]-&gt;reserved += qty[i];
+    return shortSkus;
+}
+
+// Print a list the same way Java does: [a, b]
+std::string show(const std::vector&lt;std::string&gt;&amp; v) {
+    std::string s = "[";
+    for (size_t i = 0; i &lt; v.size(); i++) s += (i ? ", " : "") + v[i];
+    return s + "]";
+}
+
+// Slack = minutes left before the promise, minus pick time and ride time.
+int slack(int promiseIn, int pick, int ride) { return promiseIn - pick - ride; }
+
+int main() {
+    Stock milk = {"milk", 3, 1, 1};    // ATP = 3 - 1 - 1 = 1
+    Stock bread = {"bread", 10, 2, 0}; // ATP = 8
+    std::vector&lt;Stock*&gt; cart = {&amp;bread, &amp;milk};  // locked in name order
+    std::cout &lt;&lt; "cart 1 short: " &lt;&lt; show(reserveCart(cart, {1, 1})) &lt;&lt; "\n";
+    std::cout &lt;&lt; "cart 2 short: " &lt;&lt; show(reserveCart(cart, {1, 1})) &lt;&lt; "\n";
+    std::cout &lt;&lt; "milk reserved=" &lt;&lt; milk.reserved &lt;&lt; " bread reserved=" &lt;&lt; bread.reserved &lt;&lt; "\n";
+
+    // Two orders at peak: A is near, B is far. Both were promised in 10 minutes.
+    int a = slack(10, 3, 2);   // 5 minutes to spare
+    int b = slack(10, 3, 6);   // 1 minute to spare
+    std::cout &lt;&lt; "slack A=" &lt;&lt; a &lt;&lt; " B=" &lt;&lt; b &lt;&lt; " -&gt; pick " &lt;&lt; (b &lt; a ? "B" : "A") &lt;&lt; " first\n";
+    return 0;
+}</code></pre>
+  </div>
+</div>
+        <p>Output (the same in all three):</p>
+<pre><code class="language-text">cart 1 short: []
+cart 2 short: [milk]
+milk reserved=2 bread reserved=3
+slack A=5 B=1 -&gt; pick B first</code></pre>
+        <ul>
+          <li>Milk starts with 3 on hand, 1 reserved and 1 hidden as buffer, so ATP = 3 - 1 - 1 = 1. Bread has ATP = 10 - 2 - 0 = 8.</li>
+          <li>Cart 1 asks for 1 bread + 1 milk: both fit, so both are reserved. Milk ATP is now 0.</li>
+          <li>Cart 2 asks for the same: milk is short, so <i>nothing</i> is reserved, not even the bread. That is the "all lines or none" rule of one transaction. Bread reserved stays 3.</li>
+          <li>The cart is handled in a fixed order (by name here, by sku_id in the database), so two carts never lock rows in opposite orders.</li>
+          <li>Order B is farther away, so it has only 1 minute to spare and is picked first.</li>
+          <li>In the real system these numbers live in the database row and the check is one conditional UPDATE; the code only shows the rule.</li>
+        </ul>
+
+        <h3>3. Keeping inventory consistent across WMS, store and app</h3>
+        <p><b>Everyday example first.</b> A family shares one fridge. If Mum writes "6 eggs" on the fridge note and Dad, who used two, writes "4 eggs" over it, and the child, who used one, writes "5 eggs", the note is now wrong. Better: everyone writes only what they did ("-2 eggs", "-1 egg") in one notebook, and one person adds it up.</p>
+        <p>This was the focus of a Swiggy SDE-2 Instamart round: design the warehouse system and keep inventory consistent across systems (<a href="https://leetcode.com/discuss/post/6421018/" target="_blank" rel="noopener">post</a>). The trap is three systems that each think they own the number.</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 860 270" role="img" aria-label="One stock service receives changes from three sources, keeps a ledger, and publishes updates to caches and reports">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <rect class="box svc" x="15" y="20" width="150" height="46"/><text class="label small" x="90" y="48">WMS: arrivals, damage</text>
+            <rect class="box svc" x="15" y="110" width="150" height="46"/><text class="label small" x="90" y="138">Picker scans</text>
+            <rect class="box svc" x="15" y="200" width="150" height="46"/><text class="label small" x="90" y="228">Orders: reserve/release</text>
+            <rect class="box db" x="250" y="90" width="190" height="86"/>
+            <text class="label" x="345" y="120">Stock service</text>
+            <text class="label small" x="345" y="142">only writer per store</text>
+            <text class="label small" x="345" y="160">numbers + change diary</text>
+            <rect class="box queue" x="500" y="110" width="140" height="46"/><text class="label small" x="570" y="138">Kafka stock.changed</text>
+            <rect class="box cache" x="700" y="20" width="145" height="46"/><text class="label small" x="772" y="48">Redis in-stock set</text>
+            <rect class="box svc" x="700" y="110" width="145" height="46"/><text class="label small" x="772" y="138">Category pages</text>
+            <rect class="box svc" x="700" y="200" width="145" height="46"/><text class="label small" x="772" y="228">Reports / reorder</text>
+            <path class="arrow" d="M165 43 L244 110"/>
+            <path class="arrow" d="M165 133 L244 133"/>
+            <path class="arrow" d="M165 223 L244 160"/>
+            <path class="arrow" d="M440 133 L494 133"/>
+            <path class="arrow" d="M640 125 L694 48"/>
+            <path class="arrow" d="M640 133 L694 133"/>
+            <path class="arrow" d="M640 141 L694 220"/>
+            <circle class="packet" r="6"><animateMotion dur="3s" repeatCount="indefinite" path="M165 43 L250 110 L440 133 L500 133 L640 125 L700 48"/></circle>
+            <circle class="packet alt" r="6"><animateMotion dur="3s" begin="1.5s" repeatCount="indefinite" path="M165 223 L250 160 L440 133 L500 133 L640 141 L700 220"/></circle>
+          </svg>
+          <figcaption>One writer, one change diary, many readers: every source sends changes to the stock service, which publishes the result.</figcaption>
+        </figure>
+        <ol class="steps">
+          <li><strong>One writer.</strong> The stock service owns <code>on_hand</code> and <code>reserved</code>. The WMS and picker apps send <i>movements</i> (GRN +48, PICK -1, DAMAGE -2, COUNT_ADJUST -3), never totals. Two systems sending "set stock to 17" and "set stock to 15" overwrite each other; changes with IDs add up correctly.</li>
+          <li><strong>A ledger.</strong> Every movement is a row with a unique ID, saved in the same transaction as the counter change, plus an outbox row. Replaying the ledger rebuilds the number. A duplicate message hits the unique ID and is ignored.</li>
+          <li><strong>Per-store order.</strong> Movements and <code>stock.changed</code> events use store_id as the Kafka key, so readers see one store's changes in order. Each event carries the row's version, and readers drop anything older than what they already have.</li>
+          <li><strong>Reality wins.</strong> The physical shelf is the final truth. Cycle counts and picker "shelf empty" reports create COUNT_ADJUST movements. Track the <b>shrinkage</b> rate per store (how often the computer says more than the shelf has) as a key number.</li>
+          <li><strong>Safety buffer.</strong> For SKUs whose counts often drift, hide 1 or 2 units from ATP. You lose a few sales, but get far fewer "ordered but missing" refunds. Tune it per SKU from its miss rate.</li>
+          <li><strong>Arrivals.</strong> A GRN adds stock only after the truck is counted in and shelved, not when it leaves the big warehouse. Stock on the road (<b>in transit</b>) is a separate number used for planning, not for selling.</li>
+        </ol>
+
+        <h3>4. Pickers, riders and the peak-time queue</h3>
+        <p><b>Everyday example first.</b> At a hospital emergency desk, patients are not seen strictly in arrival order. The nurse sees the most urgent case first. A sprained ankle can wait ten minutes; chest pain cannot. Our picking queue works the same way: the order closest to missing its promise goes first.</p>
+        <p>At 8 pm on a match day, orders arrive faster than pickers can pick. The Zepto interviewer added "prioritise orders for fast delivery at peak" (<a href="https://leetcode.com/discuss/post/5796138/" target="_blank" rel="noopener">post</a>). Treat each store as a small scheduling problem:</p>
+        <ul>
+          <li><b>Priority = slack.</b> <code>slack = promised_by - now - (pick_estimate + ride_eta)</code>: the minutes to spare. The order with the least slack goes first. This is called <b>earliest-deadline-first</b>. A plain <b>FIFO</b> line (first in, first out) lets a far-away order miss its promise while a nearby one waits for no reason. Worked example: both promised in 10 minutes, pick takes 3; A's ride is 2 minutes (10 - 3 - 2 = 5 spare), B's ride is 6 (10 - 3 - 6 = 1 spare), so B goes first.</li>
+          <li><b>Control who gets in.</b> When a store's queue would push the ETA past, say, 20 minutes, the store finder raises the shown ETA, adds a <b>surge fee</b> (extra charge at busy times), or shrinks the delivery area so far addresses go to a neighbour store or see "not serviceable now". This is better than accepting orders you will deliver late.</li>
+          <li><b>Picker assignment:</b> a scheduler that runs inside each store's own slot (one copy per store, chosen by <a href="{{BASE}}interview/glossary#consistent-hashing">consistent hashing</a> on store_id: a way to spread stores over servers so few move when a server is added) takes the top order when a picker is free. Pick lists follow the walking order of the shelves. <b>Batch picking</b> (one picker, two small orders in the same aisle) helps at peak.</li>
+          <li><b>Rider assignment:</b> assign when the order is about 1 minute from packed, not when it is placed, so riders do not stand idle at the counter. Choose by when each rider gets back to the store and how busy they are. Batch two orders only if both still meet their promise. Rider GPS lives in <b>Redis GEO</b> (Redis commands for storing and searching map points; only the latest point is kept).</li>
+          <li><b>Payments at peak:</b> COD orders skip the payment wait. Prepaid orders join the pick queue only after payment succeeds, but their stock is already reserved, so a slow PSP never lets their items be sold to someone else. Each method is a <a href="{{BASE}}interview/glossary#strategy-pattern">strategy</a> (one class per payment method) behind one <code>PaymentProcessor</code> <a href="{{BASE}}interview/glossary#interface-oop">interface</a>. The Zepto round asked for this low-level design part too.</li>
+        </ul>
+
+        <h3>5. Variant: medicine delivery with prescriptions</h3>
+        <p><b>Everyday example first.</b> At a chemist's shop, you hand over the doctor's note. The pharmacist reads it, checks it is valid, then looks on the shelf. If they do not have it, they send you to another shop. The app version adds a computer that reads the note first, but a pharmacist still checks it.</p>
+        <p>An October 2026 startup SDE-1 round asked for this. The report says the focus was the <b>state machine</b> (the list of stages an order can be in, and the allowed moves between them), stock concurrency and edge cases, not boxes (<a href="https://leetcode.com/discuss/post/8578101/" target="_blank" rel="noopener">post</a>).</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 860 220" role="img" aria-label="Medicine order stages from prescription upload to delivery, with rejection and next-pharmacy paths">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <rect class="box client" x="10" y="30" width="120" height="46"/><text class="label small" x="70" y="58">Note uploaded</text>
+            <rect class="box svc" x="160" y="30" width="130" height="46"/><text class="label small" x="225" y="58">AI read it</text>
+            <rect class="box queue" x="320" y="30" width="150" height="46"/><text class="label small" x="395" y="58">Pharmacist checked</text>
+            <rect class="box svc" x="500" y="30" width="150" height="46"/><text class="label small" x="575" y="58">Pharmacy found</text>
+            <rect class="box db solid" x="680" y="30" width="165" height="46"/><text class="label small" x="762" y="58">Paid + accepted</text>
+            <rect class="box svc" x="680" y="140" width="165" height="46"/><text class="label small" x="762" y="168">Packed -&gt; delivered</text>
+            <rect class="box plain" x="320" y="140" width="150" height="46"/><text class="label small" x="395" y="168">Rejected / re-upload</text>
+            <rect class="box plain" x="500" y="140" width="150" height="46"/><text class="label small" x="575" y="168">Next pharmacy</text>
+            <path class="arrow" d="M130 53 L154 53"/>
+            <path class="arrow" d="M290 53 L314 53"/>
+            <path class="arrow" d="M470 53 L494 53"/>
+            <path class="arrow" d="M650 53 L674 53"/>
+            <path class="arrow" d="M762 76 L762 134"/>
+            <path class="arrow bad dashed" d="M395 76 L395 134"/>
+            <path class="arrow bad dashed" d="M700 76 L620 134"/>
+            <path class="arrow dashed" d="M560 140 L560 82"/>
+            <text class="label small bad start" x="405" y="110">unreadable / invalid</text>
+            <text class="label small start" x="610" y="110">timeout</text>
+            <circle class="packet" r="6"><animateMotion dur="4s" repeatCount="indefinite" path="M130 53 L680 53 L762 53 L762 140"/></circle>
+          </svg>
+          <figcaption>A medicine order adds a human check and a hand-off to an outside pharmacy that may refuse or not answer, so it has more failure arrows than a grocery order.</figcaption>
+        </figure>
+        <ul>
+          <li><b>Upload:</b> the app gets a <a href="{{BASE}}interview/glossary#presigned-url">presigned URL</a> (a short-lived upload link signed by our server) and uploads the photo straight to object storage. It is encrypted, because it is health data, with access logs and a <b>retention policy</b> (how long it is kept).</li>
+          <li><b>Read the note:</b> an <b>OCR</b> (optical character recognition: turning a photo of text into text) plus <a href="{{BASE}}interview/glossary#llm">LLM</a> (large language model, an AI that understands text) job runs in the background from a queue. It returns medicine names, strengths and quantities with a confidence score. Names are matched to the drug list by brand name and <b>salt</b> (the active ingredient, the generic name).</li>
+          <li><b>Check:</b> a licensed pharmacist reviews the result before checkout. The AI speeds the work up; it does not make the medical decision. Low confidence or a <b>controlled drug</b> (a medicine with strict legal limits) always goes to a human.</li>
+          <li><b>Find pharmacies:</b> an Elasticsearch <code>geo_distance</code> query (find points within a distance) over partner pharmacies in a radius, filtered to those reporting stock for <i>all</i> lines (or allow a split across two), ranked by distance and how often they accept.</li>
+          <li><b>Stock concurrency:</b> partner stock feeds are often out of date. So the order is <i>offered</i> to the best pharmacy with an accept timeout (for example 2 minutes); on reject or timeout, it goes to the next one. Payment is <b>authorised</b> (money put on hold) up front and <b>captured</b> (actually taken) only on acceptance, or released.</li>
+          <li><b>Many cities:</b> shard by city; each city's pharmacies and orders live together.</li>
+        </ul>
+      

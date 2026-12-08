@@ -1,0 +1,1016 @@
+<h3>Part 3: the demo with 37 checks</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+
+/** Demo driver with simple assertions. Run: javac *.java &amp;&amp; java Main */
+public class Main {
+    static int checks = 0;
+
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError("FAILED: " + what);
+        checks++;
+    }
+
+    static Task record(List&lt;String&gt; log, String name) {
+        return () -&gt; log.add(name);
+    }
+
+    public static void main(String[] args) throws Exception {
+        delayedJobs();
+        priorities();
+        periodic();
+        retries();
+        dag();
+        validation();
+        stress();
+        edgeCases();
+        System.out.println("== all " + checks + " checks passed ==");
+    }
+
+    static void delayedJobs() throws Exception {
+        System.out.println("== 1. delayed jobs run in time order ==");
+        List&lt;String&gt; ran = Collections.synchronizedList(new ArrayList&lt;&gt;());
+        try (TaskScheduler s = new TaskScheduler(2)) {
+            s.submit(JobSpec.of("late", record(ran, "late")).delay(300).build());
+            s.submit(JobSpec.of("early", record(ran, "early")).delay(100).build());
+            s.submit(JobSpec.of("mid", record(ran, "mid")).delay(200).build());
+            check(s.info("late").state() == JobState.SCHEDULED, "late is SCHEDULED before its time");
+            check(s.awaitTerminal(List.of("late", "early", "mid"), 3000), "delayed jobs finish");
+        }
+        System.out.println("  submitted late(+300ms), early(+100ms), mid(+200ms)");
+        System.out.println("  ran: " + String.join(", ", ran));
+        check(ran.equals(List.of("early", "mid", "late")), "time order");
+    }
+
+    static void priorities() throws Exception {
+        System.out.println("== 2. priority decides among due jobs (1 worker) ==");
+        List&lt;String&gt; ran = Collections.synchronizedList(new ArrayList&lt;&gt;());
+        CountDownLatch gate = new CountDownLatch(1);
+        try (TaskScheduler s = new TaskScheduler(1)) {
+            s.submit(JobSpec.of("gate", () -&gt; gate.await()).build());   // keeps the only worker busy
+            s.submit(JobSpec.of("bulk", record(ran, "bulk(p1)")).priority(1).build());
+            s.submit(JobSpec.of("normal", record(ran, "normal(p5)")).priority(5).build());
+            s.submit(JobSpec.of("urgent", record(ran, "urgent(p9)")).priority(9).build());
+            gate.countDown();
+            check(s.awaitTerminal(List.of("bulk", "normal", "urgent"), 3000), "priority jobs finish");
+        }
+        System.out.println("  ran: " + String.join(", ", ran));
+        check(ran.equals(List.of("urgent(p9)", "normal(p5)", "bulk(p1)")), "priority order");
+    }
+
+    static void periodic() throws Exception {
+        System.out.println("== 3. fixed-delay periodic job, cancelled after 3 runs ==");
+        AtomicInteger beats = new AtomicInteger();
+        CountDownLatch three = new CountDownLatch(3);
+        try (TaskScheduler s = new TaskScheduler(2)) {
+            s.submit(JobSpec.of("heartbeat", () -&gt; { beats.incrementAndGet(); three.countDown(); })
+                    .schedule(Schedule.fixedDelay(150)).build());
+            check(three.await(3, TimeUnit.SECONDS), "three heartbeats");
+            check(s.cancel("heartbeat"), "cancel a periodic job");
+            Thread.sleep(400);                                        // would allow 2 more beats
+            check(beats.get() == 3, "no run after cancel");
+            check(s.info("heartbeat").state() == JobState.CANCELLED, "state CANCELLED");
+            check(!s.cancel("heartbeat"), "second cancel returns false");
+            System.out.println("  heartbeat ran " + beats.get() + " times, state " + s.info("heartbeat").state());
+        }
+    }
+
+    static void retries() throws Exception {
+        System.out.println("== 4. retry with exponential backoff, failure skips dependents ==");
+        List&lt;String&gt; flakyStates = Collections.synchronizedList(new ArrayList&lt;&gt;());
+        AtomicInteger tries = new AtomicInteger();
+        try (TaskScheduler s = new TaskScheduler(2)) {
+            s.addListener((id, from, to) -&gt; { if (id.equals("flaky")) flakyStates.add(to.name()); });
+            s.submit(JobSpec.of("flaky", () -&gt; {   // fails twice, then works
+                if (tries.incrementAndGet() &lt; 3) throw new IllegalStateException("timeout #" + tries.get());
+            }).delay(20).retry(3, 20).build());
+            s.submit(JobSpec.of("broken", () -&gt; { throw new IllegalStateException("disk full"); })
+                    .retry(2, 10).build());
+            s.submit(JobSpec.of("report", () -&gt; { }).dependsOn("broken").build());
+            s.submit(JobSpec.of("email", () -&gt; { }).dependsOn("report").build());
+            check(s.awaitTerminal(List.of("flaky", "broken", "report", "email"), 3000), "retry jobs settle");
+            System.out.println("  flaky: " + String.join(" -&gt; ", flakyStates));
+            JobInfo b = s.info("broken");
+            System.out.println("  broken: " + b.state() + " after " + b.runs() + " attempts, last error '" + b.lastError() + "'");
+            System.out.println("  report: " + s.info("report").state() + ", email: " + s.info("email").state());
+            check(tries.get() == 3 &amp;&amp; s.info("flaky").state() == JobState.SUCCEEDED, "flaky succeeds on try 3");
+            check(b.state() == JobState.FAILED &amp;&amp; b.runs() == 2, "broken fails after 2 attempts");
+            check(s.info("report").state() == JobState.SKIPPED, "dependent skipped");
+            check(s.info("email").state() == JobState.SKIPPED, "skip is transitive");
+            s.submit(JobSpec.of("late-child", () -&gt; { }).dependsOn("broken").build());
+            check(s.info("late-child").state() == JobState.SKIPPED, "child of a failed job is skipped at once");
+        }
+    }
+
+    static void dag() throws Exception {
+        System.out.println("== 5. DAG pipeline (Rubrik-style) on 1 worker ==");
+        // A -&gt; B -&gt; C -&gt; G,  A -&gt; E -&gt; F -&gt; G,  K -&gt; L -&gt; M
+        String[][] edges = {{"A"}, {"B", "A"}, {"C", "B"}, {"E", "A"}, {"F", "E"}, {"G", "C", "F"},
+                            {"K"}, {"L", "K"}, {"M", "L"}};
+        List&lt;String&gt; order = Collections.synchronizedList(new ArrayList&lt;&gt;());
+        List&lt;JobSpec&gt; specs = new ArrayList&lt;&gt;();
+        for (String[] e : edges) {
+            String id = e[0];
+            specs.add(JobSpec.of(id, () -&gt; { Thread.sleep(5); order.add(id); })
+                    .dependsOn(Arrays.copyOfRange(e, 1, e.length)).build());
+        }
+        try (TaskScheduler s = new TaskScheduler(1)) {
+            s.submitGraph(specs);
+            check(s.info("G").state() == JobState.WAITING || s.info("G").state() == JobState.SCHEDULED, "G waits");
+            List&lt;String&gt; ids = new ArrayList&lt;&gt;();
+            for (String[] e : edges) ids.add(e[0]);
+            check(s.awaitTerminal(ids, 5000), "pipeline finishes");
+        }
+        System.out.println("  order: " + String.join(" ", order));
+        boolean valid = true;
+        for (String[] e : edges)
+            for (int i = 1; i &lt; e.length; i++)
+                if (order.indexOf(e[i]) &gt; order.indexOf(e[0])) valid = false;
+        System.out.println("  every job ran after all its parents: " + valid);
+        check(valid &amp;&amp; order.size() == 9, "topological order");
+        check(order.equals(List.of("A", "K", "B", "E", "L", "C", "F", "M", "G")), "FIFO among equal priority");
+    }
+
+    static void validation() throws Exception {
+        System.out.println("== 6. validation ==");
+        try (TaskScheduler s = new TaskScheduler(1)) {
+            s.submit(JobSpec.of("x", () -&gt; { }).delay(10_000).build());
+            String[] cases = {"cycle", "duplicate", "unknown", "recurring-with-deps", "depends-on-recurring"};
+            for (String c : cases) {
+                try {
+                    switch (c) {
+                        case "cycle" -&gt; s.submitGraph(List.of(   // case X -&gt; ...: no fall-through, no break needed
+                                JobSpec.of("P", () -&gt; { }).dependsOn("R").build(),
+                                JobSpec.of("Q", () -&gt; { }).dependsOn("P").build(),
+                                JobSpec.of("R", () -&gt; { }).dependsOn("Q").build()));
+                        case "duplicate" -&gt; s.submit(JobSpec.of("x", () -&gt; { }).build());
+                        case "unknown" -&gt; s.submit(JobSpec.of("y", () -&gt; { }).dependsOn("nope").build());
+                        case "recurring-with-deps" -&gt; s.submit(JobSpec.of("z", () -&gt; { })
+                                .schedule(Schedule.fixedRate(100)).dependsOn("x").build());
+                        default -&gt; {
+                            s.submit(JobSpec.of("tick", () -&gt; { }).delay(10_000).schedule(Schedule.fixedRate(100)).build());
+                            s.submit(JobSpec.of("w", () -&gt; { }).dependsOn("tick").build());
+                        }
+                    }
+                    check(false, c + " should be rejected");
+                } catch (IllegalArgumentException e) {
+                    System.out.println("  rejected " + c + ": " + e.getMessage());
+                    checks++;
+                }
+            }
+            try {
+                s.info("P");
+                check(false, "graph with a cycle must not be half-admitted");
+            } catch (NoSuchElementException e) {
+                checks++;
+            }
+            check(s.cancel("x") &amp;&amp; s.info("x").state() == JobState.CANCELLED, "cancel a scheduled job");
+        }
+    }
+
+    static void stress() throws Exception {
+        System.out.println("== 7. stress: 8 threads x 1000 jobs, 4 workers ==");
+        int producers = 8, perProducer = 1000, workers = 4;
+        ConcurrentHashMap&lt;String, Integer&gt; runs = new ConcurrentHashMap&lt;&gt;();
+        AtomicInteger inFlight = new AtomicInteger(), maxInFlight = new AtomicInteger();
+        List&lt;String&gt; ids = Collections.synchronizedList(new ArrayList&lt;&gt;());
+        long start = System.nanoTime();
+        try (TaskScheduler s = new TaskScheduler(workers)) {
+            ExecutorService submitters = Executors.newFixedThreadPool(producers);
+            for (int p = 0; p &lt; producers; p++) {
+                int pid = p;
+                submitters.execute(() -&gt; {
+                    Random rnd = new Random(pid);
+                    for (int i = 0; i &lt; perProducer; i++) {
+                        String id = "p" + pid + "-" + i;
+                        ids.add(id);
+                        s.submit(JobSpec.of(id, () -&gt; {
+                            int now = inFlight.incrementAndGet();
+                            maxInFlight.accumulateAndGet(now, Math::max);
+                            runs.merge(id, 1, Integer::sum);   // runs[id] += 1 (starts at 1)
+                            inFlight.decrementAndGet();
+                        }).priority(rnd.nextInt(10)).delay(rnd.nextInt(5)).build());
+                    }
+                });
+            }
+            submitters.shutdown();
+            check(submitters.awaitTermination(10, TimeUnit.SECONDS), "submitters finish");
+            check(s.awaitTerminal(ids, 20_000), "all stress jobs finish");
+        }
+        long ms = (System.nanoTime() - start) / 1_000_000;
+        boolean once = runs.size() == producers * perProducer;
+        for (int v : runs.values()) if (v != 1) once = false;
+        System.out.println("  " + runs.size() + " jobs ran exactly once: " + once
+                + "; max in flight " + maxInFlight.get() + " (limit " + workers + ")");
+        System.out.println("  (took " + (ms &lt; 5000 ? "under 5 s" : ms + " ms") + ")");
+        check(once, "every job ran exactly once");
+        check(maxInFlight.get() &lt;= workers, "never more than " + workers + " jobs at once");
+    }
+
+    static void edgeCases() throws Exception {
+        System.out.println("== 8. edge cases ==");
+        List&lt;String&gt; ran = Collections.synchronizedList(new ArrayList&lt;&gt;());
+        try (TaskScheduler s = new TaskScheduler(2)) {
+            // diamond: a -&gt; b, a -&gt; c, then b and c -&gt; d
+            s.submit(JobSpec.of("a", record(ran, "a")).build());
+            s.submit(JobSpec.of("b", record(ran, "b")).dependsOn("a").build());
+            s.submit(JobSpec.of("c", record(ran, "c")).dependsOn("a").build());
+            s.submit(JobSpec.of("d", record(ran, "d")).dependsOn("b", "c").build());
+            check(s.awaitTerminal(List.of("a", "b", "c", "d"), 3000), "diamond finishes");
+            check(ran.size() == 4 &amp;&amp; ran.get(3).equals("d"), "d runs once, after b and c");
+            System.out.println("  diamond: d ran " + Collections.frequency(ran, "d") + " time, after b and c");
+
+            // depend on a job that has already finished
+            s.submit(JobSpec.of("first", () -&gt; { }).build());
+            s.awaitTerminal(List.of("first"), 3000);
+            s.submit(JobSpec.of("second", () -&gt; { }).dependsOn("first").build());
+            check(s.awaitTerminal(List.of("second"), 3000) &amp;&amp; s.info("second").state() == JobState.SUCCEEDED,
+                    "a finished dependency counts as done");
+            System.out.println("  depends on a finished job: " + s.info("second").state());
+
+            // a running one-shot job cannot be cancelled
+            CountDownLatch started = new CountDownLatch(1), gate = new CountDownLatch(1);
+            s.submit(JobSpec.of("slow", () -&gt; { started.countDown(); gate.await(); }).build());
+            started.await(3, TimeUnit.SECONDS);
+            boolean cancelled = s.cancel("slow");
+            gate.countDown();
+            check(!cancelled, "cancel is refused while a one-shot job runs");
+            check(s.awaitTerminal(List.of("slow"), 3000) &amp;&amp; s.info("slow").state() == JobState.SUCCEEDED,
+                    "the slow job still finishes");
+            System.out.println("  cancel a running one-shot job: " + cancelled + ", it finished as " + s.info("slow").state());
+        }
+        TaskScheduler closed = new TaskScheduler(1);
+        closed.shutdown();
+        try {
+            closed.submit(JobSpec.of("late", () -&gt; { }).build());
+            check(false, "submit after shutdown must fail");
+        } catch (IllegalStateException e) {
+            System.out.println("  submit after shutdown: rejected (" + e.getMessage() + ")");
+            checks++;
+        }
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"errors"
+	"fmt"
+	"math/rand"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Demo driver with simple checks. Run: go run .
+var checks = 0
+
+func check(ok bool, what string) {
+	if !ok {
+		panic("FAILED: " + what)
+	}
+	checks++
+}
+
+// safeList is a list many goroutines can append to.
+type safeList struct {
+	mu    sync.Mutex
+	items []string
+}
+
+func (l *safeList) add(s string) { l.mu.Lock(); l.items = append(l.items, s); l.mu.Unlock() }
+func (l *safeList) get() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.items...)
+}
+
+func record(log *safeList, name string) Task {
+	return func() error { log.add(name); return nil }
+}
+
+func state(s *TaskScheduler, id string) JobState {
+	info, _ := s.Info(id)
+	return info.State
+}
+
+func main() {
+	delayedJobs()
+	priorities()
+	periodic()
+	retries()
+	dag()
+	validation()
+	stress()
+	edgeCases()
+	fmt.Printf("== all %d checks passed ==\n", checks)
+}
+
+func delayedJobs() {
+	fmt.Println("== 1. delayed jobs run in time order ==")
+	ran := &amp;safeList{}
+	s := NewTaskScheduler(2, SystemClock)
+	s.Submit(NewJob("late", record(ran, "late")).Delay(300).Build())
+	s.Submit(NewJob("early", record(ran, "early")).Delay(100).Build())
+	s.Submit(NewJob("mid", record(ran, "mid")).Delay(200).Build())
+	check(state(s, "late") == Scheduled, "late is SCHEDULED before its time")
+	check(s.AwaitTerminal([]string{"late", "early", "mid"}, 3*time.Second), "delayed jobs finish")
+	s.Shutdown()
+	fmt.Println("  submitted late(+300ms), early(+100ms), mid(+200ms)")
+	fmt.Println("  ran: " + strings.Join(ran.get(), ", "))
+	check(slices.Equal(ran.get(), []string{"early", "mid", "late"}), "time order")
+}
+
+func priorities() {
+	fmt.Println("== 2. priority decides among due jobs (1 worker) ==")
+	ran := &amp;safeList{}
+	gate := make(chan struct{})
+	s := NewTaskScheduler(1, SystemClock)
+	s.Submit(NewJob("gate", func() error { &lt;-gate; return nil }).Build()) // keeps the only worker busy
+	s.Submit(NewJob("bulk", record(ran, "bulk(p1)")).Priority(1).Build())
+	s.Submit(NewJob("normal", record(ran, "normal(p5)")).Priority(5).Build())
+	s.Submit(NewJob("urgent", record(ran, "urgent(p9)")).Priority(9).Build())
+	close(gate)
+	check(s.AwaitTerminal([]string{"bulk", "normal", "urgent"}, 3*time.Second), "priority jobs finish")
+	s.Shutdown()
+	fmt.Println("  ran: " + strings.Join(ran.get(), ", "))
+	check(slices.Equal(ran.get(), []string{"urgent(p9)", "normal(p5)", "bulk(p1)"}), "priority order")
+}
+
+func periodic() {
+	fmt.Println("== 3. fixed-delay periodic job, cancelled after 3 runs ==")
+	var beats atomic.Int32
+	three := make(chan struct{}, 3)
+	s := NewTaskScheduler(2, SystemClock)
+	defer s.Shutdown()
+	s.Submit(NewJob("heartbeat", func() error {
+		if beats.Add(1) &lt;= 3 {
+			three &lt;- struct{}{}
+		}
+		return nil
+	}).Schedule(FixedDelay(150)).Build())
+	got := 0
+	timeout := time.After(3 * time.Second)
+	for got &lt; 3 {
+		select {
+		case &lt;-three:
+			got++
+		case &lt;-timeout:
+			got = 99
+		}
+	}
+	check(got == 3, "three heartbeats")
+	check(s.Cancel("heartbeat"), "cancel a periodic job")
+	time.Sleep(400 * time.Millisecond) // would allow 2 more beats
+	check(beats.Load() == 3, "no run after cancel")
+	check(state(s, "heartbeat") == Cancelled, "state CANCELLED")
+	check(!s.Cancel("heartbeat"), "second cancel returns false")
+	fmt.Printf("  heartbeat ran %d times, state %v\n", beats.Load(), state(s, "heartbeat"))
+}
+
+func retries() {
+	fmt.Println("== 4. retry with exponential backoff, failure skips dependents ==")
+	flakyStates := &amp;safeList{}
+	var tries atomic.Int32
+	s := NewTaskScheduler(2, SystemClock)
+	defer s.Shutdown()
+	s.AddListener(func(id string, from, to JobState) {
+		if id == "flaky" {
+			flakyStates.add(to.String())
+		}
+	})
+	s.Submit(NewJob("flaky", func() error { // fails twice, then works
+		if n := tries.Add(1); n &lt; 3 {
+			return fmt.Errorf("timeout #%d", n)
+		}
+		return nil
+	}).Delay(20).Retry(3, 20).Build())
+	s.Submit(NewJob("broken", func() error { return errors.New("disk full") }).Retry(2, 10).Build())
+	s.Submit(NewJob("report", func() error { return nil }).DependsOn("broken").Build())
+	s.Submit(NewJob("email", func() error { return nil }).DependsOn("report").Build())
+	check(s.AwaitTerminal([]string{"flaky", "broken", "report", "email"}, 3*time.Second), "retry jobs settle")
+	fmt.Println("  flaky: " + strings.Join(flakyStates.get(), " -&gt; "))
+	b, _ := s.Info("broken")
+	fmt.Printf("  broken: %v after %d attempts, last error '%s'\n", b.State, b.Runs, b.LastError)
+	fmt.Printf("  report: %v, email: %v\n", state(s, "report"), state(s, "email"))
+	check(tries.Load() == 3 &amp;&amp; state(s, "flaky") == Succeeded, "flaky succeeds on try 3")
+	check(b.State == Failed &amp;&amp; b.Runs == 2, "broken fails after 2 attempts")
+	check(state(s, "report") == Skipped, "dependent skipped")
+	check(state(s, "email") == Skipped, "skip is transitive")
+	s.Submit(NewJob("late-child", func() error { return nil }).DependsOn("broken").Build())
+	check(state(s, "late-child") == Skipped, "child of a failed job is skipped at once")
+}
+
+func dag() {
+	fmt.Println("== 5. DAG pipeline (Rubrik-style) on 1 worker ==")
+	// A -&gt; B -&gt; C -&gt; G,  A -&gt; E -&gt; F -&gt; G,  K -&gt; L -&gt; M
+	edges := [][]string{{"A"}, {"B", "A"}, {"C", "B"}, {"E", "A"}, {"F", "E"}, {"G", "C", "F"},
+		{"K"}, {"L", "K"}, {"M", "L"}}
+	order := &amp;safeList{}
+	var specs []JobSpec
+	var ids []string
+	for _, e := range edges {
+		id := e[0]
+		ids = append(ids, id)
+		specs = append(specs, NewJob(id, func() error {
+			time.Sleep(5 * time.Millisecond)
+			order.add(id)
+			return nil
+		}).DependsOn(e[1:]...).Build())
+	}
+	s := NewTaskScheduler(1, SystemClock)
+	s.SubmitGraph(specs)
+	check(state(s, "G") == Waiting || state(s, "G") == Scheduled, "G waits")
+	check(s.AwaitTerminal(ids, 5*time.Second), "pipeline finishes")
+	s.Shutdown()
+	got := order.get()
+	fmt.Println("  order: " + strings.Join(got, " "))
+	valid := true
+	for _, e := range edges {
+		for _, parent := range e[1:] {
+			if slices.Index(got, parent) &gt; slices.Index(got, e[0]) {
+				valid = false
+			}
+		}
+	}
+	fmt.Printf("  every job ran after all its parents: %v\n", valid)
+	check(valid &amp;&amp; len(got) == 9, "topological order")
+	check(slices.Equal(got, []string{"A", "K", "B", "E", "L", "C", "F", "M", "G"}), "FIFO among equal priority")
+}
+
+func validation() {
+	fmt.Println("== 6. validation ==")
+	noop := func() error { return nil }
+	s := NewTaskScheduler(1, SystemClock)
+	defer s.Shutdown()
+	s.Submit(NewJob("x", noop).Delay(10_000).Build())
+	cases := []string{"cycle", "duplicate", "unknown", "recurring-with-deps", "depends-on-recurring"}
+	for _, c := range cases {
+		var err error
+		switch c {
+		case "cycle":
+			err = s.SubmitGraph([]JobSpec{
+				NewJob("P", noop).DependsOn("R").Build(),
+				NewJob("Q", noop).DependsOn("P").Build(),
+				NewJob("R", noop).DependsOn("Q").Build()})
+		case "duplicate":
+			err = s.Submit(NewJob("x", noop).Build())
+		case "unknown":
+			err = s.Submit(NewJob("y", noop).DependsOn("nope").Build())
+		case "recurring-with-deps":
+			err = s.Submit(NewJob("z", noop).Schedule(FixedRate(100)).DependsOn("x").Build())
+		default:
+			s.Submit(NewJob("tick", noop).Delay(10_000).Schedule(FixedRate(100)).Build())
+			err = s.Submit(NewJob("w", noop).DependsOn("tick").Build())
+		}
+		check(err != nil, c+" should be rejected")
+		fmt.Printf("  rejected %s: %v\n", c, err)
+	}
+	_, found := s.Info("P")
+	check(!found, "graph with a cycle must not be half-admitted")
+	check(s.Cancel("x") &amp;&amp; state(s, "x") == Cancelled, "cancel a scheduled job")
+}
+
+func stress() {
+	fmt.Println("== 7. stress: 8 threads x 1000 jobs, 4 workers ==")
+	producers, perProducer, workers := 8, 1000, 4
+	var runsMu sync.Mutex
+	runs := map[string]int{}
+	var inFlight, maxInFlight atomic.Int32
+	ids := &amp;safeList{}
+	start := time.Now()
+	s := NewTaskScheduler(workers, SystemClock)
+	var submitters sync.WaitGroup
+	for p := 0; p &lt; producers; p++ {
+		submitters.Add(1)
+		go func(pid int) {
+			defer submitters.Done()
+			rnd := rand.New(rand.NewSource(int64(pid)))
+			for i := 0; i &lt; perProducer; i++ {
+				id := fmt.Sprintf("p%d-%d", pid, i)
+				ids.add(id)
+				s.Submit(NewJob(id, func() error {
+					now := inFlight.Add(1)
+					for { // maxInFlight = max(maxInFlight, now), safely
+						old := maxInFlight.Load()
+						if now &lt;= old || maxInFlight.CompareAndSwap(old, now) {
+							break
+						}
+					}
+					runsMu.Lock()
+					runs[id]++
+					runsMu.Unlock()
+					inFlight.Add(-1)
+					return nil
+				}).Priority(rnd.Intn(10)).Delay(int64(rnd.Intn(5))).Build())
+			}
+		}(p)
+	}
+	submitters.Wait()
+	check(true, "submitters finish")
+	check(s.AwaitTerminal(ids.get(), 20*time.Second), "all stress jobs finish")
+	s.Shutdown()
+	ms := time.Since(start).Milliseconds()
+	once := len(runs) == producers*perProducer
+	for _, v := range runs {
+		if v != 1 {
+			once = false
+		}
+	}
+	fmt.Printf("  %d jobs ran exactly once: %v; max in flight %d (limit %d)\n",
+		len(runs), once, maxInFlight.Load(), workers)
+	if ms &lt; 5000 {
+		fmt.Println("  (took under 5 s)")
+	} else {
+		fmt.Printf("  (took %d ms)\n", ms)
+	}
+	check(once, "every job ran exactly once")
+	check(int(maxInFlight.Load()) &lt;= workers, fmt.Sprintf("never more than %d jobs at once", workers))
+}
+
+func edgeCases() {
+	fmt.Println("== 8. edge cases ==")
+	noop := func() error { return nil }
+	ran := &amp;safeList{}
+	s := NewTaskScheduler(2, SystemClock)
+	// diamond: a -&gt; b, a -&gt; c, then b and c -&gt; d
+	s.Submit(NewJob("a", record(ran, "a")).Build())
+	s.Submit(NewJob("b", record(ran, "b")).DependsOn("a").Build())
+	s.Submit(NewJob("c", record(ran, "c")).DependsOn("a").Build())
+	s.Submit(NewJob("d", record(ran, "d")).DependsOn("b", "c").Build())
+	check(s.AwaitTerminal([]string{"a", "b", "c", "d"}, 3*time.Second), "diamond finishes")
+	got := ran.get()
+	check(len(got) == 4 &amp;&amp; got[3] == "d", "d runs once, after b and c")
+	dRuns := 0
+	for _, x := range got {
+		if x == "d" {
+			dRuns++
+		}
+	}
+	fmt.Printf("  diamond: d ran %d time, after b and c\n", dRuns)
+
+	// depend on a job that has already finished
+	s.Submit(NewJob("first", noop).Build())
+	s.AwaitTerminal([]string{"first"}, 3*time.Second)
+	s.Submit(NewJob("second", noop).DependsOn("first").Build())
+	check(s.AwaitTerminal([]string{"second"}, 3*time.Second) &amp;&amp; state(s, "second") == Succeeded,
+		"a finished dependency counts as done")
+	fmt.Printf("  depends on a finished job: %v\n", state(s, "second"))
+
+	// a running one-shot job cannot be cancelled
+	started, gate := make(chan struct{}), make(chan struct{})
+	s.Submit(NewJob("slow", func() error { close(started); &lt;-gate; return nil }).Build())
+	select {
+	case &lt;-started:
+	case &lt;-time.After(3 * time.Second):
+	}
+	cancelled := s.Cancel("slow")
+	close(gate)
+	check(!cancelled, "cancel is refused while a one-shot job runs")
+	check(s.AwaitTerminal([]string{"slow"}, 3*time.Second) &amp;&amp; state(s, "slow") == Succeeded,
+		"the slow job still finishes")
+	fmt.Printf("  cancel a running one-shot job: %v, it finished as %v\n", cancelled, state(s, "slow"))
+	s.Shutdown()
+
+	closed := NewTaskScheduler(1, SystemClock)
+	closed.Shutdown()
+	err := closed.Submit(NewJob("late", noop).Build())
+	check(err != nil, "submit after shutdown must fail")
+	fmt.Printf("  submit after shutdown: rejected (%v)\n", err)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// main.cpp - demo driver with simple checks.
+// Build (needs std::thread, so Linux / WSL / a recent compiler):
+//   g++ -std=c++14 -Wall -Wextra -O2 -pthread main.cpp -o scheduler &amp;&amp; ./scheduler
+#include "scheduler.h"
+#include &lt;atomic&gt;
+#include &lt;cstdlib&gt;
+#include &lt;iostream&gt;
+#include &lt;random&gt;
+
+static int checks = 0;
+
+static void check(bool ok, const std::string&amp; what) {
+    if (!ok) { std::cout &lt;&lt; "FAILED: " &lt;&lt; what &lt;&lt; std::endl; std::exit(1); }
+    checks++;
+}
+
+// A list many threads can append to.
+class SafeList {
+public:
+    void add(const std::string&amp; s) { std::lock_guard&lt;std::mutex&gt; g(mu_); items_.push_back(s); }
+    std::vector&lt;std::string&gt; get() { std::lock_guard&lt;std::mutex&gt; g(mu_); return items_; }
+private:
+    std::mutex mu_;
+    std::vector&lt;std::string&gt; items_;
+};
+
+// Counts down to zero; await() waits for zero or a timeout (like Java's CountDownLatch).
+class Latch {
+public:
+    explicit Latch(int n) : n_(n) {}
+    void countDown() {
+        { std::lock_guard&lt;std::mutex&gt; g(mu_); if (n_ &gt; 0) n_--; }
+        cv_.notify_all();
+    }
+    bool await(long long ms) {
+        std::unique_lock&lt;std::mutex&gt; lk(mu_);
+        return cv_.wait_for(lk, std::chrono::milliseconds(ms), [this] { return n_ == 0; });
+    }
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    int n_;
+};
+
+static std::string join(const std::vector&lt;std::string&gt;&amp; v, const std::string&amp; sep) {
+    std::string out;
+    for (size_t i = 0; i &lt; v.size(); i++) out += (i ? sep : "") + v[i];
+    return out;
+}
+
+static Task record(SafeList&amp; log, const std::string&amp; name) {
+    return [&amp;log, name] { log.add(name); };
+}
+
+static void noop() {}
+
+static void delayedJobs() {
+    std::cout &lt;&lt; "== 1. delayed jobs run in time order ==\n";
+    SafeList ran;
+    {
+        TaskScheduler s(2);
+        s.submit(JobSpec::of("late", record(ran, "late")).delay(300).build());
+        s.submit(JobSpec::of("early", record(ran, "early")).delay(100).build());
+        s.submit(JobSpec::of("mid", record(ran, "mid")).delay(200).build());
+        check(s.info("late").state == JobState::SCHEDULED, "late is SCHEDULED before its time");
+        check(s.awaitTerminal({"late", "early", "mid"}, 3000), "delayed jobs finish");
+    }   // the destructor shuts the scheduler down
+    std::cout &lt;&lt; "  submitted late(+300ms), early(+100ms), mid(+200ms)\n";
+    std::cout &lt;&lt; "  ran: " &lt;&lt; join(ran.get(), ", ") &lt;&lt; "\n";
+    check(ran.get() == std::vector&lt;std::string&gt;{"early", "mid", "late"}, "time order");
+}
+
+static void priorities() {
+    std::cout &lt;&lt; "== 2. priority decides among due jobs (1 worker) ==\n";
+    SafeList ran;
+    Latch gate(1);
+    {
+        TaskScheduler s(1);
+        s.submit(JobSpec::of("gate", [&amp;gate] { gate.await(60000); }).build());   // keeps the only worker busy
+        s.submit(JobSpec::of("bulk", record(ran, "bulk(p1)")).priority(1).build());
+        s.submit(JobSpec::of("normal", record(ran, "normal(p5)")).priority(5).build());
+        s.submit(JobSpec::of("urgent", record(ran, "urgent(p9)")).priority(9).build());
+        gate.countDown();
+        check(s.awaitTerminal({"bulk", "normal", "urgent"}, 3000), "priority jobs finish");
+    }
+    std::cout &lt;&lt; "  ran: " &lt;&lt; join(ran.get(), ", ") &lt;&lt; "\n";
+    check(ran.get() == std::vector&lt;std::string&gt;{"urgent(p9)", "normal(p5)", "bulk(p1)"}, "priority order");
+}
+
+static void periodic() {
+    std::cout &lt;&lt; "== 3. fixed-delay periodic job, cancelled after 3 runs ==\n";
+    std::atomic&lt;int&gt; beats(0);
+    Latch three(3);
+    TaskScheduler s(2);
+    s.submit(JobSpec::of("heartbeat", [&amp;] { beats++; three.countDown(); })
+                 .schedule(fixedDelay(150)).build());
+    check(three.await(3000), "three heartbeats");
+    check(s.cancel("heartbeat"), "cancel a periodic job");
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));   // would allow 2 more beats
+    check(beats == 3, "no run after cancel");
+    check(s.info("heartbeat").state == JobState::CANCELLED, "state CANCELLED");
+    check(!s.cancel("heartbeat"), "second cancel returns false");
+    std::cout &lt;&lt; "  heartbeat ran " &lt;&lt; beats &lt;&lt; " times, state " &lt;&lt; name(s.info("heartbeat").state) &lt;&lt; "\n";
+}
+
+static void retries() {
+    std::cout &lt;&lt; "== 4. retry with exponential backoff, failure skips dependents ==\n";
+    SafeList flakyStates;
+    std::atomic&lt;int&gt; tries(0);
+    TaskScheduler s(2);
+    s.addListener([&amp;flakyStates](const std::string&amp; id, JobState, JobState to) {
+        if (id == "flaky") flakyStates.add(name(to));
+    });
+    s.submit(JobSpec::of("flaky", [&amp;tries] {   // fails twice, then works
+        int n = ++tries;
+        if (n &lt; 3) throw std::runtime_error("timeout #" + std::to_string(n));
+    }).delay(20).retry(3, 20).build());
+    s.submit(JobSpec::of("broken", [] { throw std::runtime_error("disk full"); }).retry(2, 10).build());
+    s.submit(JobSpec::of("report", noop).dependsOn({"broken"}).build());
+    s.submit(JobSpec::of("email", noop).dependsOn({"report"}).build());
+    check(s.awaitTerminal({"flaky", "broken", "report", "email"}, 3000), "retry jobs settle");
+    std::cout &lt;&lt; "  flaky: " &lt;&lt; join(flakyStates.get(), " -&gt; ") &lt;&lt; "\n";
+    JobInfo b = s.info("broken");
+    std::cout &lt;&lt; "  broken: " &lt;&lt; name(b.state) &lt;&lt; " after " &lt;&lt; b.runs &lt;&lt; " attempts, last error '"
+              &lt;&lt; b.lastError &lt;&lt; "'\n";
+    std::cout &lt;&lt; "  report: " &lt;&lt; name(s.info("report").state) &lt;&lt; ", email: " &lt;&lt; name(s.info("email").state) &lt;&lt; "\n";
+    check(tries == 3 &amp;&amp; s.info("flaky").state == JobState::SUCCEEDED, "flaky succeeds on try 3");
+    check(b.state == JobState::FAILED &amp;&amp; b.runs == 2, "broken fails after 2 attempts");
+    check(s.info("report").state == JobState::SKIPPED, "dependent skipped");
+    check(s.info("email").state == JobState::SKIPPED, "skip is transitive");
+    s.submit(JobSpec::of("late-child", noop).dependsOn({"broken"}).build());
+    check(s.info("late-child").state == JobState::SKIPPED, "child of a failed job is skipped at once");
+}
+
+static void dag() {
+    std::cout &lt;&lt; "== 5. DAG pipeline (Rubrik-style) on 1 worker ==\n";
+    // A -&gt; B -&gt; C -&gt; G,  A -&gt; E -&gt; F -&gt; G,  K -&gt; L -&gt; M
+    std::vector&lt;std::vector&lt;std::string&gt;&gt; edges = {{"A"}, {"B", "A"}, {"C", "B"}, {"E", "A"}, {"F", "E"},
+                                                   {"G", "C", "F"}, {"K"}, {"L", "K"}, {"M", "L"}};
+    SafeList order;
+    std::vector&lt;JobSpec&gt; specs;
+    std::vector&lt;std::string&gt; ids;
+    for (const auto&amp; e : edges) {
+        std::string id = e[0];
+        ids.push_back(id);
+        specs.push_back(JobSpec::of(id, [&amp;order, id] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            order.add(id);
+        }).dependsOn(std::vector&lt;std::string&gt;(e.begin() + 1, e.end())).build());
+    }
+    {
+        TaskScheduler s(1);
+        s.submitGraph(specs);
+        JobState g = s.info("G").state;
+        check(g == JobState::WAITING || g == JobState::SCHEDULED, "G waits");
+        check(s.awaitTerminal(ids, 5000), "pipeline finishes");
+    }
+    std::vector&lt;std::string&gt; got = order.get();
+    auto pos = [&amp;got](const std::string&amp; id) { return std::find(got.begin(), got.end(), id) - got.begin(); };
+    std::cout &lt;&lt; "  order: " &lt;&lt; join(got, " ") &lt;&lt; "\n";
+    bool valid = true;
+    for (const auto&amp; e : edges)
+        for (size_t i = 1; i &lt; e.size(); i++)
+            if (pos(e[i]) &gt; pos(e[0])) valid = false;
+    std::cout &lt;&lt; "  every job ran after all its parents: " &lt;&lt; (valid ? "true" : "false") &lt;&lt; "\n";
+    check(valid &amp;&amp; got.size() == 9, "topological order");
+    check(got == std::vector&lt;std::string&gt;{"A", "K", "B", "E", "L", "C", "F", "M", "G"}, "FIFO among equal priority");
+}
+
+static void validation() {
+    std::cout &lt;&lt; "== 6. validation ==\n";
+    TaskScheduler s(1);
+    s.submit(JobSpec::of("x", noop).delay(10000).build());
+    std::vector&lt;std::string&gt; cases = {"cycle", "duplicate", "unknown", "recurring-with-deps", "depends-on-recurring"};
+    for (const auto&amp; c : cases) {
+        try {
+            if (c == "cycle") {
+                s.submitGraph({JobSpec::of("P", noop).dependsOn({"R"}).build(),
+                               JobSpec::of("Q", noop).dependsOn({"P"}).build(),
+                               JobSpec::of("R", noop).dependsOn({"Q"}).build()});
+            } else if (c == "duplicate") {
+                s.submit(JobSpec::of("x", noop).build());
+            } else if (c == "unknown") {
+                s.submit(JobSpec::of("y", noop).dependsOn({"nope"}).build());
+            } else if (c == "recurring-with-deps") {
+                s.submit(JobSpec::of("z", noop).schedule(fixedRate(100)).dependsOn({"x"}).build());
+            } else {
+                s.submit(JobSpec::of("tick", noop).delay(10000).schedule(fixedRate(100)).build());
+                s.submit(JobSpec::of("w", noop).dependsOn({"tick"}).build());
+            }
+            check(false, c + " should be rejected");
+        } catch (const std::invalid_argument&amp; e) {
+            std::cout &lt;&lt; "  rejected " &lt;&lt; c &lt;&lt; ": " &lt;&lt; e.what() &lt;&lt; "\n";
+            checks++;
+        }
+    }
+    try {
+        s.info("P");
+        check(false, "graph with a cycle must not be half-admitted");
+    } catch (const std::out_of_range&amp;) {
+        checks++;
+    }
+    check(s.cancel("x") &amp;&amp; s.info("x").state == JobState::CANCELLED, "cancel a scheduled job");
+}
+
+static void stress() {
+    std::cout &lt;&lt; "== 7. stress: 8 threads x 1000 jobs, 4 workers ==\n";
+    const int producers = 8, perProducer = 1000, workers = 4;
+    std::mutex runsMu;
+    std::map&lt;std::string, int&gt; runs;
+    std::atomic&lt;int&gt; inFlight(0), maxInFlight(0);
+    SafeList ids;
+    auto start = std::chrono::steady_clock::now();
+    {
+        TaskScheduler s(workers);
+        std::vector&lt;std::thread&gt; submitters;
+        for (int p = 0; p &lt; producers; p++) {
+            submitters.emplace_back([&amp;, p] {
+                std::mt19937 rnd(p);
+                for (int i = 0; i &lt; perProducer; i++) {
+                    std::string id = "p" + std::to_string(p) + "-" + std::to_string(i);
+                    ids.add(id);
+                    s.submit(JobSpec::of(id, [&amp;, id] {
+                        int now = ++inFlight;
+                        int old = maxInFlight.load();
+                        while (now &gt; old &amp;&amp; !maxInFlight.compare_exchange_weak(old, now)) {}
+                        { std::lock_guard&lt;std::mutex&gt; g(runsMu); runs[id]++; }
+                        --inFlight;
+                    }).priority(static_cast&lt;int&gt;(rnd() % 10)).delay(static_cast&lt;long long&gt;(rnd() % 5)).build());
+                }
+            });
+        }
+        for (auto&amp; t : submitters) t.join();
+        check(true, "submitters finish");
+        check(s.awaitTerminal(ids.get(), 20000), "all stress jobs finish");
+    }
+    long long ms = std::chrono::duration_cast&lt;std::chrono::milliseconds&gt;(
+                       std::chrono::steady_clock::now() - start).count();
+    bool once = runs.size() == static_cast&lt;size_t&gt;(producers * perProducer);
+    for (const auto&amp; kv : runs) if (kv.second != 1) once = false;
+    std::cout &lt;&lt; "  " &lt;&lt; runs.size() &lt;&lt; " jobs ran exactly once: " &lt;&lt; (once ? "true" : "false")
+              &lt;&lt; "; max in flight " &lt;&lt; maxInFlight &lt;&lt; " (limit " &lt;&lt; workers &lt;&lt; ")\n";
+    if (ms &lt; 5000) std::cout &lt;&lt; "  (took under 5 s)\n";
+    else std::cout &lt;&lt; "  (took " &lt;&lt; ms &lt;&lt; " ms)\n";
+    check(once, "every job ran exactly once");
+    check(maxInFlight &lt;= workers, "never more than " + std::to_string(workers) + " jobs at once");
+}
+
+static void edgeCases() {
+    std::cout &lt;&lt; "== 8. edge cases ==\n";
+    SafeList ran;
+    {
+        TaskScheduler s(2);
+        // diamond: a -&gt; b, a -&gt; c, then b and c -&gt; d
+        s.submit(JobSpec::of("a", record(ran, "a")).build());
+        s.submit(JobSpec::of("b", record(ran, "b")).dependsOn({"a"}).build());
+        s.submit(JobSpec::of("c", record(ran, "c")).dependsOn({"a"}).build());
+        s.submit(JobSpec::of("d", record(ran, "d")).dependsOn({"b", "c"}).build());
+        check(s.awaitTerminal({"a", "b", "c", "d"}, 3000), "diamond finishes");
+        std::vector&lt;std::string&gt; got = ran.get();
+        check(got.size() == 4 &amp;&amp; got[3] == "d", "d runs once, after b and c");
+        std::cout &lt;&lt; "  diamond: d ran " &lt;&lt; std::count(got.begin(), got.end(), "d") &lt;&lt; " time, after b and c\n";
+
+        // depend on a job that has already finished
+        s.submit(JobSpec::of("first", noop).build());
+        s.awaitTerminal({"first"}, 3000);
+        s.submit(JobSpec::of("second", noop).dependsOn({"first"}).build());
+        check(s.awaitTerminal({"second"}, 3000) &amp;&amp; s.info("second").state == JobState::SUCCEEDED,
+              "a finished dependency counts as done");
+        std::cout &lt;&lt; "  depends on a finished job: " &lt;&lt; name(s.info("second").state) &lt;&lt; "\n";
+
+        // a running one-shot job cannot be cancelled
+        Latch started(1), gate(1);
+        s.submit(JobSpec::of("slow", [&amp;started, &amp;gate] { started.countDown(); gate.await(60000); }).build());
+        started.await(3000);
+        bool cancelled = s.cancel("slow");
+        gate.countDown();
+        check(!cancelled, "cancel is refused while a one-shot job runs");
+        check(s.awaitTerminal({"slow"}, 3000) &amp;&amp; s.info("slow").state == JobState::SUCCEEDED,
+              "the slow job still finishes");
+        std::cout &lt;&lt; "  cancel a running one-shot job: " &lt;&lt; (cancelled ? "true" : "false")
+                  &lt;&lt; ", it finished as " &lt;&lt; name(s.info("slow").state) &lt;&lt; "\n";
+    }
+    TaskScheduler closed(1);
+    closed.shutdown();
+    try {
+        closed.submit(JobSpec::of("late", noop).build());
+        check(false, "submit after shutdown must fail");
+    } catch (const std::logic_error&amp; e) {
+        std::cout &lt;&lt; "  submit after shutdown: rejected (" &lt;&lt; e.what() &lt;&lt; ")\n";
+        checks++;
+    }
+}
+
+int main() {
+    delayedJobs();
+    priorities();
+    periodic();
+    retries();
+    dag();
+    validation();
+    stress();
+    edgeCases();
+    std::cout &lt;&lt; "== all " &lt;&lt; checks &lt;&lt; " checks passed ==" &lt;&lt; std::endl;
+}</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li><code>submit</code> checks the request and places the job under the lock: on the time queue if it waits for nothing, as WAITING if it has unfinished parents, as SKIPPED if a parent already failed.</li>
+    <li><code>dispatchLoop</code> takes a free worker slot first, then calls <code>nextReadyJob</code>, which sleeps until the first job is due or until someone signals a change.</li>
+    <li><code>execute</code> runs the task with no lock held and catches every error, so a bad task never kills a worker. Then, under the lock, it decides: run again (periodic), retry after a backoff, SUCCEEDED (release the children) or FAILED (skip the children).</li>
+    <li><code>cancel</code> only flips the state; the queues drop cancelled jobs when they reach the top.</li>
+    <li>Listener events are collected under the lock and delivered after it is released.</li>
+    <li>The demo has 8 parts: delays, priority, a repeating job, retries, the DAG, bad input, 8 threads with 8,000 jobs, and edge cases.</li>
+  </ul>
+  <h3>How to build and run, and the output</h3>
+  <pre class="terminal"><code>$ javac -d out *.java &amp;&amp; java -cp out Main                       # Java 21
+$ go run .                                                        # Go 1.22 or newer
+$ g++ -std=c++14 -Wall -Wextra -O2 -pthread main.cpp -o scheduler &amp;&amp; ./scheduler   # C++14, Linux</code></pre>
+  <ul>
+    <li><b>Java:</b> each file holds several small top-level classes, so compile them together. <code>javac Main.java</code> alone fails, and <code>javac -Xlint:all</code> warns about classes used outside their own file. That packing keeps the page short; in a real round, put one class per file or use a package (see <a href="{{BASE}}lld/lld-int-code-layout">code layout</a>).</li>
+    <li><b>C++:</b> this machine's Windows compiler (MinGW g++ 6.3) has no <code>std::thread</code> or <code>std::mutex</code>, and this program needs real threads. So the C++ version was built and run with g++ 13.3 on Linux (WSL, Windows Subsystem for Linux), still in C++14 mode. It was also run under <b>ThreadSanitizer</b> (TSan: a compiler tool that reports unsafe sharing between threads): no warnings.</li>
+    <li>Each language was run 10 times; every run printed exactly the same lines.</li>
+  </ul>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre class="terminal"><code>== 1. delayed jobs run in time order ==
+  submitted late(+300ms), early(+100ms), mid(+200ms)
+  ran: early, mid, late
+== 2. priority decides among due jobs (1 worker) ==
+  ran: urgent(p9), normal(p5), bulk(p1)
+== 3. fixed-delay periodic job, cancelled after 3 runs ==
+  heartbeat ran 3 times, state CANCELLED
+== 4. retry with exponential backoff, failure skips dependents ==
+  flaky: SCHEDULED -&gt; RUNNING -&gt; SCHEDULED -&gt; RUNNING -&gt; SCHEDULED -&gt; RUNNING -&gt; SUCCEEDED
+  broken: FAILED after 2 attempts, last error 'disk full'
+  report: SKIPPED, email: SKIPPED
+== 5. DAG pipeline (Rubrik-style) on 1 worker ==
+  order: A K B E L C F M G
+  every job ran after all its parents: true
+== 6. validation ==
+  rejected cycle: cycle among [P, Q, R]
+  rejected duplicate: duplicate job id x
+  rejected unknown: unknown dependency nope of y
+  rejected recurring-with-deps: recurring job z cannot have dependencies
+  rejected depends-on-recurring: w cannot depend on recurring job tick
+== 7. stress: 8 threads x 1000 jobs, 4 workers ==
+  8000 jobs ran exactly once: true; max in flight 4 (limit 4)
+  (took under 5 s)
+== 8. edge cases ==
+  diamond: d ran 1 time, after b and c
+  depends on a finished job: SUCCEEDED
+  cancel a running one-shot job: false, it finished as SUCCEEDED
+  submit after shutdown: rejected (scheduler is shut down)
+== all 37 checks passed ==</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre class="terminal"><code>== 1. delayed jobs run in time order ==
+  submitted late(+300ms), early(+100ms), mid(+200ms)
+  ran: early, mid, late
+== 2. priority decides among due jobs (1 worker) ==
+  ran: urgent(p9), normal(p5), bulk(p1)
+== 3. fixed-delay periodic job, cancelled after 3 runs ==
+  heartbeat ran 3 times, state CANCELLED
+== 4. retry with exponential backoff, failure skips dependents ==
+  flaky: SCHEDULED -&gt; RUNNING -&gt; SCHEDULED -&gt; RUNNING -&gt; SCHEDULED -&gt; RUNNING -&gt; SUCCEEDED
+  broken: FAILED after 2 attempts, last error 'disk full'
+  report: SKIPPED, email: SKIPPED
+== 5. DAG pipeline (Rubrik-style) on 1 worker ==
+  order: A K B E L C F M G
+  every job ran after all its parents: true
+== 6. validation ==
+  rejected cycle: cycle among [P, Q, R]
+  rejected duplicate: duplicate job id x
+  rejected unknown: unknown dependency nope of y
+  rejected recurring-with-deps: recurring job z cannot have dependencies
+  rejected depends-on-recurring: w cannot depend on recurring job tick
+== 7. stress: 8 threads x 1000 jobs, 4 workers ==
+  8000 jobs ran exactly once: true; max in flight 4 (limit 4)
+  (took under 5 s)
+== 8. edge cases ==
+  diamond: d ran 1 time, after b and c
+  depends on a finished job: SUCCEEDED
+  cancel a running one-shot job: false, it finished as SUCCEEDED
+  submit after shutdown: rejected (scheduler is shut down)
+== all 37 checks passed ==</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre class="terminal"><code>== 1. delayed jobs run in time order ==
+  submitted late(+300ms), early(+100ms), mid(+200ms)
+  ran: early, mid, late
+== 2. priority decides among due jobs (1 worker) ==
+  ran: urgent(p9), normal(p5), bulk(p1)
+== 3. fixed-delay periodic job, cancelled after 3 runs ==
+  heartbeat ran 3 times, state CANCELLED
+== 4. retry with exponential backoff, failure skips dependents ==
+  flaky: SCHEDULED -&gt; RUNNING -&gt; SCHEDULED -&gt; RUNNING -&gt; SCHEDULED -&gt; RUNNING -&gt; SUCCEEDED
+  broken: FAILED after 2 attempts, last error 'disk full'
+  report: SKIPPED, email: SKIPPED
+== 5. DAG pipeline (Rubrik-style) on 1 worker ==
+  order: A K B E L C F M G
+  every job ran after all its parents: true
+== 6. validation ==
+  rejected cycle: cycle among [P, Q, R]
+  rejected duplicate: duplicate job id x
+  rejected unknown: unknown dependency nope of y
+  rejected recurring-with-deps: recurring job z cannot have dependencies
+  rejected depends-on-recurring: w cannot depend on recurring job tick
+== 7. stress: 8 threads x 1000 jobs, 4 workers ==
+  8000 jobs ran exactly once: true; max in flight 4 (limit 4)
+  (took under 5 s)
+== 8. edge cases ==
+  diamond: d ran 1 time, after b and c
+  depends on a finished job: SUCCEEDED
+  cancel a running one-shot job: false, it finished as SUCCEEDED
+  submit after shutdown: rejected (scheduler is shut down)
+== all 37 checks passed ==</code></pre>
+    </div>
+  </div>
+  <div class="callout note"><p><b>How the demo stays the same on every run, even with threads.</b> Order is proved with <b>one worker</b> and a "gate" job that keeps it busy (part 2): while the gate is closed, three jobs pile up; when it opens, the dispatcher picks them by priority. The DAG (part 5) also runs on one worker. The stress test (part 7) prints only facts that must hold on any run: each job ran once, and never more than 4 at a time.</p></div>
+  <h3>Three timing rules, traced by hand</h3>
+  <p>Read these slowly. Each one is a common interview follow-up.</p>
+  <ol>
+    <li><b>No preemption.</b> Two workers are busy until t=70. An urgent job (priority 9) becomes due at t=60. It waits until t=70, when a worker is free. Running work is never stopped.</li>
+    <li><b>Priority beats arrival.</b> At t=70 the urgent job and a retry of an older job are both due. The urgent job wins, even though the retry was due first.</li>
+    <li><b>Fixed rate counts from the plan.</b> A backup with period 100 ms that takes 30 ms starts at 0, 100, 200, 300. With fixed delay it would start at 0, 130, 260.</li>
+  </ol>

@@ -1,0 +1,121 @@
+
+        <h2>Interview: driving 45 minutes</h2>
+        <div class="callout interview"><p><b>How to answer, in plain words.</b> "First I will ask what a job is and how many there are. Then I will do quick numbers to find the hard part: the rush at round times. I will store jobs in a database sorted by their next run time. One scheduler per shard finds due jobs and puts them on a Kafka queue. Workers take them, hold a lease, and send heartbeats. If a worker vanishes, the run is sent again, so jobs must be safe to run twice. Fencing tokens stop frozen workers. Then I will go deep wherever you want."</p></div>
+        <ol class="steps">
+          <li><strong>0-5 min:</strong> Ask: one-off and repeating jobs? How exact must the timing be (seconds or minutes)? What is a "job": an HTTP call, a message or a container? How many? Does anyone expect exactly-once?</li>
+          <li><strong>5-10 min:</strong> Estimate: 100 million / 86,400 = about 1,200 runs/s on average, about 10 times that at :00, and Little's law for workers. Conclude: rushes, finding due jobs, and worker failure are the hard parts.</li>
+          <li><strong>10-18 min:</strong> API with an idempotency key; <code>jobs</code> and <code>job_runs</code> tables; index on <code>next_run_at</code>.</li>
+          <li><strong>18-28 min:</strong> Draw the 6 boxes and walk one job through them.</li>
+          <li><strong>28-40 min:</strong> Deep dives: finding due jobs (polling + wheel), leases + fencing, at-least-once + idempotency, sharding the scheduler, the :00 rush.</li>
+          <li><strong>40-45 min:</strong> What happens when each box fails, metrics (start delay <a href="{{BASE}}interview/glossary#p99">p99</a>, lag, DLQ size), and extensions (DAGs).</li>
+        </ol>
+        <div class="callout danger"><p><b>Common mistakes:</b> one scheduler process with no backup; reading the whole jobs table every second; promising exactly-once; committing the queue offset before running the job; using a worker's own clock to decide when a lease ends; putting all priorities in one FIFO line; retrying with no back-off or jitter; forgetting time zones and daylight saving for cron jobs; not saying what happens to runs missed during an outage.</p></div>
+
+        <div class="callout interview"><p><b>60-second answer.</b> "Clients create jobs through an API. It stores them in a sharded SQL table with an index on next_run_at. For each shard, one scheduler holds a lease. Every second it selects due rows with SKIP LOCKED, creates a run whose id is the job id plus the scheduled time, and moves next_run_at forward in the same transaction. It sends due runs to Kafka topics by priority, which soak up the rushes at round times. Worker pods pull a run, claim it with a lease and a fencing token, send heartbeats while running, save the result and then commit the offset. Delivery is at-least-once, so jobs pass an idempotency key to their targets. Failed runs go through delayed retry topics with jittered back-off and end in a DLQ. A reaper re-sends runs whose lease ran out. I watch start delay, lag and DLQ size."</p></div>
+
+        <details class="qa" data-level="3" data-topic="hld" data-company="Amazon,Microsoft">
+          <summary>How does the scheduler know which jobs are due without reading millions of rows?</summary>
+          <div class="answer">
+            <p>Store <code>next_run_at</code> on each job, and index it together with the shard id, for active jobs only. The query "shard 7, next_run_at &lt;= now, limit 500" reads a short piece of the sorted index. So it costs the same with 1,000 jobs or 50 million. For better timing, the scheduler loads the next 60 seconds of due jobs into an in-memory timer wheel and fires each one at its exact second. In NoSQL stores, use (minute bucket, shard) as the partition key, so "due this minute" is one partition read.</p>
+            <div class="approach"><h5>How to answer</h5><p>Start with the index (the core idea). Then add the wheel as the timing upgrade, and say the database stays the source of truth.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>What if the scheduler restarts? (Reload the next 60 s from the database.)</li><li>What does SKIP LOCKED do? (It lets several threads take different rows without waiting for each other's locks.)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="4" data-topic="hld" data-company="Amazon,Google">
+          <summary>Can you guarantee a job runs exactly once?</summary>
+          <div class="answer">
+            <p>Not for actions outside our system. A worker can finish the HTTP call and crash before saving "success". We cannot tell "did it, then died" from "died before doing it", so we must retry, and that may duplicate. What we can guarantee: at-least-once delivery; no two workers running one run <em>at the same time</em> (leases + fencing tokens); and an exactly-once <em>effect</em> if the target honours an idempotency key (the run id). Inside Kafka-to-Kafka pipelines, Kafka transactions give exactly-once, but our job calls outside systems.</p>
+            <div class="approach"><h5>How to answer</h5><p>Say "no" clearly, explain the crash window in one sentence, then give the three guarantees you can offer.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>What if the target cannot store idempotency keys? (Make the job check first: "is this invoice already paid?")</li><li>Where exactly can duplicates appear? (Scheduler crash after sending, worker crash before commit, paused worker.)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="4" data-topic="hld" data-company="Microsoft,Flipkart">
+          <summary>A worker holds a lease, freezes for 40 seconds, and wakes up after another worker took the job. What prevents damage?</summary>
+          <div class="answer">
+            <p>A fencing token. Each claim adds one to a counter on the run and returns it. Every write by the worker (status updates, and calls to the target if it supports it) carries the token. The store accepts a write only if the token is still the latest: <code>UPDATE ... WHERE run_id=? AND fencing_token=?</code>. The zombie worker's writes match zero rows. Also, workers self-fence: if they miss N heartbeats they stop, and the lease is longer than that window.</p>
+            <div class="approach"><h5>How to answer</h5><p>Name the failure (a pause, not a crash), draw the timeline, then show the token check. Say that a lease alone is not enough.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>Why not use a Redis lock? (Same pause problem; and Redis copies data to replicas a little later, so a failover can lose the lock.)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="4" data-topic="hld" data-company="Amazon,Walmart">
+          <summary>At midnight, 2 million jobs become due in the same second. What happens?</summary>
+          <div class="answer">
+            <p>First, prevent part of it. For jobs that allow it, add fixed jitter within a flexible window, so "daily" jobs spread over minutes. For example, spread over 300 s: 2,000,000 / 300 = about 6,700 runs a second instead of 2 million in one second. Second, absorb the rest. Schedulers write runs to Kafka quickly (adding to the end of a log is cheap), and the rush becomes consumer lag. Workers autoscale on lag (KEDA). High-priority topics have their own pool, so payment retries do not wait behind marketing jobs. Start delay rises for low-priority jobs for a few minutes. We accept that and check it against the <a href="{{BASE}}interview/glossary#sla-slo">SLO</a> (service level objective: the target we promise, such as "p99 start delay under 5 s").</p>
+            <div class="approach"><h5>How to answer</h5><p>Prevent, absorb, prioritise, scale. Name the number you would watch (start delay p99 per priority).</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>Pods take 30-60 s to start; is autoscaling fast enough? (Keep a warm minimum before known peaks; scale up on a schedule.)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="3" data-topic="hld" data-company="Amazon,Microsoft">
+          <summary>Why put Kafka between the scheduler and the workers? Why not call the workers directly?</summary>
+          <div class="answer">
+            <p>To separate them and to buffer. Direct calls tie the scheduler's speed to the slowest worker, and a rush turns into timeouts. With a durable queue, the scheduler only appends. Workers pull at their own pace (natural back-pressure). A worker crash means the message is delivered again, and we can replay old messages. Kafka gives high volume and order per key; SQS would give per-message visibility timeouts with no servers to run. Kafka cannot delay messages, so the delay logic stays in the scheduler.</p>
+            <div class="approach"><h5>How to answer</h5><p>Use the pattern: "I pick X because A, the cost is B, and if C happens I switch to Y."</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>One slow job blocks its partition. How do you fix it? (More partitions, retry topics, or Kafka share groups / a consumer proxy.)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="4" data-topic="hld" data-company="Google,Microsoft">
+          <summary>How do you keep the scheduler itself always up without running every job twice?</summary>
+          <div class="answer">
+            <p>Shard the jobs (64 shards by a hash of the job id) and elect one leader per shard with an etcd or ZooKeeper lease. Many scheduler pods each own some shards. If one dies, its leases run out and others take over. Correctness does not depend on the election: the run id (job id + scheduled time) is a primary key, so two schedulers that both think they lead a shard still create only one run. The election saves work; the database rule keeps it correct.</p>
+            <div class="approach"><h5>How to answer</h5><p>Make the "efficiency vs correctness" split clear. It shows maturity.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>Why 64 shards and not one per pod? (You can move shards between pods without recomputing every job's shard.)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="3" data-topic="hld" data-company="Flipkart,Amazon">
+          <summary>How do retries work, and why does jitter matter?</summary>
+          <div class="answer">
+            <p>On failure the worker marks the run FAILED with attempt + 1 and sends it to a retry topic. That topic's reader waits until the retry time (10 s, then 1 min, then 10 min). After the maximum attempts, the run goes to a DLQ and the owner gets an alert. Jitter adds randomness to each wait. Without it, all jobs that failed in the same outage retry at the same moment and knock the recovering service down again. This is a <b>retry storm</b>. Also split retryable errors (a timeout, HTTP 503 "service unavailable") from errors that will never succeed (HTTP 400 "bad request"). The second kind goes straight to the DLQ.</p>
+            <div class="approach"><h5>How to answer</h5><p>Describe the ladder of retry topics, then jitter, then the retryable-vs-fatal split.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>How do you replay the DLQ after a fix? (A tool that sends DLQ messages back to the first retry topic.)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="3" data-topic="k8s" data-company="Microsoft,Amazon">
+          <summary>Why not just use Kubernetes CronJobs for everything?</summary>
+          <div class="answer">
+            <p>CronJobs are great for dozens of in-cluster housekeeping tasks. But they create a full Job and pod per run. That takes seconds of scheduling and image downloads, and loads the Kubernetes API server and etcd. 100 million runs a day is far beyond what one cluster's control plane is built for. CronJobs also have no tenant quotas, no rich retry ladder and no run history API. The docs even say a schedule can sometimes create zero or two Jobs. We copy the same ideas (overlap rule, starting deadline, retry limit) into our own service.</p>
+            <div class="approach"><h5>How to answer</h5><p>Say where CronJob is right, then give two concrete limits (a pod per run, control plane load).</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>What do Forbid, Allow and Replace mean? (Skip if running / allow overlap / stop the old one.)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="4" data-topic="hld" data-company="Google,Amazon">
+          <summary>The scheduler was down for 20 minutes. What happens to the runs that were due?</summary>
+          <div class="answer">
+            <p>The rows are still in the database with <code>next_run_at</code> in the past, so the next leader sees them as due and runs them. Whether that is right depends on the job. A "send yesterday's report" job should catch up. A "refresh the cache every minute" job should run once, not 20 times. So each job has a <b>misfire policy</b> (what to do with missed runs): <b>catch up</b> (run every missed run), <b>run once</b> (fold the missed runs into one), or <b>skip</b> if later than a starting deadline. Also limit the speed of catching up, so recovery does not create its own rush.</p>
+            <div class="approach"><h5>How to answer</h5><p>Show that the database keeps you safe, then show you know "safe" means three different things for different jobs.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>How do you work out the next cron time across a daylight-saving change? (Work it out in the job's own time zone with a time-zone-aware library, then convert to UTC for next_run_at. Decide the two edge rules up front: a local time that does not exist on the spring-forward day runs at the next valid minute, and a time that happens twice on the fall-back day runs once, at its first occurrence.)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="4" data-topic="hld" data-company="Microsoft,Walmart">
+          <summary>How would you support "run job B only after job A succeeds"?</summary>
+          <div class="answer">
+            <p>Add a DAG layer. A workflow definition lists tasks and the arrows between them. When a run of A finishes, a "done" event goes to Kafka. A workflow service reads it, checks which next tasks now have all their parents done, and creates their runs through the same scheduler. The workflow state (which tasks are done) lives in the database, keyed by the workflow run id. Airflow-style systems work like this. Temporal goes further and makes the workflow code itself durable. In an interview I would name these and keep the core scheduler simple.</p>
+            <div class="approach"><h5>How to answer</h5><p>Keep it layered: the scheduler stays a durable timer; the workflow layer sits on top and reacts to events.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>What if A runs twice? (Creating the next task is idempotent on (workflow_run_id, task_id).)</li></ul></div>
+          </div>
+        </details>
+
+        <div class="scenario">
+          <h4>Scenario: customers charged twice on the 1st of the month</h4>
+          <div class="situation"><p>On the 1st, support gets 300 complaints about double subscription charges. Logs show that a worker machine was CPU-throttled for about a minute at 09:00. The run store shows those runs were claimed twice.</p></div>
+          <div class="bad"><p>Weak answer: "Increase the lease to 5 minutes." That only makes the problem rarer, and every real crash now waits 5 minutes before a retry.</p></div>
+          <div class="good"><p>Strong answer: the lease ran out during the throttle, a second worker claimed the run, and both called billing. Two fixes, both needed. (1) Billing must accept an idempotency key (the run id) and return the first result for repeats. This is the real fix. (2) Fencing tokens on the run store, also passed to billing, plus self-fencing after missed heartbeats. Then refund the 300 customers with a checked, logged script; add an alert on "runs claimed more than once"; and fix the CPU limits that caused the throttling.</p></div>
+          <div class="followups"><h5>Likely follow-ups</h5><ul><li>How would you find all affected customers? (Runs with claim count &gt; 1, joined with billing records.)</li></ul></div>
+        </div>
+
+        <div class="scenario">
+          <h4>Scenario: start delay p99 jumps from 3 s to 9 minutes</h4>
+          <div class="situation"><p>It is 00:00. Dashboards show Kafka lag on <code>jobs.low</code> growing fast; <code>jobs.high</code> is fine. One tenant created 5 million "daily" jobs last week.</p></div>
+          <div class="bad"><p>Weak answer: "Add more Kafka partitions right now." New partitions do not drain the messages already waiting, and they change which partition each key goes to.</p></div>
+          <div class="good"><p>Strong answer: confirm with lag per tenant. Short term: scale the low-priority worker pool. The lag-based <a href="{{BASE}}interview/glossary#hpa">HPA</a> (Horizontal Pod Autoscaler: adds pods as load grows) should already be doing it, so check if it hit its maximum or if the target service is the bottleneck. Apply the tenant's quota so other tenants are not starved. Long term: require jitter (flexible windows) for bulk daily jobs, per-tenant creation quotas, and a separate pool or topic for bulk tenants.</p></div>
+          <div class="followups"><h5>Likely follow-ups</h5><ul><li>Which number would have warned you last week? (Jobs due per minute, forecast for the next 24 hours.)</li></ul></div>
+        </div>
+      

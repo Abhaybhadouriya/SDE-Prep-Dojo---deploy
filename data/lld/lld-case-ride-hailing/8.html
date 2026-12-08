@@ -1,0 +1,1426 @@
+
+  <h2>Full code (runs as is)</h2>
+  <p>One file per language, so you can read it top to bottom. In a real round, split it into folders such as <code>model/</code>, <code>strategy/</code>, <code>service/</code> and <code>Main</code>. All three versions print the same lines. The same files are in <code>lld-code/lld-case-ride-hailing/</code> (java, go, cpp). Each was compiled and run, and the output below is the real output. The demo ends with the rush-hour test: 40 riders try to book 5 PREMIUM cabs at the same moment.</p>
+  <div class="callout tip"><p><b>Read in this order</b> (the files are long; this is the 10-minute path):</p><ol><li><code>main</code>: the happy path, the receipt listener, the release-on-failure check, then the 40-rider rush hour.</li><li><code>RideService.requestRide</code>: look around, rank, claim with CAS, release on failure. This is the heart (about 25 lines).</li><li><code>Driver.tryReserve</code> and <code>TripStatus.canMoveTo</code>: the one unbreakable step, and the table of legal moves.</li><li><code>Trip.moveTo</code> and <code>complete</code>: the state changes under the lock, and the listeners are told after it.</li><li>Then the strategies (<code>NearestDriverFirst</code>, <code>SurgeFare</code>). Skip <code>Location</code> and the enums on the first read.</li></ol></div>
+  <div class="bridge">
+    <h4>In real life</h4>
+    <p>A taxi company office works like this code. The dispatcher (the service) takes every call. A rule card on the wall says how to pick a car (the matching strategy) and a price card says how to charge (the fare strategy); new cards can be pinned up without retraining the dispatcher. Each car has a "free" light that only one dispatcher can switch off. And when a ride ends, a bell rings for whoever wants to know: accounts, the customer, the driver (the listeners).</p>
+  </div>
+  <p>A few language words you will meet in the code:</p>
+  <ul>
+    <li><b><code>synchronized</code></b> (Java): only one thread at a time may run this block on this object. Go uses <code>sync.Mutex</code> with <code>Lock()</code> and <code>Unlock()</code> (<code>defer</code> runs the unlock when the function returns). C++ uses a <code>LockGuard</code> object that locks when it is made and unlocks when it goes out of scope.</li>
+    <li><b><code>AtomicReference</code></b> (Java), <b><code>atomic.Int32</code></b> (Go), <b><code>std::atomic</code></b> (C++): a value that threads can read and change safely, with a <code>compareAndSet</code> (Go <code>CompareAndSwap</code>, C++ <code>compare_exchange_strong</code>) method.</li>
+    <li><b><code>volatile</code></b> (Java): every thread sees the newest value written to this field. It is not a lock.</li>
+    <li><b><code>ConcurrentHashMap</code></b> (Java): a key-to-value map that many threads can use at the same time. Go and C++ use a normal map plus one lock in the service.</li>
+    <li><b><code>CopyOnWriteArrayList</code></b> (Java): a list that is safe to read from many threads; each add makes a fresh copy. Good for a listener list, which is read often and changed rarely.</li>
+    <li><b><code>CountDownLatch</code></b> (Java): a gate. Threads wait at it until someone calls <code>countDown()</code>; then they all run at once. Go closes a channel for the same effect.</li>
+    <li><b>Goroutine</b> (Go): a light thread, started with <code>go f()</code>. <code>sync.WaitGroup</code> waits until a set of goroutines has finished.</li>
+    <li><b>Errors</b>: Java and C++ <b>throw exceptions</b> (the error jumps up to the nearest <code>catch</code>). Go returns an <code>error</code> value as the last result, and the caller checks <code>if err != nil</code>.</li>
+  </ul>
+
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// Ride hailing (cab booking) - Java 21. Money is kept in whole paise (1 rupee = 100 paise).
+// Build and run: javac -d out Main.java &amp;&amp; java -cp out Main
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+// ---------- model ----------
+enum CabType {
+    MINI(4000, 1000, 100), SEDAN(6000, 1400, 150), PREMIUM(10000, 2200, 300);   // paise: base, per km, per minute
+    final long base, perKm, perMin;
+    CabType(long base, long perKm, long perMin) { this.base = base; this.perKm = perKm; this.perMin = perMin; }
+}
+
+final class Location {                       // a point on a city grid, in km (real apps use latitude and longitude)
+    final double x, y;
+    Location(double x, double y) { this.x = x; this.y = y; }
+    double km(Location o) { return Math.hypot(x - o.x, y - o.y); }        // straight-line distance
+    @Override public String toString() { return String.format(Locale.ROOT, "(%.1f,%.1f)", x, y); }
+}
+
+final class Rider {
+    final String id, name;
+    Rider(String id, String name) { this.id = id; this.name = name; }
+}
+
+enum DriverStatus { OFFLINE, AVAILABLE, ON_TRIP }
+
+final class Driver {
+    final String id, name;
+    final CabType cab;
+    final double rating;
+    private volatile Location location;      // volatile: every thread sees the newest location
+    private final AtomicReference&lt;DriverStatus&gt; status = new AtomicReference&lt;&gt;(DriverStatus.AVAILABLE);
+
+    Driver(String id, String name, CabType cab, Location at, double rating) {
+        this.id = id; this.name = name; this.cab = cab; this.location = at; this.rating = rating;
+    }
+    // The "free sign". compareAndSet changes the value only if it still is AVAILABLE,
+    // as one step, so only one thread can win this driver.
+    boolean tryReserve() { return status.compareAndSet(DriverStatus.AVAILABLE, DriverStatus.ON_TRIP); }
+    void release()       { status.compareAndSet(DriverStatus.ON_TRIP, DriverStatus.AVAILABLE); }
+    boolean goOffline()  { return status.compareAndSet(DriverStatus.AVAILABLE, DriverStatus.OFFLINE); }
+    boolean goOnline()   { return status.compareAndSet(DriverStatus.OFFLINE, DriverStatus.AVAILABLE); }
+    DriverStatus status() { return status.get(); }
+    Location location() { return location; }
+    void moveTo(Location at) { location = at; }
+}
+
+// ---------- trip state machine ----------
+enum TripStatus {
+    REQUESTED, DRIVER_ASSIGNED, IN_PROGRESS, COMPLETED, CANCELLED;
+
+    boolean canMoveTo(TripStatus next) {     // the table of legal moves, in one place
+        switch (this) {
+            case REQUESTED:       return next == DRIVER_ASSIGNED || next == CANCELLED;
+            case DRIVER_ASSIGNED: return next == IN_PROGRESS || next == CANCELLED;
+            case IN_PROGRESS:     return next == COMPLETED;
+            default:              return false;           // COMPLETED and CANCELLED are final
+        }
+    }
+}
+
+interface TripListener { void onChange(Trip t, TripStatus from, TripStatus to); }   // Observer
+
+final class Trip {
+    final String id;
+    final Rider rider;
+    final CabType cab;
+    final Location pickup, drop;
+    private Driver driver;
+    private TripStatus status = TripStatus.REQUESTED;
+    private long farePaise;
+    private final List&lt;TripListener&gt; listeners;
+
+    Trip(String id, Rider rider, CabType cab, Location pickup, Location drop, List&lt;TripListener&gt; listeners) {
+        this.id = id; this.rider = rider; this.cab = cab; this.pickup = pickup; this.drop = drop;
+        this.listeners = listeners;
+    }
+    // Called with the lock held: check the move, then make it.
+    private TripStatus change(TripStatus next) {
+        if (!status.canMoveTo(next)) {
+            throw new IllegalStateException("trip " + id + ": " + status + " -&gt; " + next + " not allowed");
+        }
+        TripStatus from = status;
+        status = next;
+        return from;
+    }
+    void moveTo(TripStatus next) {
+        TripStatus from;
+        synchronized (this) { from = change(next); }
+        tell(from, next);                    // listeners run after the lock is let go
+    }
+    void assign(Driver d) {
+        TripStatus from;
+        synchronized (this) { from = change(TripStatus.DRIVER_ASSIGNED); driver = d; }
+        tell(from, TripStatus.DRIVER_ASSIGNED);
+    }
+    void complete(long fare) {               // fare and COMPLETED are saved together, before anyone is told
+        TripStatus from;
+        synchronized (this) { from = change(TripStatus.COMPLETED); farePaise = fare; }
+        tell(from, TripStatus.COMPLETED);
+    }
+    private void tell(TripStatus from, TripStatus to) {
+        for (TripListener l : listeners) l.onChange(this, from, to);
+    }
+    synchronized TripStatus status() { return status; }
+    synchronized Driver driver() { return driver; }
+    synchronized long fare() { return farePaise; }
+}
+
+// ---------- strategies ----------
+interface DriverMatchingStrategy {           // returns the candidates, best first
+    List&lt;Driver&gt; rank(List&lt;Driver&gt; candidates, Location pickup);
+}
+
+final class NearestDriverFirst implements DriverMatchingStrategy {
+    public List&lt;Driver&gt; rank(List&lt;Driver&gt; candidates, Location pickup) {
+        List&lt;Driver&gt; out = new ArrayList&lt;&gt;(candidates);
+        out.sort((a, b) -&gt; {
+            int byKm = Double.compare(a.location().km(pickup), b.location().km(pickup));
+            return byKm != 0 ? byKm : a.id.compareTo(b.id);           // same distance: smaller id first
+        });
+        return out;
+    }
+}
+
+final class BestRatedFirst implements DriverMatchingStrategy {
+    public List&lt;Driver&gt; rank(List&lt;Driver&gt; candidates, Location pickup) {
+        List&lt;Driver&gt; out = new ArrayList&lt;&gt;(candidates);
+        out.sort((a, b) -&gt; {
+            int byRating = Double.compare(b.rating, a.rating);         // higher rating first
+            return byRating != 0 ? byRating : Double.compare(a.location().km(pickup), b.location().km(pickup));
+        });
+        return out;
+    }
+}
+
+interface FareStrategy { long fare(CabType cab, double km, long minutes); }   // returns paise
+
+final class StandardFare implements FareStrategy {
+    public long fare(CabType c, double km, long minutes) {
+        return c.base + Math.round(c.perKm * km) + c.perMin * minutes;
+    }
+}
+
+final class SurgeFare implements FareStrategy {                   // Decorator: wraps any other fare rule
+    private final FareStrategy inner;
+    private final long percent;                                   // 150 means 1.5 times
+    SurgeFare(FareStrategy inner, long percent) { this.inner = inner; this.percent = percent; }
+    public long fare(CabType c, double km, long minutes) { return inner.fare(c, km, minutes) * percent / 100; }
+}
+
+class NoDriverAvailableException extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+    NoDriverAvailableException(String message) { super(message); }
+}
+
+// ---------- service (the one front door) ----------
+final class RideService {
+    private final Map&lt;String, Rider&gt; riders = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Driver&gt; drivers = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Trip&gt; trips = new ConcurrentHashMap&lt;&gt;();
+    private final Set&lt;String&gt; busyRiders = ConcurrentHashMap.newKeySet();   // riders with an active trip
+    private final AtomicInteger nextTrip = new AtomicInteger(1);
+    private final List&lt;TripListener&gt; listeners = new CopyOnWriteArrayList&lt;&gt;();
+    private volatile DriverMatchingStrategy matcher;
+    private volatile FareStrategy fareRule;
+    private final double radiusKm;
+
+    RideService(DriverMatchingStrategy matcher, FareStrategy fareRule, double radiusKm) {
+        this.matcher = matcher; this.fareRule = fareRule; this.radiusKm = radiusKm;
+    }
+    void addListener(TripListener l) { listeners.add(l); }
+    void setMatcher(DriverMatchingStrategy m) { matcher = m; }
+    void setFareRule(FareStrategy f) { fareRule = f; }
+
+    void addRider(String id, String name) { riders.put(id, new Rider(id, name)); }
+    void addDriver(String id, String name, CabType cab, Location at, double rating) {
+        drivers.put(id, new Driver(id, name, cab, at, rating));
+    }
+    void updateLocation(String driverId, Location at) { driver(driverId).moveTo(at); }
+    boolean goOffline(String driverId) { return driver(driverId).goOffline(); }
+
+    Trip requestRide(String riderId, Location pickup, Location drop, CabType cab) {
+        Rider rider = riders.get(riderId);
+        if (rider == null) throw new IllegalArgumentException("unknown rider " + riderId);
+        if (!busyRiders.add(riderId)) throw new IllegalStateException(riderId + " already has an active trip");
+        try {
+            // 1. Look around (no lock). This list may be out of date a moment later; that is fine.
+            List&lt;Driver&gt; nearby = new ArrayList&lt;&gt;();
+            for (Driver d : drivers.values()) {
+                if (d.cab == cab &amp;&amp; d.status() == DriverStatus.AVAILABLE &amp;&amp; d.location().km(pickup) &lt;= radiusKm) {
+                    nearby.add(d);
+                }
+            }
+            // 2. Rank, then 3. try to claim each driver in order. The claim decides, not the list.
+            for (Driver d : matcher.rank(nearby, pickup)) {
+                if (!d.tryReserve()) continue;                    // someone else got this driver: try the next
+                try {
+                    Trip t = new Trip("T" + nextTrip.getAndIncrement(), rider, cab, pickup, drop, listeners);
+                    t.assign(d);
+                    trips.put(t.id, t);
+                    return t;
+                } catch (RuntimeException e) {
+                    d.release();                                  // release on failure: never keep a driver stuck
+                    throw e;
+                }
+            }
+            throw new NoDriverAvailableException("no " + cab + " within "
+                    + String.format(Locale.ROOT, "%.1f", radiusKm) + " km of " + pickup);
+        } catch (RuntimeException e) {
+            busyRiders.remove(riderId);                           // the rider may try again
+            throw e;
+        }
+    }
+
+    void startTrip(String tripId) { trip(tripId).moveTo(TripStatus.IN_PROGRESS); }
+
+    long endTrip(String tripId, long minutes) {
+        Trip t = trip(tripId);
+        t.complete(fareRule.fare(t.cab, t.pickup.km(t.drop), minutes));   // fare first, then COMPLETED
+        Driver d = t.driver();
+        d.moveTo(t.drop);                                         // move the driver first ...
+        d.release();                                              // ... then put the free sign up
+        busyRiders.remove(t.rider.id);
+        return t.fare();
+    }
+
+    void cancelTrip(String tripId) {
+        Trip t = trip(tripId);
+        t.moveTo(TripStatus.CANCELLED);                           // throws if the trip already started
+        if (t.driver() != null) t.driver().release();
+        busyRiders.remove(t.rider.id);
+    }
+
+    Driver driver(String id) {
+        Driver d = drivers.get(id);
+        if (d == null) throw new IllegalArgumentException("unknown driver " + id);
+        return d;
+    }
+    Trip trip(String id) {
+        Trip t = trips.get(id);
+        if (t == null) throw new IllegalArgumentException("unknown trip " + id);
+        return t;
+    }
+}
+
+// ---------- demo + checks ----------
+public class Main {
+    static int passed = 0;
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError("FAILED: " + what);
+        passed++;
+    }
+    static String rupees(long paise) { return String.format(Locale.ROOT, "%d.%02d", paise / 100, paise % 100); }
+
+    public static void main(String[] args) throws InterruptedException {
+        RideService svc = new RideService(new NearestDriverFirst(), new StandardFare(), 5.0);
+        List&lt;String&gt; events = Collections.synchronizedList(new ArrayList&lt;&gt;());
+        svc.addListener((t, from, to) -&gt; events.add(t.id + " " + from + " -&gt; " + to));
+        List&lt;Long&gt; receipts = Collections.synchronizedList(new ArrayList&lt;&gt;());   // a "receipts" observer
+        svc.addListener((t, from, to) -&gt; {
+            if (to == TripStatus.COMPLETED) receipts.add(t.fare());
+        });
+
+        svc.addDriver("d1", "Arun", CabType.MINI, new Location(1, 1), 4.6);
+        svc.addDriver("d2", "Bala", CabType.SEDAN, new Location(2, 2), 4.5);
+        svc.addDriver("d3", "Chen", CabType.SEDAN, new Location(3, 3), 4.9);
+        for (String r : new String[] {"r1", "r2", "r3"}) svc.addRider(r, r.toUpperCase(Locale.ROOT));
+
+        Location home = new Location(0, 0), office = new Location(6, 8);   // 10 km apart
+        Trip t1 = svc.requestRide("r1", home, office, CabType.SEDAN);
+        System.out.println(t1.id + " assigned " + t1.driver().name + " (nearest SEDAN)");
+        check(t1.driver().id.equals("d2"), "nearest sedan is d2");
+
+        Trip t2 = svc.requestRide("r2", home, office, CabType.SEDAN);
+        System.out.println(t2.id + " assigned " + t2.driver().name + " (Bala is busy)");
+        check(t2.driver().id.equals("d3"), "next sedan is d3");
+
+        try {
+            svc.requestRide("r3", home, office, CabType.SEDAN);
+            check(false, "no sedan left");
+        } catch (NoDriverAvailableException e) {
+            System.out.println("r3: " + e.getMessage());
+        }
+        try {
+            svc.requestRide("r1", home, office, CabType.MINI);
+            check(false, "r1 already riding");
+        } catch (IllegalStateException e) {
+            System.out.println("r1: " + e.getMessage());
+        }
+
+        svc.startTrip(t1.id);
+        long fare = svc.endTrip(t1.id, 25);                       // 10 km, 25 min: 60 + 140 + 37.50
+        System.out.println(t1.id + " fare " + rupees(fare));
+        check(fare == 23750, "sedan fare 237.50");
+        check(t1.driver().status() == DriverStatus.AVAILABLE, "driver free again");
+
+        svc.cancelTrip(t2.id);
+        System.out.println(t2.id + " cancelled; " + t2.driver().name + " is " + t2.driver().status());
+        try {
+            svc.startTrip(t2.id);
+            check(false, "cancelled trip cannot start");
+        } catch (IllegalStateException e) {
+            System.out.println("rejected: " + e.getMessage());
+        }
+
+        svc.setFareRule(new SurgeFare(new StandardFare(), 150));  // swap the fare rule while running
+        svc.addDriver("d4", "Dev", CabType.SEDAN, new Location(1, 0), 4.2);   // nearer than d3, lower rating
+        svc.setMatcher(new BestRatedFirst());                     // swap the matching rule
+        Trip t3 = svc.requestRide("r3", home, office, CabType.SEDAN);
+        System.out.println(t3.id + " assigned " + t3.driver().name + " (best rated)");
+        check(t3.driver().id.equals("d3"), "best rated d3 (4.9) beats nearer d4 (4.2)");
+        svc.startTrip(t3.id);
+        long surge = svc.endTrip(t3.id, 25);
+        System.out.println(t3.id + " fare with 150% surge " + rupees(surge));
+        check(surge == 35625, "surge fare 356.25");
+        StringBuilder seen = new StringBuilder();
+        for (long r : receipts) seen.append(" ").append(rupees(r));
+        System.out.println("receipts observer saw fares:" + seen);
+        check(receipts.size() == 2 &amp;&amp; receipts.get(0) == 23750 &amp;&amp; receipts.get(1) == 35625,
+                "a listener sees the final fare on COMPLETED");
+
+        // ---- release on failure: a step after the claim fails; the driver must not stay ON_TRIP ----
+        RideService flaky = new RideService(new NearestDriverFirst(), new StandardFare(), 5.0);
+        flaky.addDriver("f1", "Faiz", CabType.MINI, new Location(1, 1), 4.0);
+        flaky.addRider("x1", "X1");
+        flaky.addListener((t, from, to) -&gt; {
+            if (to == TripStatus.DRIVER_ASSIGNED) throw new IllegalStateException("listener down");
+        });
+        try {
+            flaky.requestRide("x1", home, office, CabType.MINI);
+            check(false, "listener failure is reported");
+        } catch (IllegalStateException e) {
+            System.out.println("x1: " + e.getMessage() + "; driver f1 is " + flaky.driver("f1").status());
+        }
+        check(flaky.driver("f1").status() == DriverStatus.AVAILABLE, "claimed driver released after a failure");
+
+        // ---- rush hour: 40 riders, 5 PREMIUM cabs, all at the same moment ----
+        RideService rush = new RideService(new NearestDriverFirst(), new StandardFare(), 50.0);
+        for (int i = 1; i &lt;= 5; i++) rush.addDriver("p" + i, "P" + i, CabType.PREMIUM, new Location(i, 0), 4.8);
+        for (int i = 1; i &lt;= 40; i++) rush.addRider("u" + i, "U" + i);
+        CountDownLatch startGun = new CountDownLatch(1);          // holds all threads until we say "go"
+        List&lt;String&gt; got = Collections.synchronizedList(new ArrayList&lt;&gt;());
+        List&lt;Thread&gt; threads = new ArrayList&lt;&gt;();
+        for (int i = 1; i &lt;= 40; i++) {
+            String rider = "u" + i;
+            Thread th = new Thread(() -&gt; {
+                try {
+                    startGun.await();
+                    got.add(rush.requestRide(rider, home, office, CabType.PREMIUM).driver().id);
+                } catch (NoDriverAvailableException e) {
+                    // no cab left for this rider: expected for 35 of them
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            threads.add(th);
+            th.start();
+        }
+        startGun.countDown();                                     // go!
+        for (Thread th : threads) th.join();                      // wait for all 40
+        List&lt;String&gt; sorted = new ArrayList&lt;&gt;(got);
+        Collections.sort(sorted);
+        System.out.println("rush hour: " + got.size() + " of 40 riders got a cab; drivers " + String.join(" ", sorted));
+        check(got.size() == 5, "exactly 5 trips");
+        check(new HashSet&lt;&gt;(got).size() == 5, "no driver booked twice");
+
+        System.out.println("events:");
+        for (String e : events) System.out.println("  " + e);
+        System.out.println("All " + passed + " checks passed");
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// Ride hailing (cab booking) - Go. Money is kept in whole paise (1 rupee = 100 paise).
+// Build and run: go vet . &amp;&amp; go run .
+// Go has no classes: a struct holds the data, methods are attached to it, and an interface
+// lists the methods a type must have (any type with those methods fits, no "implements" word).
+package main
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+// ---------- model ----------
+
+type CabType int
+
+const (
+	Mini CabType = iota
+	Sedan
+	Premium
+)
+
+var cabNames = []string{"MINI", "SEDAN", "PREMIUM"}
+
+func (c CabType) String() string { return cabNames[c] }
+
+type Price struct{ Base, PerKm, PerMin int64 } // paise
+
+var prices = map[CabType]Price{
+	Mini:    {4000, 1000, 100},
+	Sedan:   {6000, 1400, 150},
+	Premium: {10000, 2200, 300},
+}
+
+// Location is a point on a city grid, in km (real apps use latitude and longitude).
+type Location struct{ X, Y float64 }
+
+func (l Location) Km(o Location) float64 { return math.Hypot(l.X-o.X, l.Y-o.Y) } // straight-line distance
+func (l Location) String() string        { return fmt.Sprintf("(%.1f,%.1f)", l.X, l.Y) }
+
+type Rider struct{ ID, Name string }
+
+type DriverStatus int32
+
+const (
+	Offline DriverStatus = iota
+	Available
+	OnTrip
+)
+
+var driverStatusNames = []string{"OFFLINE", "AVAILABLE", "ON_TRIP"}
+
+func (s DriverStatus) String() string { return driverStatusNames[s] }
+
+type Driver struct {
+	ID, Name string
+	Cab      CabType
+	Rating   float64
+	status   atomic.Int32 // the "free sign"
+	mu       sync.Mutex   // guards location
+	location Location
+}
+
+func NewDriver(id, name string, cab CabType, at Location, rating float64) *Driver {
+	d := &amp;Driver{ID: id, Name: name, Cab: cab, Rating: rating, location: at}
+	d.status.Store(int32(Available))
+	return d
+}
+
+// TryReserve changes AVAILABLE to ON_TRIP as one step (compare-and-swap),
+// so only one goroutine can win this driver.
+func (d *Driver) TryReserve() bool {
+	return d.status.CompareAndSwap(int32(Available), int32(OnTrip))
+}
+func (d *Driver) Release()             { d.status.CompareAndSwap(int32(OnTrip), int32(Available)) }
+func (d *Driver) GoOffline() bool      { return d.status.CompareAndSwap(int32(Available), int32(Offline)) }
+func (d *Driver) GoOnline() bool       { return d.status.CompareAndSwap(int32(Offline), int32(Available)) }
+func (d *Driver) Status() DriverStatus { return DriverStatus(d.status.Load()) }
+
+func (d *Driver) Location() Location {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.location
+}
+
+func (d *Driver) MoveTo(at Location) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.location = at
+}
+
+// ---------- trip state machine ----------
+
+type TripStatus int
+
+const (
+	Requested TripStatus = iota
+	DriverAssigned
+	InProgress
+	Completed
+	Cancelled
+)
+
+var tripStatusNames = []string{"REQUESTED", "DRIVER_ASSIGNED", "IN_PROGRESS", "COMPLETED", "CANCELLED"}
+
+func (s TripStatus) String() string { return tripStatusNames[s] }
+
+// CanMoveTo is the table of legal moves, in one place.
+func (s TripStatus) CanMoveTo(next TripStatus) bool {
+	switch s {
+	case Requested:
+		return next == DriverAssigned || next == Cancelled
+	case DriverAssigned:
+		return next == InProgress || next == Cancelled
+	case InProgress:
+		return next == Completed
+	default:
+		return false // COMPLETED and CANCELLED are final
+	}
+}
+
+// TripListener is the Observer: it is told about every move. It returns an error if it fails.
+type TripListener func(t *Trip, from, to TripStatus) error
+
+type Trip struct {
+	ID           string
+	Rider        *Rider
+	Cab          CabType
+	Pickup, Drop Location
+	listeners    []TripListener
+	mu           sync.Mutex // guards the three fields below
+	driver       *Driver
+	status       TripStatus
+	farePaise    int64
+}
+
+// change is called with the lock held: check the move, then make it.
+func (t *Trip) change(next TripStatus) (TripStatus, error) {
+	if !t.status.CanMoveTo(next) {
+		return t.status, fmt.Errorf("trip %s: %s -&gt; %s not allowed", t.ID, t.status, next)
+	}
+	from := t.status
+	t.status = next
+	return from, nil
+}
+
+func (t *Trip) MoveTo(next TripStatus) error {
+	t.mu.Lock()
+	from, err := t.change(next)
+	t.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return t.tell(from, next) // listeners run after the lock is let go
+}
+
+func (t *Trip) Assign(d *Driver) error {
+	t.mu.Lock()
+	from, err := t.change(DriverAssigned)
+	if err == nil {
+		t.driver = d
+	}
+	t.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return t.tell(from, DriverAssigned)
+}
+
+// Complete saves the fare and COMPLETED together, before anyone is told.
+func (t *Trip) Complete(fare int64) error {
+	t.mu.Lock()
+	from, err := t.change(Completed)
+	if err == nil {
+		t.farePaise = fare
+	}
+	t.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return t.tell(from, Completed)
+}
+
+func (t *Trip) tell(from, to TripStatus) error {
+	for _, l := range t.listeners {
+		if err := l(t, from, to); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *Trip) Status() TripStatus { t.mu.Lock(); defer t.mu.Unlock(); return t.status }
+func (t *Trip) Driver() *Driver    { t.mu.Lock(); defer t.mu.Unlock(); return t.driver }
+func (t *Trip) Fare() int64        { t.mu.Lock(); defer t.mu.Unlock(); return t.farePaise }
+
+// ---------- strategies ----------
+
+// DriverMatchingStrategy returns the candidates, best first.
+type DriverMatchingStrategy interface {
+	Rank(candidates []*Driver, pickup Location) []*Driver
+}
+
+type NearestDriverFirst struct{}
+
+func (NearestDriverFirst) Rank(candidates []*Driver, pickup Location) []*Driver {
+	out := append([]*Driver(nil), candidates...)
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i].Location().Km(pickup), out[j].Location().Km(pickup)
+		if a != b {
+			return a &lt; b
+		}
+		return out[i].ID &lt; out[j].ID // same distance: smaller id first
+	})
+	return out
+}
+
+type BestRatedFirst struct{}
+
+func (BestRatedFirst) Rank(candidates []*Driver, pickup Location) []*Driver {
+	out := append([]*Driver(nil), candidates...)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Rating != out[j].Rating {
+			return out[i].Rating &gt; out[j].Rating // higher rating first
+		}
+		return out[i].Location().Km(pickup) &lt; out[j].Location().Km(pickup)
+	})
+	return out
+}
+
+// FareStrategy returns the fare in paise.
+type FareStrategy interface {
+	Fare(cab CabType, km float64, minutes int64) int64
+}
+
+type StandardFare struct{}
+
+func (StandardFare) Fare(c CabType, km float64, minutes int64) int64 {
+	p := prices[c]
+	return p.Base + int64(math.Round(float64(p.PerKm)*km)) + p.PerMin*minutes
+}
+
+// SurgeFare is a Decorator: it wraps any other fare rule.
+type SurgeFare struct {
+	Inner   FareStrategy
+	Percent int64 // 150 means 1.5 times
+}
+
+func (s SurgeFare) Fare(c CabType, km float64, minutes int64) int64 {
+	return s.Inner.Fare(c, km, minutes) * s.Percent / 100
+}
+
+// NoDriverError means no free driver of that type is close enough.
+type NoDriverError struct{ Msg string }
+
+func (e *NoDriverError) Error() string { return e.Msg }
+
+// ---------- service (the one front door) ----------
+
+type RideService struct {
+	mu         sync.Mutex // guards every field below
+	riders     map[string]*Rider
+	drivers    map[string]*Driver
+	trips      map[string]*Trip
+	busyRiders map[string]bool // riders with an active trip
+	nextTrip   int
+	listeners  []TripListener
+	matcher    DriverMatchingStrategy
+	fareRule   FareStrategy
+	radiusKm   float64
+}
+
+func NewRideService(m DriverMatchingStrategy, f FareStrategy, radiusKm float64) *RideService {
+	return &amp;RideService{riders: map[string]*Rider{}, drivers: map[string]*Driver{}, trips: map[string]*Trip{},
+		busyRiders: map[string]bool{}, nextTrip: 1, matcher: m, fareRule: f, radiusKm: radiusKm}
+}
+
+func (s *RideService) AddListener(l TripListener) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.listeners = append(s.listeners, l)
+}
+func (s *RideService) SetMatcher(m DriverMatchingStrategy) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.matcher = m
+}
+func (s *RideService) SetFareRule(f FareStrategy) { s.mu.Lock(); defer s.mu.Unlock(); s.fareRule = f }
+
+func (s *RideService) AddRider(id, name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.riders[id] = &amp;Rider{ID: id, Name: name}
+}
+
+func (s *RideService) AddDriver(id, name string, cab CabType, at Location, rating float64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.drivers[id] = NewDriver(id, name, cab, at, rating)
+}
+
+func (s *RideService) Driver(id string) *Driver {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.drivers[id]
+}
+
+func (s *RideService) RequestRide(riderID string, pickup, drop Location, cab CabType) (*Trip, error) {
+	s.mu.Lock()
+	rider, ok := s.riders[riderID]
+	if !ok {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("unknown rider %s", riderID)
+	}
+	if s.busyRiders[riderID] {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("%s already has an active trip", riderID)
+	}
+	s.busyRiders[riderID] = true
+	// 1. Look around. This list may be out of date a moment later; that is fine.
+	var nearby []*Driver
+	for _, d := range s.drivers {
+		if d.Cab == cab &amp;&amp; d.Status() == Available &amp;&amp; d.Location().Km(pickup) &lt;= s.radiusKm {
+			nearby = append(nearby, d)
+		}
+	}
+	matcher, listeners := s.matcher, append([]TripListener(nil), s.listeners...)
+	s.mu.Unlock() // ranking and claiming need no service lock
+
+	// 2. Rank, then 3. try to claim each driver in order. The claim decides, not the list.
+	for _, d := range matcher.Rank(nearby, pickup) {
+		if !d.TryReserve() {
+			continue // someone else got this driver: try the next
+		}
+		s.mu.Lock()
+		t := &amp;Trip{ID: fmt.Sprintf("T%d", s.nextTrip), Rider: rider, Cab: cab, Pickup: pickup, Drop: drop,
+			listeners: listeners, status: Requested}
+		s.nextTrip++
+		s.mu.Unlock()
+		if err := t.Assign(d); err != nil {
+			d.Release() // release on failure: never keep a driver stuck
+			s.freeRider(riderID)
+			return nil, err
+		}
+		s.mu.Lock()
+		s.trips[t.ID] = t
+		s.mu.Unlock()
+		return t, nil
+	}
+	s.freeRider(riderID) // the rider may try again
+	return nil, &amp;NoDriverError{fmt.Sprintf("no %s within %.1f km of %s", cab, s.radiusKm, pickup)}
+}
+
+func (s *RideService) freeRider(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.busyRiders, id)
+}
+
+func (s *RideService) trip(id string) (*Trip, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.trips[id]
+	if !ok {
+		return nil, fmt.Errorf("unknown trip %s", id)
+	}
+	return t, nil
+}
+
+func (s *RideService) StartTrip(id string) error {
+	t, err := s.trip(id)
+	if err != nil {
+		return err
+	}
+	return t.MoveTo(InProgress)
+}
+
+func (s *RideService) EndTrip(id string, minutes int64) (int64, error) {
+	t, err := s.trip(id)
+	if err != nil {
+		return 0, err
+	}
+	s.mu.Lock()
+	rule := s.fareRule
+	s.mu.Unlock()
+	if err := t.Complete(rule.Fare(t.Cab, t.Pickup.Km(t.Drop), minutes)); err != nil { // fare first, then COMPLETED
+		return 0, err
+	}
+	d := t.Driver()
+	d.MoveTo(t.Drop) // move the driver first ...
+	d.Release()      // ... then put the free sign up
+	s.freeRider(t.Rider.ID)
+	return t.Fare(), nil
+}
+
+func (s *RideService) CancelTrip(id string) error {
+	t, err := s.trip(id)
+	if err != nil {
+		return err
+	}
+	if err := t.MoveTo(Cancelled); err != nil { // fails if the trip already started
+		return err
+	}
+	if d := t.Driver(); d != nil {
+		d.Release()
+	}
+	s.freeRider(t.Rider.ID)
+	return nil
+}
+
+// ---------- demo + checks ----------
+
+var passed = 0
+
+func check(ok bool, what string) {
+	if !ok {
+		panic("FAILED: " + what)
+	}
+	passed++
+}
+
+func rupees(p int64) string { return fmt.Sprintf("%d.%02d", p/100, p%100) }
+
+func main() {
+	svc := NewRideService(NearestDriverFirst{}, StandardFare{}, 5.0)
+	var events []string
+	svc.AddListener(func(t *Trip, from, to TripStatus) error {
+		events = append(events, fmt.Sprintf("%s %s -&gt; %s", t.ID, from, to))
+		return nil
+	})
+	var receipts []int64 // a "receipts" observer
+	svc.AddListener(func(t *Trip, from, to TripStatus) error {
+		if to == Completed {
+			receipts = append(receipts, t.Fare())
+		}
+		return nil
+	})
+
+	svc.AddDriver("d1", "Arun", Mini, Location{1, 1}, 4.6)
+	svc.AddDriver("d2", "Bala", Sedan, Location{2, 2}, 4.5)
+	svc.AddDriver("d3", "Chen", Sedan, Location{3, 3}, 4.9)
+	for _, r := range []string{"r1", "r2", "r3"} {
+		svc.AddRider(r, strings.ToUpper(r))
+	}
+
+	home, office := Location{0, 0}, Location{6, 8} // 10 km apart
+	t1, _ := svc.RequestRide("r1", home, office, Sedan)
+	fmt.Println(t1.ID, "assigned", t1.Driver().Name, "(nearest SEDAN)")
+	check(t1.Driver().ID == "d2", "nearest sedan is d2")
+
+	t2, _ := svc.RequestRide("r2", home, office, Sedan)
+	fmt.Println(t2.ID, "assigned", t2.Driver().Name, "(Bala is busy)")
+	check(t2.Driver().ID == "d3", "next sedan is d3")
+
+	var noDriver *NoDriverError
+	if _, err := svc.RequestRide("r3", home, office, Sedan); errors.As(err, &amp;noDriver) {
+		fmt.Println("r3:", err)
+	} else {
+		check(false, "no sedan left")
+	}
+	if _, err := svc.RequestRide("r1", home, office, Mini); err != nil {
+		fmt.Println("r1:", err)
+	} else {
+		check(false, "r1 already riding")
+	}
+
+	_ = svc.StartTrip(t1.ID)
+	fare, _ := svc.EndTrip(t1.ID, 25) // 10 km, 25 min: 60 + 140 + 37.50
+	fmt.Println(t1.ID, "fare", rupees(fare))
+	check(fare == 23750, "sedan fare 237.50")
+	check(t1.Driver().Status() == Available, "driver free again")
+
+	_ = svc.CancelTrip(t2.ID)
+	fmt.Printf("%s cancelled; %s is %s\n", t2.ID, t2.Driver().Name, t2.Driver().Status())
+	if err := svc.StartTrip(t2.ID); err != nil {
+		fmt.Println("rejected:", err)
+	} else {
+		check(false, "cancelled trip cannot start")
+	}
+
+	svc.SetFareRule(SurgeFare{Inner: StandardFare{}, Percent: 150}) // swap the fare rule while running
+	svc.AddDriver("d4", "Dev", Sedan, Location{1, 0}, 4.2)          // nearer than d3, lower rating
+	svc.SetMatcher(BestRatedFirst{})                                // swap the matching rule
+	t3, _ := svc.RequestRide("r3", home, office, Sedan)
+	fmt.Println(t3.ID, "assigned", t3.Driver().Name, "(best rated)")
+	check(t3.Driver().ID == "d3", "best rated d3 (4.9) beats nearer d4 (4.2)")
+	_ = svc.StartTrip(t3.ID)
+	surge, _ := svc.EndTrip(t3.ID, 25)
+	fmt.Println(t3.ID, "fare with 150% surge", rupees(surge))
+	check(surge == 35625, "surge fare 356.25")
+	seen := ""
+	for _, r := range receipts {
+		seen += " " + rupees(r)
+	}
+	fmt.Println("receipts observer saw fares:" + seen)
+	check(len(receipts) == 2 &amp;&amp; receipts[0] == 23750 &amp;&amp; receipts[1] == 35625, "a listener sees the final fare on COMPLETED")
+
+	// ---- release on failure: a step after the claim fails; the driver must not stay ON_TRIP ----
+	flaky := NewRideService(NearestDriverFirst{}, StandardFare{}, 5.0)
+	flaky.AddDriver("f1", "Faiz", Mini, Location{1, 1}, 4.0)
+	flaky.AddRider("x1", "X1")
+	flaky.AddListener(func(t *Trip, from, to TripStatus) error {
+		if to == DriverAssigned {
+			return errors.New("listener down")
+		}
+		return nil
+	})
+	if _, err := flaky.RequestRide("x1", home, office, Mini); err != nil {
+		fmt.Printf("x1: %v; driver f1 is %s\n", err, flaky.Driver("f1").Status())
+	} else {
+		check(false, "listener failure is reported")
+	}
+	check(flaky.Driver("f1").Status() == Available, "claimed driver released after a failure")
+
+	// ---- rush hour: 40 riders, 5 PREMIUM cabs, all at the same moment ----
+	rush := NewRideService(NearestDriverFirst{}, StandardFare{}, 50.0)
+	for i := 1; i &lt;= 5; i++ {
+		rush.AddDriver(fmt.Sprintf("p%d", i), fmt.Sprintf("P%d", i), Premium, Location{float64(i), 0}, 4.8)
+	}
+	for i := 1; i &lt;= 40; i++ {
+		rush.AddRider(fmt.Sprintf("u%d", i), fmt.Sprintf("U%d", i))
+	}
+	startGun := make(chan struct{}) // closing it lets every goroutine go at once
+	var wg sync.WaitGroup
+	var gotMu sync.Mutex
+	var got []string
+	for i := 1; i &lt;= 40; i++ {
+		wg.Add(1)
+		go func(rider string) {
+			defer wg.Done()
+			&lt;-startGun
+			if t, err := rush.RequestRide(rider, home, office, Premium); err == nil {
+				gotMu.Lock()
+				got = append(got, t.Driver().ID)
+				gotMu.Unlock()
+			}
+		}(fmt.Sprintf("u%d", i))
+	}
+	close(startGun) // go!
+	wg.Wait()       // wait for all 40
+	sort.Strings(got)
+	fmt.Printf("rush hour: %d of 40 riders got a cab; drivers %s\n", len(got), strings.Join(got, " "))
+	check(len(got) == 5, "exactly 5 trips")
+	distinct := map[string]bool{}
+	for _, d := range got {
+		distinct[d] = true
+	}
+	check(len(distinct) == 5, "no driver booked twice")
+
+	fmt.Println("events:")
+	for _, e := range events {
+		fmt.Println("  " + e)
+	}
+	fmt.Printf("All %d checks passed\n", passed)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Ride hailing (cab booking) - C++14. Money is kept in whole paise (1 rupee = 100 paise).
+// Build: g++ -std=c++14 -Wall -Wextra main.cpp -o main
+// Threads: with -DHAVE_STD_MUTEX (Linux: g++ -std=c++14 -pthread -DHAVE_STD_MUTEX main.cpp) the locks are real
+// std::mutex objects and the rush-hour test uses 40 real threads. MinGW.org g++ 6.3 on Windows has no std::mutex
+// or std::thread, so there the lock is an empty class with the same lock()/unlock() and the 40 riders ask one
+// after another. The driver's "free sign" is a std::atomic in both builds. Both builds print the same lines.
+#include &lt;algorithm&gt;
+#include &lt;atomic&gt;
+#include &lt;cmath&gt;
+#include &lt;functional&gt;
+#include &lt;iomanip&gt;
+#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;set&gt;
+#include &lt;sstream&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+#ifdef HAVE_STD_MUTEX
+#include &lt;mutex&gt;
+#include &lt;thread&gt;
+typedef std::mutex Mutex;
+#else
+struct Mutex { void lock() {} void unlock() {} };
+#endif
+
+using namespace std;
+
+class LockGuard {                                // locks in the constructor, unlocks in the destructor
+    Mutex&amp; m_;
+public:
+    explicit LockGuard(Mutex&amp; m) : m_(m) { m_.lock(); }
+    ~LockGuard() { m_.unlock(); }
+};
+
+// ---------- model ----------
+enum class CabType { MINI, SEDAN, PREMIUM };
+const char* cabName(CabType c) {
+    static const char* names[] = {"MINI", "SEDAN", "PREMIUM"};
+    return names[(int)c];
+}
+struct Price { long long base, perKm, perMin; };     // paise
+Price priceOf(CabType c) {
+    switch (c) {
+        case CabType::MINI:  return {4000, 1000, 100};
+        case CabType::SEDAN: return {6000, 1400, 150};
+        default:             return {10000, 2200, 300};
+    }
+}
+
+struct Location {                                // a point on a city grid, in km (real apps use latitude and longitude)
+    double x, y;
+    double km(const Location&amp; o) const { return hypot(x - o.x, y - o.y); }   // straight-line distance
+    string str() const {
+        ostringstream out;
+        out &lt;&lt; fixed &lt;&lt; setprecision(1) &lt;&lt; "(" &lt;&lt; x &lt;&lt; "," &lt;&lt; y &lt;&lt; ")";
+        return out.str();
+    }
+};
+
+struct Rider { string id, name; };
+
+enum DriverStatus { OFFLINE, AVAILABLE, ON_TRIP };
+const char* driverStatusName(int s) {
+    static const char* names[] = {"OFFLINE", "AVAILABLE", "ON_TRIP"};
+    return names[s];
+}
+
+class Driver {
+    atomic&lt;int&gt; status_;                         // the "free sign"
+    mutable Mutex mu_;                           // guards location_
+    Location location_;
+public:
+    const string id, name;
+    const CabType cab;
+    const double rating;
+    Driver(const string&amp; i, const string&amp; n, CabType c, Location at, double r)
+        : status_(AVAILABLE), location_(at), id(i), name(n), cab(c), rating(r) {}
+    // compare_exchange_strong changes AVAILABLE to ON_TRIP as one step, so only one thread can win this driver.
+    bool tryReserve() { int expected = AVAILABLE; return status_.compare_exchange_strong(expected, ON_TRIP); }
+    void release()    { int expected = ON_TRIP;   status_.compare_exchange_strong(expected, AVAILABLE); }
+    bool goOffline()  { int expected = AVAILABLE; return status_.compare_exchange_strong(expected, OFFLINE); }
+    bool goOnline()   { int expected = OFFLINE;   return status_.compare_exchange_strong(expected, AVAILABLE); }
+    int status() const { return status_.load(); }
+    Location location() const { LockGuard g(mu_); return location_; }
+    void moveTo(Location at) { LockGuard g(mu_); location_ = at; }
+};
+
+// ---------- trip state machine ----------
+enum class TripStatus { REQUESTED, DRIVER_ASSIGNED, IN_PROGRESS, COMPLETED, CANCELLED };
+const char* tripStatusName(TripStatus s) {
+    static const char* names[] = {"REQUESTED", "DRIVER_ASSIGNED", "IN_PROGRESS", "COMPLETED", "CANCELLED"};
+    return names[(int)s];
+}
+bool canMoveTo(TripStatus from, TripStatus next) {   // the table of legal moves, in one place
+    switch (from) {
+        case TripStatus::REQUESTED:       return next == TripStatus::DRIVER_ASSIGNED || next == TripStatus::CANCELLED;
+        case TripStatus::DRIVER_ASSIGNED: return next == TripStatus::IN_PROGRESS || next == TripStatus::CANCELLED;
+        case TripStatus::IN_PROGRESS:     return next == TripStatus::COMPLETED;
+        default:                          return false;   // COMPLETED and CANCELLED are final
+    }
+}
+
+class Trip;
+typedef function&lt;void(Trip&amp;, TripStatus, TripStatus)&gt; TripListener;   // Observer
+
+class Trip {
+    mutable Mutex mu_;                           // guards the three fields below
+    Driver* driver_ = nullptr;
+    TripStatus status_ = TripStatus::REQUESTED;
+    long long farePaise_ = 0;
+    vector&lt;TripListener&gt; listeners_;
+
+    TripStatus change(TripStatus next) {         // called with the lock held: check the move, then make it
+        if (!canMoveTo(status_, next))
+            throw logic_error("trip " + id + ": " + tripStatusName(status_) + " -&gt; " + tripStatusName(next) + " not allowed");
+        TripStatus from = status_;
+        status_ = next;
+        return from;
+    }
+    void tell(TripStatus from, TripStatus to) {
+        for (auto&amp; l : listeners_) l(*this, from, to);
+    }
+public:
+    const string id;
+    const Rider* rider;
+    const CabType cab;
+    const Location pickup, drop;
+    Trip(const string&amp; i, const Rider* r, CabType c, Location p, Location d, const vector&lt;TripListener&gt;&amp; ls)
+        : listeners_(ls), id(i), rider(r), cab(c), pickup(p), drop(d) {}
+
+    void moveTo(TripStatus next) {
+        TripStatus from;
+        { LockGuard g(mu_); from = change(next); }
+        tell(from, next);                        // listeners run after the lock is let go
+    }
+    void assign(Driver* d) {
+        TripStatus from;
+        { LockGuard g(mu_); from = change(TripStatus::DRIVER_ASSIGNED); driver_ = d; }
+        tell(from, TripStatus::DRIVER_ASSIGNED);
+    }
+    void complete(long long fare) {              // fare and COMPLETED are saved together, before anyone is told
+        TripStatus from;
+        { LockGuard g(mu_); from = change(TripStatus::COMPLETED); farePaise_ = fare; }
+        tell(from, TripStatus::COMPLETED);
+    }
+    TripStatus status() const { LockGuard g(mu_); return status_; }
+    Driver* driver() const { LockGuard g(mu_); return driver_; }
+    long long fare() const { LockGuard g(mu_); return farePaise_; }
+};
+
+// ---------- strategies ----------
+class DriverMatchingStrategy {                   // returns the candidates, best first
+public:
+    virtual ~DriverMatchingStrategy() {}
+    virtual vector&lt;Driver*&gt; rank(vector&lt;Driver*&gt; candidates, const Location&amp; pickup) const = 0;
+};
+
+class NearestDriverFirst : public DriverMatchingStrategy {
+public:
+    vector&lt;Driver*&gt; rank(vector&lt;Driver*&gt; c, const Location&amp; p) const override {
+        sort(c.begin(), c.end(), [&amp;p](Driver* a, Driver* b) {
+            double ka = a-&gt;location().km(p), kb = b-&gt;location().km(p);
+            if (ka != kb) return ka &lt; kb;
+            return a-&gt;id &lt; b-&gt;id;                // same distance: smaller id first
+        });
+        return c;
+    }
+};
+
+class BestRatedFirst : public DriverMatchingStrategy {
+public:
+    vector&lt;Driver*&gt; rank(vector&lt;Driver*&gt; c, const Location&amp; p) const override {
+        sort(c.begin(), c.end(), [&amp;p](Driver* a, Driver* b) {
+            if (a-&gt;rating != b-&gt;rating) return a-&gt;rating &gt; b-&gt;rating;   // higher rating first
+            return a-&gt;location().km(p) &lt; b-&gt;location().km(p);
+        });
+        return c;
+    }
+};
+
+class FareStrategy {                             // returns paise
+public:
+    virtual ~FareStrategy() {}
+    virtual long long fare(CabType cab, double km, long long minutes) const = 0;
+};
+
+class StandardFare : public FareStrategy {
+public:
+    long long fare(CabType c, double km, long long minutes) const override {
+        Price p = priceOf(c);
+        return p.base + llround(p.perKm * km) + p.perMin * minutes;
+    }
+};
+
+class SurgeFare : public FareStrategy {          // Decorator: wraps any other fare rule
+    shared_ptr&lt;FareStrategy&gt; inner_;
+    long long percent_;                          // 150 means 1.5 times
+public:
+    SurgeFare(shared_ptr&lt;FareStrategy&gt; inner, long long percent) : inner_(inner), percent_(percent) {}
+    long long fare(CabType c, double km, long long minutes) const override {
+        return inner_-&gt;fare(c, km, minutes) * percent_ / 100;
+    }
+};
+
+struct NoDriverAvailable : runtime_error {
+    explicit NoDriverAvailable(const string&amp; m) : runtime_error(m) {}
+};
+
+// ---------- service (the one front door) ----------
+class RideService {
+    mutable Mutex mu_;                           // guards every field below
+    map&lt;string, unique_ptr&lt;Rider&gt;&gt; riders_;
+    map&lt;string, unique_ptr&lt;Driver&gt;&gt; drivers_;
+    map&lt;string, unique_ptr&lt;Trip&gt;&gt; trips_;
+    set&lt;string&gt; busyRiders_;                     // riders with an active trip
+    int nextTrip_ = 1;
+    vector&lt;TripListener&gt; listeners_;
+    shared_ptr&lt;DriverMatchingStrategy&gt; matcher_;
+    shared_ptr&lt;FareStrategy&gt; fareRule_;
+    double radiusKm_;
+
+    void freeRider(const string&amp; id) { LockGuard g(mu_); busyRiders_.erase(id); }
+public:
+    RideService(shared_ptr&lt;DriverMatchingStrategy&gt; m, shared_ptr&lt;FareStrategy&gt; f, double radiusKm)
+        : matcher_(m), fareRule_(f), radiusKm_(radiusKm) {}
+    void addListener(TripListener l) { LockGuard g(mu_); listeners_.push_back(l); }
+    void setMatcher(shared_ptr&lt;DriverMatchingStrategy&gt; m) { LockGuard g(mu_); matcher_ = m; }
+    void setFareRule(shared_ptr&lt;FareStrategy&gt; f) { LockGuard g(mu_); fareRule_ = f; }
+
+    void addRider(const string&amp; id, const string&amp; name) {
+        LockGuard g(mu_);
+        riders_[id].reset(new Rider{id, name});
+    }
+    void addDriver(const string&amp; id, const string&amp; name, CabType cab, Location at, double rating) {
+        LockGuard g(mu_);
+        drivers_[id].reset(new Driver(id, name, cab, at, rating));
+    }
+    Driver&amp; driver(const string&amp; id) {
+        LockGuard g(mu_);
+        auto it = drivers_.find(id);
+        if (it == drivers_.end()) throw invalid_argument("unknown driver " + id);
+        return *it-&gt;second;
+    }
+
+    Trip&amp; requestRide(const string&amp; riderId, Location pickup, Location drop, CabType cab) {
+        const Rider* rider;
+        vector&lt;Driver*&gt; nearby;
+        shared_ptr&lt;DriverMatchingStrategy&gt; matcher;
+        vector&lt;TripListener&gt; listeners;
+        {
+            LockGuard g(mu_);
+            auto it = riders_.find(riderId);
+            if (it == riders_.end()) throw invalid_argument("unknown rider " + riderId);
+            if (!busyRiders_.insert(riderId).second) throw logic_error(riderId + " already has an active trip");
+            rider = it-&gt;second.get();
+            // 1. Look around. This list may be out of date a moment later; that is fine.
+            for (auto&amp; kv : drivers_) {
+                Driver* d = kv.second.get();
+                if (d-&gt;cab == cab &amp;&amp; d-&gt;status() == AVAILABLE &amp;&amp; d-&gt;location().km(pickup) &lt;= radiusKm_) nearby.push_back(d);
+            }
+            matcher = matcher_;
+            listeners = listeners_;
+        }                                        // ranking and claiming need no service lock
+        // 2. Rank, then 3. try to claim each driver in order. The claim decides, not the list.
+        for (Driver* d : matcher-&gt;rank(nearby, pickup)) {
+            if (!d-&gt;tryReserve()) continue;      // someone else got this driver: try the next
+            try {
+                string id;
+                { LockGuard g(mu_); id = "T" + to_string(nextTrip_++); }
+                unique_ptr&lt;Trip&gt; t(new Trip(id, rider, cab, pickup, drop, listeners));
+                t-&gt;assign(d);
+                Trip&amp; ref = *t;
+                { LockGuard g(mu_); trips_[id] = move(t); }
+                return ref;
+            } catch (...) {
+                d-&gt;release();                    // release on failure: never keep a driver stuck
+                freeRider(riderId);
+                throw;
+            }
+        }
+        freeRider(riderId);                      // the rider may try again
+        ostringstream msg;
+        msg &lt;&lt; "no " &lt;&lt; cabName(cab) &lt;&lt; " within " &lt;&lt; fixed &lt;&lt; setprecision(1) &lt;&lt; radiusKm_ &lt;&lt; " km of " &lt;&lt; pickup.str();
+        throw NoDriverAvailable(msg.str());
+    }
+
+    Trip&amp; trip(const string&amp; id) {
+        LockGuard g(mu_);
+        auto it = trips_.find(id);
+        if (it == trips_.end()) throw invalid_argument("unknown trip " + id);
+        return *it-&gt;second;
+    }
+    void startTrip(const string&amp; id) { trip(id).moveTo(TripStatus::IN_PROGRESS); }
+
+    long long endTrip(const string&amp; id, long long minutes) {
+        Trip&amp; t = trip(id);
+        shared_ptr&lt;FareStrategy&gt; rule;
+        { LockGuard g(mu_); rule = fareRule_; }
+        t.complete(rule-&gt;fare(t.cab, t.pickup.km(t.drop), minutes));   // fare first, then COMPLETED
+        Driver* d = t.driver();
+        d-&gt;moveTo(t.drop);                       // move the driver first ...
+        d-&gt;release();                            // ... then put the free sign up
+        freeRider(t.rider-&gt;id);
+        return t.fare();
+    }
+
+    void cancelTrip(const string&amp; id) {
+        Trip&amp; t = trip(id);
+        t.moveTo(TripStatus::CANCELLED);         // throws if the trip already started
+        if (t.driver() != nullptr) t.driver()-&gt;release();
+        freeRider(t.rider-&gt;id);
+    }
+};
+
+// ---------- demo + checks ----------
+int passed = 0;
+void check(bool ok, const string&amp; what) {
+    if (!ok) throw logic_error("FAILED: " + what);
+    passed++;
+}
+string rupees(long long p) {
+    ostringstream out;
+    out &lt;&lt; p / 100 &lt;&lt; '.' &lt;&lt; setw(2) &lt;&lt; setfill('0') &lt;&lt; p % 100;
+    return out.str();
+}
+
+int main() {
+    RideService svc(make_shared&lt;NearestDriverFirst&gt;(), make_shared&lt;StandardFare&gt;(), 5.0);
+    vector&lt;string&gt; events;
+    svc.addListener([&amp;events](Trip&amp; t, TripStatus from, TripStatus to) {
+        events.push_back(t.id + " " + tripStatusName(from) + " -&gt; " + tripStatusName(to));
+    });
+    vector&lt;long long&gt; receipts;                  // a "receipts" observer
+    svc.addListener([&amp;receipts](Trip&amp; t, TripStatus, TripStatus to) {
+        if (to == TripStatus::COMPLETED) receipts.push_back(t.fare());
+    });
+
+    svc.addDriver("d1", "Arun", CabType::MINI, {1, 1}, 4.6);
+    svc.addDriver("d2", "Bala", CabType::SEDAN, {2, 2}, 4.5);
+    svc.addDriver("d3", "Chen", CabType::SEDAN, {3, 3}, 4.9);
+    svc.addRider("r1", "R1");
+    svc.addRider("r2", "R2");
+    svc.addRider("r3", "R3");
+
+    Location home{0, 0}, office{6, 8};           // 10 km apart
+    Trip&amp; t1 = svc.requestRide("r1", home, office, CabType::SEDAN);
+    cout &lt;&lt; t1.id &lt;&lt; " assigned " &lt;&lt; t1.driver()-&gt;name &lt;&lt; " (nearest SEDAN)\n";
+    check(t1.driver()-&gt;id == "d2", "nearest sedan is d2");
+
+    Trip&amp; t2 = svc.requestRide("r2", home, office, CabType::SEDAN);
+    cout &lt;&lt; t2.id &lt;&lt; " assigned " &lt;&lt; t2.driver()-&gt;name &lt;&lt; " (Bala is busy)\n";
+    check(t2.driver()-&gt;id == "d3", "next sedan is d3");
+
+    try {
+        svc.requestRide("r3", home, office, CabType::SEDAN);
+        check(false, "no sedan left");
+    } catch (const NoDriverAvailable&amp; e) {
+        cout &lt;&lt; "r3: " &lt;&lt; e.what() &lt;&lt; "\n";
+    }
+    try {
+        svc.requestRide("r1", home, office, CabType::MINI);
+        check(false, "r1 already riding");
+    } catch (const logic_error&amp; e) {
+        cout &lt;&lt; "r1: " &lt;&lt; e.what() &lt;&lt; "\n";
+    }
+
+    svc.startTrip(t1.id);
+    long long fare = svc.endTrip(t1.id, 25);     // 10 km, 25 min: 60 + 140 + 37.50
+    cout &lt;&lt; t1.id &lt;&lt; " fare " &lt;&lt; rupees(fare) &lt;&lt; "\n";
+    check(fare == 23750, "sedan fare 237.50");
+    check(t1.driver()-&gt;status() == AVAILABLE, "driver free again");
+
+    svc.cancelTrip(t2.id);
+    cout &lt;&lt; t2.id &lt;&lt; " cancelled; " &lt;&lt; t2.driver()-&gt;name &lt;&lt; " is " &lt;&lt; driverStatusName(t2.driver()-&gt;status()) &lt;&lt; "\n";
+    try {
+        svc.startTrip(t2.id);
+        check(false, "cancelled trip cannot start");
+    } catch (const logic_error&amp; e) {
+        cout &lt;&lt; "rejected: " &lt;&lt; e.what() &lt;&lt; "\n";
+    }
+
+    svc.setFareRule(make_shared&lt;SurgeFare&gt;(make_shared&lt;StandardFare&gt;(), 150));   // swap the fare rule while running
+    svc.addDriver("d4", "Dev", CabType::SEDAN, {1, 0}, 4.2);                     // nearer than d3, lower rating
+    svc.setMatcher(make_shared&lt;BestRatedFirst&gt;());                               // swap the matching rule
+    Trip&amp; t3 = svc.requestRide("r3", home, office, CabType::SEDAN);
+    cout &lt;&lt; t3.id &lt;&lt; " assigned " &lt;&lt; t3.driver()-&gt;name &lt;&lt; " (best rated)\n";
+    check(t3.driver()-&gt;id == "d3", "best rated d3 (4.9) beats nearer d4 (4.2)");
+    svc.startTrip(t3.id);
+    long long surge = svc.endTrip(t3.id, 25);
+    cout &lt;&lt; t3.id &lt;&lt; " fare with 150% surge " &lt;&lt; rupees(surge) &lt;&lt; "\n";
+    check(surge == 35625, "surge fare 356.25");
+    cout &lt;&lt; "receipts observer saw fares:";
+    for (long long r : receipts) cout &lt;&lt; " " &lt;&lt; rupees(r);
+    cout &lt;&lt; "\n";
+    check(receipts.size() == 2 &amp;&amp; receipts[0] == 23750 &amp;&amp; receipts[1] == 35625, "a listener sees the final fare on COMPLETED");
+
+    // ---- release on failure: a step after the claim fails; the driver must not stay ON_TRIP ----
+    RideService flaky(make_shared&lt;NearestDriverFirst&gt;(), make_shared&lt;StandardFare&gt;(), 5.0);
+    flaky.addDriver("f1", "Faiz", CabType::MINI, {1, 1}, 4.0);
+    flaky.addRider("x1", "X1");
+    flaky.addListener([](Trip&amp;, TripStatus, TripStatus to) {
+        if (to == TripStatus::DRIVER_ASSIGNED) throw logic_error("listener down");
+    });
+    try {
+        flaky.requestRide("x1", home, office, CabType::MINI);
+        check(false, "listener failure is reported");
+    } catch (const logic_error&amp; e) {
+        cout &lt;&lt; "x1: " &lt;&lt; e.what() &lt;&lt; "; driver f1 is " &lt;&lt; driverStatusName(flaky.driver("f1").status()) &lt;&lt; "\n";
+    }
+    check(flaky.driver("f1").status() == AVAILABLE, "claimed driver released after a failure");
+
+    // ---- rush hour: 40 riders, 5 PREMIUM cabs, all at the same moment ----
+    RideService rush(make_shared&lt;NearestDriverFirst&gt;(), make_shared&lt;StandardFare&gt;(), 50.0);
+    for (int i = 1; i &lt;= 5; i++) rush.addDriver("p" + to_string(i), "P" + to_string(i), CabType::PREMIUM, {(double)i, 0}, 4.8);
+    for (int i = 1; i &lt;= 40; i++) rush.addRider("u" + to_string(i), "U" + to_string(i));
+    Mutex gotMu;
+    vector&lt;string&gt; got;
+    auto ask = [&amp;](int i) {                      // one rider taps "Book"
+        try {
+            string id = rush.requestRide("u" + to_string(i), home, office, CabType::PREMIUM).driver()-&gt;id;
+            LockGuard g(gotMu);
+            got.push_back(id);
+        } catch (const NoDriverAvailable&amp;) {
+            // no cab left for this rider: expected for 35 of them
+        }
+    };
+#ifdef HAVE_STD_MUTEX
+    atomic&lt;bool&gt; go(false);                      // the start gun: every thread waits for it
+    vector&lt;thread&gt; threads;
+    for (int i = 1; i &lt;= 40; i++) threads.emplace_back([&amp;, i] { while (!go.load()) this_thread::yield(); ask(i); });
+    go = true;                                   // go!
+    for (thread&amp; t : threads) t.join();          // wait for all 40
+#else
+    for (int i = 1; i &lt;= 40; i++) ask(i);        // no threads on MinGW 6.3: the riders ask in turn
+#endif
+    sort(got.begin(), got.end());
+    cout &lt;&lt; "rush hour: " &lt;&lt; got.size() &lt;&lt; " of 40 riders got a cab; drivers";
+    for (const string&amp; d : got) cout &lt;&lt; " " &lt;&lt; d;
+    cout &lt;&lt; "\n";
+    check(got.size() == 5, "exactly 5 trips");
+    check(set&lt;string&gt;(got.begin(), got.end()).size() == 5, "no driver booked twice");
+
+    cout &lt;&lt; "events:\n";
+    for (const string&amp; e : events) cout &lt;&lt; "  " &lt;&lt; e &lt;&lt; "\n";
+    cout &lt;&lt; "All " &lt;&lt; passed &lt;&lt; " checks passed\n";
+}</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li><code>requestRide</code> marks the rider busy, lists the free drivers of the right type within the radius, asks the matcher to sort them, and tries <code>tryReserve()</code> on each in turn. The first success wins.</li>
+    <li>If building the trip fails after a driver was claimed, the <code>catch</code> (Go: the <code>err != nil</code> branch) releases the driver. If no driver can be claimed, the rider is freed so they can try again.</li>
+    <li><code>Trip</code> changes its state only through <code>change()</code>, which checks <code>canMoveTo</code>. Listeners are called after the trip's lock is let go, so a slow listener never blocks other callers.</li>
+    <li><code>endTrip</code> prices first, then completes the trip, then moves the driver, then frees the driver and the rider, in that order.</li>
+    <li><code>main</code> walks through every case and counts 10 checks: nearest driver, next driver, no driver, a busy rider, the fare, a cancel, a rejected move, swapping both strategies at run time, the receipt listener, release on failure, and the 40-rider rush hour.</li>
+  </ul>
+  

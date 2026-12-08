@@ -1,0 +1,273 @@
+
+        <h2>Kafka, Kubernetes and Docker</h2>
+        <ul>
+          <li><b>Kafka keeps caches and read models fresh.</b> A CDC tool (Debezium) turns every saved row change into an event in a Kafka <a href="{{BASE}}interview/glossary#topic">topic</a> (a named stream of events). Several <a href="{{BASE}}interview/glossary#consumer-group">consumer groups</a> (independent teams of readers, each getting every event) can read the same topic: one deletes cache keys, one updates the Elasticsearch index, one builds the feed view. Kafka keeps the events for a while, so a new read model can be built by replaying from the start, and a lost cache delete can be replayed too. This is the same idea as Facebook's mcsqueal. Use the entity ID (for example the product ID) as the message key so all changes to one row stay in order. See <a href="{{BASE}}devops/kafka-09">Kafka Connect &amp; Streams</a> and <a href="{{BASE}}devops/kafka-02">Core Concepts</a>.</li>
+          <li><b>Kubernetes runs the read services.</b> Kubernetes is a system that runs and restarts your containers across many machines. Read services keep no data of their own, so the <a href="{{BASE}}interview/glossary#hpa">Horizontal Pod Autoscaler</a> (HPA: adds or removes copies based on CPU or request rate) can scale them freely (<a href="{{BASE}}devops/k8s-09">Scheduling &amp; Autoscaling</a>). Redis or Memcached run as <a href="{{BASE}}interview/glossary#statefulset">StatefulSets</a> (pods with stable names and their own disks), usually managed by an operator (a helper program that knows how to run one product; see <a href="{{BASE}}devops/k8s-10">StatefulSets &amp; Operators</a>). Careful: restarting all cache pods one after another empties every cache, which is a cold start. Restart one pod at a time with a pause, and use a <a href="{{BASE}}interview/glossary#pdb">PodDisruptionBudget</a> (a rule that limits how many pods may be down at once).</li>
+          <li><b>Docker for practice on your laptop.</b> <code>docker run -d -p 6379:6379 redis:7</code> starts a Redis server. Add a Postgres container and you can try cache-aside, TTL jitter and single-flight yourself (<a href="{{BASE}}devops/docker-07">Docker Compose</a>).</li>
+        </ul>
+
+        <h3>Cache-aside with single-flight, in code</h3>
+        <p>This small program puts three ideas from this page together: cache-aside, single-flight (one database fetch per key) and negative caching (cache "not found" too). To keep it runnable without a real server, the "cache" is a map in memory and the "database" is a map with two products that takes 100 ms to answer. Five readers ask for product 1 at the same moment.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.*;
+import java.util.concurrent.*;
+
+public class ProductReads {
+    static final String NONE = "__none__";                    // cached marker: "no such product"
+    static final Object lock = new Object();
+    static final Map&lt;String, String&gt; cache = new HashMap&lt;&gt;(); // fake Redis
+    static final Map&lt;String, Integer&gt; ttlOf = new HashMap&lt;&gt;();
+    static final Map&lt;String, CompletableFuture&lt;String&gt;&gt; inflight = new HashMap&lt;&gt;(); // one fetch per key
+    static final Map&lt;Integer, String&gt; db = Map.of(1, "Pen", 2, "Book");             // fake database
+    static int dbQueries = 0;
+    static final Random rand = new Random();
+
+    static String fetchFromDb(int id) throws InterruptedException {
+        Thread.sleep(100);                                     // the database is slow
+        synchronized (lock) { dbQueries++; }
+        return db.getOrDefault(id, NONE);
+    }
+
+    static String getProduct(int id) throws Exception {
+        String key = "product:" + id;
+        CompletableFuture&lt;String&gt; call;
+        boolean leader = false;
+        synchronized (lock) {
+            String hit = cache.get(key);
+            if (hit != null) return hit;                       // 1. cache hit
+            call = inflight.get(key);
+            if (call == null) {                                // 2. nobody is fetching: I lead
+                call = new CompletableFuture&lt;&gt;();
+                inflight.put(key, call);
+                leader = true;
+            }
+        }
+        if (!leader) return call.get();                        // 3. wait for the leader's answer
+
+        String val = fetchFromDb(id);                          // 4. only the leader asks the DB
+        synchronized (lock) {
+            int ttl = val.equals(NONE) ? 30 : 300 + rand.nextInt(61) - 30; // 270..330 s
+            cache.put(key, val);                               // 5. fill the cache
+            ttlOf.put(key, ttl);
+            inflight.remove(key);
+        }
+        call.complete(val);                                    // 6. wake every waiting reader
+        return val;
+    }
+
+    static String show(String v) { return v.equals(NONE) ? "not found" : v; }
+
+    public static void main(String[] args) throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(5);
+        List&lt;Future&lt;String&gt;&gt; answers = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; 5; i++) answers.add(pool.submit(() -&gt; getProduct(1)));
+        for (Future&lt;String&gt; a : answers) System.out.println("reader got: " + show(a.get()));
+        pool.shutdown();
+        int ttl = ttlOf.get("product:1");
+        System.out.println("DB queries after 5 readers: " + dbQueries);
+        System.out.println("TTL is between 270 and 330 s: " + (ttl &gt;= 270 &amp;&amp; ttl &lt;= 330));
+        System.out.println("product 99: " + show(getProduct(99)));
+        System.out.println("product 99 again: " + show(getProduct(99)));
+        System.out.println("DB queries now: " + dbQueries);
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"math/rand"
+	"sync"
+	"time"
+)
+
+const none = "__none__" // cached marker: "no such product"
+
+// call is one database fetch that other readers can wait on.
+type call struct {
+	wg  sync.WaitGroup
+	val string
+}
+
+var (
+	mu        sync.Mutex
+	cache     = map[string]string{} // fake Redis
+	ttlOf     = map[string]int{}
+	inflight  = map[string]*call{}                  // one fetch per key
+	db        = map[int]string{1: "Pen", 2: "Book"} // fake database
+	dbQueries = 0
+)
+
+func fetchFromDB(id int) string {
+	time.Sleep(100 * time.Millisecond) // the database is slow
+	mu.Lock()
+	dbQueries++
+	mu.Unlock()
+	if name, ok := db[id]; ok {
+		return name
+	}
+	return none
+}
+
+func getProduct(id int) string {
+	key := fmt.Sprintf("product:%d", id)
+	mu.Lock()
+	if v, ok := cache[key]; ok { // 1. cache hit
+		mu.Unlock()
+		return v
+	}
+	if c, ok := inflight[key]; ok { // 3. someone is fetching: wait for the answer
+		mu.Unlock()
+		c.wg.Wait()
+		return c.val
+	}
+	c := &amp;call{} // 2. nobody is fetching: I lead
+	c.wg.Add(1)
+	inflight[key] = c
+	mu.Unlock()
+
+	c.val = fetchFromDB(id) // 4. only the leader asks the DB
+	mu.Lock()
+	ttl := 30 // short TTL for "not found"
+	if c.val != none {
+		ttl = 300 + rand.Intn(61) - 30 // 270..330 s
+	}
+	cache[key] = c.val // 5. fill the cache
+	ttlOf[key] = ttl
+	delete(inflight, key)
+	mu.Unlock()
+	c.wg.Done() // 6. wake every waiting reader
+	return c.val
+}
+
+func show(v string) string {
+	if v == none {
+		return "not found"
+	}
+	return v
+}
+
+func main() {
+	var wg sync.WaitGroup
+	got := make([]string, 5)
+	for i := 0; i &lt; 5; i++ {
+		wg.Add(1)
+		go func(i int) { defer wg.Done(); got[i] = getProduct(1) }(i)
+	}
+	wg.Wait()
+	for _, v := range got {
+		fmt.Println("reader got:", show(v))
+	}
+	ttl := ttlOf["product:1"]
+	fmt.Println("DB queries after 5 readers:", dbQueries)
+	fmt.Println("TTL is between 270 and 330 s:", ttl &gt;= 270 &amp;&amp; ttl &lt;= 330)
+	fmt.Println("product 99:", show(getProduct(99)))
+	fmt.Println("product 99 again:", show(getProduct(99)))
+	fmt.Println("DB queries now:", dbQueries)
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Build on Linux / WSL: g++ -std=c++14 -pthread product_reads.cpp -o product_reads
+#include &lt;chrono&gt;
+#include &lt;condition_variable&gt;
+#include &lt;cstdlib&gt;
+#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;mutex&gt;
+#include &lt;string&gt;
+#include &lt;thread&gt;
+#include &lt;vector&gt;
+
+const std::string NONE = "__none__";  // cached marker: "no such product"
+
+struct Call {  // one database fetch that other readers can wait on
+    bool done = false;
+    std::string val;
+    std::condition_variable cv;
+};
+
+std::mutex mu;
+std::map&lt;std::string, std::string&gt; cache;  // fake Redis
+std::map&lt;std::string, int&gt; ttlOf;
+std::map&lt;std::string, std::shared_ptr&lt;Call&gt;&gt; inflight;  // one fetch per key
+std::map&lt;int, std::string&gt; db = {{1, "Pen"}, {2, "Book"}};  // fake database
+int dbQueries = 0;
+
+std::string fetchFromDb(int id) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));  // slow DB
+    std::lock_guard&lt;std::mutex&gt; g(mu);
+    dbQueries++;
+    auto it = db.find(id);
+    return it == db.end() ? NONE : it-&gt;second;
+}
+
+std::string getProduct(int id) {
+    std::string key = "product:" + std::to_string(id);
+    std::unique_lock&lt;std::mutex&gt; lk(mu);
+    auto hit = cache.find(key);
+    if (hit != cache.end()) return hit-&gt;second;  // 1. cache hit
+    auto it = inflight.find(key);
+    if (it != inflight.end()) {  // 3. someone is fetching: wait for the answer
+        std::shared_ptr&lt;Call&gt; c = it-&gt;second;
+        c-&gt;cv.wait(lk, [&amp;] { return c-&gt;done; });
+        return c-&gt;val;
+    }
+    auto c = std::make_shared&lt;Call&gt;();  // 2. nobody is fetching: I lead
+    inflight[key] = c;
+    lk.unlock();
+
+    std::string val = fetchFromDb(id);  // 4. only the leader asks the DB
+    lk.lock();
+    int ttl = (val == NONE) ? 30 : 300 + std::rand() % 61 - 30;  // 270..330 s
+    cache[key] = val;  // 5. fill the cache
+    ttlOf[key] = ttl;
+    inflight.erase(key);
+    c-&gt;val = val;
+    c-&gt;done = true;
+    lk.unlock();
+    c-&gt;cv.notify_all();  // 6. wake every waiting reader
+    return val;
+}
+
+std::string show(const std::string&amp; v) { return v == NONE ? "not found" : v; }
+
+int main() {
+    std::vector&lt;std::string&gt; got(5);
+    std::vector&lt;std::thread&gt; readers;
+    for (int i = 0; i &lt; 5; i++)
+        readers.emplace_back([&amp;got, i] { got[i] = getProduct(1); });
+    for (auto&amp; t : readers) t.join();
+    for (auto&amp; v : got) std::cout &lt;&lt; "reader got: " &lt;&lt; show(v) &lt;&lt; "\n";
+    int ttl = ttlOf["product:1"];
+    std::cout &lt;&lt; "DB queries after 5 readers: " &lt;&lt; dbQueries &lt;&lt; "\n";
+    std::cout &lt;&lt; "TTL is between 270 and 330 s: " &lt;&lt; (ttl &gt;= 270 &amp;&amp; ttl &lt;= 330 ? "true" : "false") &lt;&lt; "\n";
+    std::cout &lt;&lt; "product 99: " &lt;&lt; show(getProduct(99)) &lt;&lt; "\n";
+    std::cout &lt;&lt; "product 99 again: " &lt;&lt; show(getProduct(99)) &lt;&lt; "\n";
+    std::cout &lt;&lt; "DB queries now: " &lt;&lt; dbQueries &lt;&lt; "\n";
+}</code></pre>
+  </div>
+</div>
+        <p>What the important lines do:</p>
+        <ul>
+          <li><b>Step 1</b> checks the cache. A hit returns at once and the database is never asked.</li>
+          <li><b>Steps 2 and 3</b> are single-flight. The first reader to miss writes itself into <code>inflight</code> and becomes the leader. Later readers find that entry and wait for the leader's answer instead of asking the database.</li>
+          <li><b>Step 4</b>: only the leader calls the slow database, so five readers cause one query.</li>
+          <li><b>Step 5</b> fills the cache. A real product gets a TTL between 270 and 330 seconds (300 plus or minus random jitter), so keys loaded together do not expire together. "Not found" is cached too, with a short 30-second TTL, so bots asking for product 99 do not reach the database again.</li>
+          <li><b>Step 6</b> wakes all waiting readers with the same answer.</li>
+          <li>In production you would also put a timeout on the wait, so a stuck leader cannot block everyone. This single-flight works inside one server; across many servers, send each key to the same server (consistent hashing) or use a shared lease.</li>
+        </ul>
+        <p>Output (the same in all three languages):</p>
+<pre><code class="language-text">reader got: Pen
+reader got: Pen
+reader got: Pen
+reader got: Pen
+reader got: Pen
+DB queries after 5 readers: 1
+TTL is between 270 and 330 s: true
+product 99: not found
+product 99 again: not found
+DB queries now: 2</code></pre>
+      

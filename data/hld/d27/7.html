@@ -1,0 +1,198 @@
+
+        <h2>Deep dives: the hard parts</h2>
+        <div class="callout tip"><p><b>Stop here for SDE-1</b> (entry-level engineer): the three paths, the latency budget and "rules + model" are a strong SDE-1 answer. Deep dives 1 to 4 are expected at <b>SDE-2</b> (mid-level). Dives 5 and 6 make an answer memorable.</p></div>
+
+        <h3>1. Streaming velocity features and the freshness gap (must know)</h3>
+        <p><b>Everyday example:</b> a bank branch notices one customer has withdrawn cash 8 times today. That count is a velocity feature. A velocity feature counts or sums events for one <b>key</b> (here, one card) over a time window: "payments on card X in the last hour".</p>
+        <p>Flink computes it by <b>keying</b> the stream by card. That means all events of one card go to the same Flink worker, the same way a Kafka message with a given key always goes to the same <a href="{{BASE}}interview/glossary#partition">partition</a> (one slice of a Kafka topic). That worker keeps a window per card in its <b>state</b> (the data it remembers between events).</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 260" role="img" aria-label="A one-hour window sliding over one card's payments, with a burst of card-testing payments">
+            <line x1="40" y1="150" x2="770" y2="150" stroke="var(--svg-muted)" stroke-width="2"/>
+            <text class="label small" x="760" y="174">time</text>
+            <circle cx="90" cy="150" r="8" fill="var(--db)"/>
+            <circle cx="210" cy="150" r="8" fill="var(--db)"/>
+            <circle cx="330" cy="150" r="8" fill="var(--db)"/>
+            <circle cx="560" cy="150" r="8" fill="var(--bad)"/>
+            <circle cx="578" cy="150" r="8" fill="var(--bad)"/>
+            <circle cx="596" cy="150" r="8" fill="var(--bad)"/>
+            <circle cx="614" cy="150" r="8" fill="var(--bad)"/>
+            <circle cx="632" cy="150" r="8" fill="var(--bad)"/>
+            <circle cx="650" cy="150" r="8" fill="var(--bad)"/>
+            <text class="label small" x="605" y="128">card testing: many tiny payments</text>
+            <rect x="420" y="60" width="300" height="40" fill="none" stroke="var(--kafka)" stroke-width="3" rx="6">
+              <animate attributeName="x" values="60;420;60" dur="8s" repeatCount="indefinite"/>
+            </rect>
+            <text class="label small" x="400" y="48">1-hour window moves with time</text>
+            <rect class="box cache" x="60" y="195" width="300" height="50"/>
+            <text class="label small" x="210" y="225">Flink counts per card, then saves</text>
+            <rect class="box hot" x="420" y="195" width="350" height="50"/>
+            <text class="label small" x="595" y="215">Flink is a few seconds late;</text>
+            <text class="label small" x="595" y="235">the 60 s counter sees the burst now</text>
+          </svg>
+          <figcaption>Normal payments are spread out, a card-testing attack (red) fires many in seconds, and the scorer's own 60-second counter catches it before Flink's result arrives.</figcaption>
+        </figure>
+        <ul>
+          <li><b><a href="{{BASE}}interview/glossary#event-time">Event time</a> vs processing time:</b> windows use the time the payment happened (event time), not the time our server saw it (processing time). Phones and retries can deliver events out of order. A <b><a href="{{BASE}}interview/glossary#watermark">watermark</a></b> is Flink's guess that "all events up to time T have arrived", so it can close a window. A slightly late event can still update it.</li>
+          <li><b>The freshness gap:</b> the scorer writes to Kafka; Flink reads, counts and writes back. That round trip takes seconds. A fraudster's 10th payment in 5 seconds may be scored before Flink has seen the 1st. <b>Fix:</b> the scorer updates a short counter itself, during the request (a Redis sorted set, or a counter per time bucket). Flink owns the longer windows.</li>
+          <li><b><a href="{{BASE}}interview/glossary#hot-partition">Hot keys</a>:</b> one huge shop sends a big share of all events, so the one Flink worker that owns its key gets overloaded. <b>Fix:</b> add up locally first and merge later, or split the key into sub-keys (<code>merchant#0</code> to <code>merchant#15</code>) and add the 16 results.</li>
+        </ul>
+        <p>Here is the 1-hour window in <b>Flink SQL</b> (Flink jobs written as SQL queries). It is a <b>hop window</b> (also called a sliding window): 1 hour long, moving forward every 10 seconds.</p>
+<pre><code class="language-sql">CREATE TABLE payments (
+  payment_id   STRING,
+  card_fp      STRING,
+  amount_minor BIGINT,
+  event_time   TIMESTAMP(3),
+  WATERMARK FOR event_time AS event_time - INTERVAL '5' SECOND   -- accept events up to 5 s out of order
+) WITH (
+  'connector' = 'kafka',
+  'topic' = 'payments',
+  'properties.bootstrap.servers' = 'kafka:9092',
+  'properties.group.id' = 'fraud-features',
+  'scan.startup.mode' = 'latest-offset',
+  'format' = 'json'
+);
+
+SELECT card_fp, window_end,
+       COUNT(*)          AS txn_count_1h,
+       SUM(amount_minor) AS amount_sum_1h
+FROM TABLE(
+  HOP(TABLE payments, DESCRIPTOR(event_time), INTERVAL '10' SECOND, INTERVAL '1' HOUR))
+GROUP BY card_fp, window_start, window_end;</code></pre>
+        <ul>
+          <li><code>CREATE TABLE</code> describes the Kafka topic as a table: the columns and where to read from.</li>
+          <li><code>WATERMARK ... - INTERVAL '5' SECOND</code>: wait 5 seconds for out-of-order events before closing a window.</li>
+          <li><code>HOP(..., 10 SECOND, 1 HOUR)</code>: a 1-hour window that starts a new copy every 10 seconds.</li>
+          <li><code>GROUP BY card_fp</code>: one count and one sum per card per window.</li>
+        </ul>
+        <p><b>What this query costs, step by step.</b> One hour is 3,600 s. A new window starts every 10 s. So each payment belongs to 3,600 / 10 = <b>360 overlapping windows</b>. Flink is smart about memory: it stores 10-second slices and adds them up, so it does not copy each payment 360 times. But the <i>output</i> is one new row per active card every 10 seconds, for an hour after that card's last payment. That is up to 360 rows per card. Every row is a write to the feature store. At 10,000 payments a second, this <b><a href="{{BASE}}interview/glossary#fan-out">fan-out</a></b> (one input causing many outputs) of writes is the real bottleneck. Fixes: group and <a href="{{BASE}}interview/glossary#upsert">upsert</a> the writes (upsert: "set key K to this value", safe to repeat), or use a per-card counter with 1-minute buckets. Saying this without being asked is a strong SDE-2 signal.</p>
+        <p>And the short 60-second counter on the request path. It uses a Redis sorted set, where each item's number is its time in milliseconds:</p>
+<pre class="terminal"><code>$ redis-cli ZADD win:card:fp_4111x 1795442711204 pay_8812     # add: time of pay_8812 (2026-11-23T14:05:11.204Z)
+(integer) 1
+$ redis-cli ZREMRANGEBYSCORE win:card:fp_4111x 0 1795442651204   # drop: anything before (that time - 60,000 ms)
+(integer) 2
+$ redis-cli ZCARD win:card:fp_4111x                               # count what is left
+(integer) 5
+$ redis-cli EXPIRE win:card:fp_4111x 120                          # forget idle cards after 120 s
+(integer) 1</code></pre>
+        <ul>
+          <li><code>ZADD</code> adds this payment with its time.</li>
+          <li><code>ZREMRANGEBYSCORE</code> removes items older than 60 seconds (2 old ones were removed).</li>
+          <li><code>ZCARD</code> counts what is left: 5 payments in the last minute.</li>
+          <li><code>EXPIRE</code> sets a <a href="{{BASE}}interview/glossary#ttl">TTL</a> (time to live: Redis deletes the key after 120 s of no updates), so idle cards cost no memory.</li>
+          <li>In production, send all four as one batch (a pipeline, or a small <b>Lua script</b> that Redis runs in one step), so it costs one network round trip.</li>
+        </ul>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>Think of a bank with many counters. Each customer always goes to the counter for their account number range. So one clerk keeps one customer's slip of today's withdrawals, and no two clerks fight over it. That is keying by card. A head office also gets everyone's slips and builds a full weekly report, but those arrive a few minutes late. So each clerk also watches with her own eyes: "this person came to me three times in two minutes". That is the short counter the scorer keeps itself. One difference: if the bank changes which clerk serves which accounts, the slips must be moved too. In Flink, changing the key or the number of partitions moves state, and the job has to be restarted from a <b>savepoint</b> (a saved copy of all its state).</p>
+        </div>
+
+        <div class="eli5"><h4>Just enough ML (no magic)</h4>
+          <p>A <b>model</b> is just a function: a list of features goes in, a fraud probability comes out. It is <b>learned</b> from labelled history (past payments marked "fraud" or "fine"), not written by hand.</p>
+          <ul>
+            <li><b>Gradient-boosted trees (GBDT)</b>: many small if-then trees ("amount over 5,000 and card younger than 1 day?"). Each new tree fixes the mistakes of the ones before. Their scores are added up, like a committee voting. <b>XGBoost</b> is a popular library for this.</li>
+            <li><b>DNN</b> (deep neural network): a bigger function of the same kind, harder to explain.</li>
+            <li><b>Calibration</b>: adjusting outputs so a score of 0.8 really means "8 out of 10 payments with this score were fraud".</li>
+            <li><b>Drift</b>: fraudsters change behaviour, so the learned function slowly gets worse on new traffic.</li>
+            <li><b>Champion / challenger</b>: the live model (champion) keeps deciding; a new model (challenger) scores the same traffic in shadow, and replaces it only if it does better.</li>
+            <li><b>Down-sampling</b>: keeping only some of the many "fine" examples in training, because fraud is so rare.</li>
+            <li><b>Precision-recall curve</b>: a chart of precision against recall (deep dive 3) for every possible threshold. The area under it is one number that sums up the model; higher is better.</li>
+          </ul>
+        </div>
+        <div class="bridge"><h4>In real life</h4><p>A new shop assistant learns which customers might shoplift. Nobody writes her a rule book. She watches what happened in the past few months and picks up patterns: "big coat in summer, walks straight to the electronics". That is a learned model. A rule book would do exactly what it says forever. Her instinct is only as good as what she has seen. When thieves change their tricks, her instinct quietly gets worse, until someone shows her the new cases. That is drift, and the fix is retraining.</p></div>
+
+        <h3>2. Training-serving skew and point-in-time correctness (must know)</h3>
+        <p><b>Everyday example:</b> a student practises with a calculator that rounds to 2 decimals. In the exam the calculator rounds to 0 decimals. Her answers are all slightly off, even though she "knows" the method. That is <b>training-serving skew</b>: the model sees different feature values in training than in production, so it does worse live than in tests. Two classic causes:</p>
+        <ul>
+          <li><b>Two implementations:</b> data scientists compute "txn_count_1h" in a Spark notebook, engineers compute it in Flink, and the details differ: is the window end included? Which time zone? Do declined payments count? <b>Fix:</b> define each feature once, in a <b>feature store</b> such as Feast or shared feature code. Log the exact feature values the scorer used, and train on those logs.</li>
+          <li><b>Leakage from the future:</b> when you build training data, a careless join takes <i>today's</i> value of "card's chargeback count". That includes the chargeback of the very payment you are labelling. The model learns to cheat. <b>Fix:</b> a <b>point-in-time join</b>: for each payment at time t, use only feature values that existed at time t.</li>
+        </ul>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 230" role="img" aria-label="Timeline: payment at time t, a feature value before t is allowed, a feature value after t is forbidden, and the label arrives weeks later">
+            <line x1="40" y1="120" x2="770" y2="120" stroke="var(--svg-muted)" stroke-width="2"/>
+            <rect class="box db" x="80" y="60" width="140" height="40"/>
+            <text class="label small" x="150" y="85">value 1 hour before</text>
+            <path class="arrow ok" d="M150 100 L150 116"/>
+            <rect class="box client" x="300" y="135" width="140" height="44"/>
+            <text class="label" x="370" y="162">payment at t</text>
+            <line x1="370" y1="40" x2="370" y2="200" stroke="var(--kafka)" stroke-width="3" stroke-dasharray="6 4"/>
+            <text class="label small" x="370" y="34">cut-off: nothing after t</text>
+            <rect class="box fail" x="470" y="60" width="150" height="40"/>
+            <text class="label small" x="545" y="85">value 3 days after</text>
+            <path class="arrow bad" d="M545 100 L545 116"/>
+            <rect class="box cache" x="630" y="135" width="140" height="44"/>
+            <text class="label small" x="700" y="155">label: chargeback</text>
+            <text class="label small" x="700" y="172">about 3 weeks later</text>
+            <text class="label small ok" x="150" y="215">allowed in training</text>
+            <text class="label small bad" x="545" y="215">leaks the future: forbidden</text>
+          </svg>
+          <figcaption>A training row for a payment at time t may use only feature values known at t, while its label is attached weeks later.</figcaption>
+        </figure>
+
+        <h3>3. Labels: late, rare and biased (must know at SDE-2)</h3>
+        <p><b>Everyday example:</b> a teacher marks exam papers three weeks after the exam. Until then, she cannot tell a student how they did. Fraud labels are like that.</p>
+        <ul>
+          <li><b>Late:</b> chargebacks can take weeks. So the newest weeks of data have incomplete labels. Train on data old enough to be mostly labelled. For recent data, use faster signals: manual review results and customer "I did not do this" reports.</li>
+          <li><b>Rare:</b> with 1 fraud per 1,000, use measures that ignore the easy majority. <b>Precision</b>: of the payments we flagged, how many were really fraud? <b>Recall</b>: of all the fraud, how much did we catch? In training, down-sample good payments or give fraud cases more weight.</li>
+          <li><b>Pick thresholds by money, not accuracy:</b> a <b>false positive</b> (an honest payment flagged) costs a lost sale and an angry customer. A <b>false negative</b> (fraud let through) costs the stolen amount plus a chargeback fee. Different shops and amounts deserve different thresholds. CHALLENGE is the cheap middle option.</li>
+          <li><b>Selection bias (the subtle one):</b> payments you block never get a label, because they never happened. Over time the model learns only from what it let through. <b>Fix:</b> send a tiny random share of would-be-blocked, low-amount payments to CHALLENGE instead, to keep learning. Test new models in shadow on all traffic.</li>
+        </ul>
+        <div class="callout interview"><p>Worked example to say out loud (illustrative numbers):</p>
+          <ol>
+            <li>Out of 1,000,000 payments, 1,000,000 / 1,000 = <b>1,000 are fraud</b>.</li>
+            <li>My model flags 2,000 payments. 800 of them are really fraud.</li>
+            <li>Precision = 800 / 2,000 = <b>40%</b>. Recall = 800 / 1,000 = <b>80%</b>.</li>
+            <li>Good customers flagged = 2,000 - 800 = <b>1,200</b>, to stop 800 frauds.</li>
+          </ol>
+          <p>"Whether that is good depends on the average fraud loss compared with the value of a good sale. So I set the threshold by money, and use CHALLENGE instead of BLOCK in the grey zone."</p></div>
+
+        <h3>4. Fail-open vs fail-closed, and degraded modes (must know)</h3>
+        <p><b>Everyday example:</b> the card machine at a small shop stops working. The shop can close until it is fixed (safe, but no sales), or accept cash and small amounts only (sales continue, with limits). Our scorer faces the same choice.</p>
+        <ul>
+          <li><b>Fail-closed</b> (block when the scorer is down): safe from fraud, but every payment fails. During a sale that is a full business outage.</li>
+          <li><b>Fail-open</b> (allow when the scorer is down): payments keep flowing, but fraudsters who notice can use the gap.</li>
+          <li><b>Best answer: fail-open with guard rails.</b> The payment service keeps a small local backup policy, refreshed every few minutes: the block-list, a limit on the amount for new cards or new devices, and CHALLENGE above a set amount. Alert at once, and track how many payments went through the backup.</li>
+          <li><b>Partial failures:</b> if only the feature store is slow, score with the features you have (train models to handle missing values) and mark the decision "degraded". If only the model server is down, rules alone decide. Each dependency gets its own timeout inside the 100 ms, and a <a href="{{BASE}}interview/glossary#circuit-breaker">circuit breaker</a> (after repeated failures, stop calling a broken service for a while and use the backup at once).</li>
+        </ul>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>When the security scanner at a building entrance breaks, the guards do not lock everyone out. They switch to a simpler check: show your ID card, open your bag, no large boxes. People still get in, but with limits. That is fail-open with guard rails. One difference: a broken scanner rarely draws attackers. A fraud scorer that fails open lets through real money, and attackers may try to <i>cause</i> the outage on purpose. So the backup must keep amount limits and velocity limits, fail-open must have a time limit, and it must raise loud alerts.</p>
+        </div>
+
+        <h3>5. Rules that change in minutes: dynamic rules and shadow mode (should know)</h3>
+        <p><b>Everyday example:</b> a shop hears that fake Rs 500 notes with serial "9AB..." are going around. The manager does not retrain staff for a month. She sticks a note on every till: "check notes starting 9AB". Rules are those sticky notes.</p>
+        <ul>
+          <li>Rules are <b>data, not code</b>: stored with versions in a database and pushed to scorers. Scorers either poll every few seconds, or read a <b>compacted</b> Kafka topic <code>fraud.rules</code> (Kafka keeps only the latest message per key, so the latest value per <code>rule_id</code> is the current version).</li>
+          <li>In Flink, rules that need streaming state use <b>broadcast state</b>: the rules stream is copied to every worker, and each worker applies the current rules to its own events. The Apache Flink blog's fraud detection case study shows exactly this, including choosing the grouping key per rule while the job runs.</li>
+          <li><b>Shadow mode</b> for every new rule and model: run it on live traffic, log what it <em>would</em> have done, compare it with the current one, then switch it on. A bad rule ("block amount &gt; 100" with a missing zero) can block a whole country in seconds.</li>
+          <li><b>Champion / challenger</b>: send a small percentage of traffic to the new model's decision, with automatic <b>rollback</b> (going back to the old version) if the block rate or complaint rate jumps.</li>
+        </ul>
+
+        <h3>6. Fraud rings: graph features (good to know)</h3>
+        <p><b>Everyday example:</b> four "different" people book hotel rooms, but they all give the same phone number. Alone, each booking looks normal. Together, they are suspicious. A <b>fraud ring</b> is a group of fake or stolen accounts run by the same people.</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 250" role="img" aria-label="Four accounts linked through one shared device and one shared card, forming a fraud ring">
+            <circle cx="120" cy="70" r="28" fill="var(--client)" opacity="0.85"/><text class="label white" x="120" y="75">acct 1</text>
+            <circle cx="120" cy="190" r="28" fill="var(--client)" opacity="0.85"/><text class="label white" x="120" y="195">acct 2</text>
+            <circle cx="300" cy="130" r="30" fill="var(--bad)" opacity="0.9"/><text class="label white" x="300" y="135">phone</text>
+            <circle cx="470" cy="60" r="28" fill="var(--client)" opacity="0.85"/><text class="label white" x="470" y="65">acct 3</text>
+            <circle cx="470" cy="200" r="28" fill="var(--client)" opacity="0.85"/><text class="label white" x="470" y="205">acct 4</text>
+            <circle cx="640" cy="130" r="30" fill="var(--queue)" opacity="0.9"/><text class="label white" x="640" y="135">card</text>
+            <line x1="148" y1="80" x2="272" y2="122" stroke="var(--svg-muted)" stroke-width="2"/>
+            <line x1="148" y1="180" x2="272" y2="138" stroke="var(--svg-muted)" stroke-width="2"/>
+            <line x1="330" y1="125" x2="442" y2="70" stroke="var(--svg-muted)" stroke-width="2"/>
+            <line x1="330" y1="135" x2="442" y2="190" stroke="var(--svg-muted)" stroke-width="2"/>
+            <line x1="498" y1="70" x2="612" y2="122" stroke="var(--svg-muted)" stroke-width="2"/>
+            <line x1="498" y1="190" x2="612" y2="138" stroke="var(--svg-muted)" stroke-width="2"/>
+            <circle class="packet bad" r="5"><animateMotion dur="3s" repeatCount="indefinite" path="M120 70 L300 130 L470 60 L640 130 L470 200 L300 130 L120 190"/></circle>
+            <text class="label small" x="720" y="40">one chargeback here</text>
+            <text class="label small" x="720" y="60">raises the risk of</text>
+            <text class="label small" x="720" y="80">every linked account</text>
+          </svg>
+          <figcaption>Four accounts share one phone and one card, so one fraud anywhere in the group raises the risk of all of them.</figcaption>
+        </figure>
+        <ul>
+          <li>Build a <b>graph</b> (dots joined by lines) from shared details: device, card fingerprint, phone, email, address, IP range.</li>
+          <li>Graph features are usually computed by background jobs every few minutes or hours. Examples: "accounts within 2 <b>hops</b> (2 links away) of a known fraudster", "cards per device", and <b>connected components</b> (groups of dots that are all linked to each other). They are written to the feature store like any other feature. Graph searches during the request are too slow; compute them ahead of time.</li>
+          <li>Beware <b>super-nodes</b>: a public Wi-Fi IP or a shared office laptop links thousands of innocent users. Cap the number of links counted, or ignore known shared details.</li>
+        </ul>
+      

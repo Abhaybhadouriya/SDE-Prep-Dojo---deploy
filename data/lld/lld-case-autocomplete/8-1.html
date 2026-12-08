@@ -1,0 +1,1587 @@
+<h3>The code in three languages</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+
+// =====================================================================
+// Part 1: autocomplete - a trie, a top-k list cached on every node,
+// and a ranking rule you can swap (the Strategy pattern)
+// =====================================================================
+
+/** One stored phrase. Changed only while the engine holds its write lock. */
+final class Entry {
+    final String text;
+    long count;          // how many times it was searched
+    long lastUsed;       // a counter (logical clock), not wall time, so tests always give the same result
+    Entry(String text) { this.text = text; }
+}
+
+/** What callers get back: a read-only copy. */
+record Suggestion(String text, long count) {
+    @Override public String toString() { return text + "(" + count + ")"; }
+}
+
+/** Strategy: puts entries in order, best first. A score may only go UP when a phrase is recorded. */
+interface RankingStrategy extends Comparator&lt;Entry&gt; {
+    String name();
+}
+
+final class ByFrequency implements RankingStrategy {
+    public String name() { return "frequency"; }
+    public int compare(Entry a, Entry b) {
+        if (a.count != b.count) return Long.compare(b.count, a.count);   // bigger count first
+        return a.text.compareTo(b.text);                                 // tie: alphabetical
+    }
+}
+
+final class ByRecency implements RankingStrategy {
+    public String name() { return "recency"; }
+    public int compare(Entry a, Entry b) {
+        if (a.lastUsed != b.lastUsed) return Long.compare(b.lastUsed, a.lastUsed);   // newest first
+        return a.text.compareTo(b.text);
+    }
+}
+
+final class TrieNode {
+    final TreeMap&lt;Character, TrieNode&gt; children = new TreeMap&lt;&gt;();
+    Entry entry;                 // not null when a phrase ends here
+    List&lt;Entry&gt; topK;            // cached best k phrases below this node (cache mode only)
+}
+
+final class AutocompleteEngine {
+    private final TrieNode root = new TrieNode();
+    private final RankingStrategy rank;
+    private final int k;
+    private final boolean cacheTopK;
+    private final ReadWriteLock rw = new ReentrantReadWriteLock();
+    private long clock = 0;
+
+    AutocompleteEngine(RankingStrategy rank, int k, boolean cacheTopK) {
+        if (k &lt; 1) throw new IllegalArgumentException("k must be &gt;= 1");
+        this.rank = rank; this.k = k; this.cacheTopK = cacheTopK;
+    }
+
+    /** Lower case, one space between words. A phrase is also trimmed at the end. */
+    static String normalize(String s, boolean trimEnd) {
+        if (s == null) return "";
+        String t = s.toLowerCase(Locale.ROOT).replaceAll("\\s+", " ").replaceAll("^ ", "");
+        return trimEnd ? t.trim() : t;
+    }
+
+    void record(String phrase) { record(phrase, 1); }
+
+    void record(String phrase, long times) {
+        String p = normalize(phrase, true);
+        if (p.isEmpty()) throw new IllegalArgumentException("empty phrase");
+        if (times &lt; 1) throw new IllegalArgumentException("times must be &gt;= 1");
+        rw.writeLock().lock();
+        try {
+            List&lt;TrieNode&gt; path = new ArrayList&lt;&gt;();      // every node from the root to the last letter
+            TrieNode n = root;
+            path.add(n);
+            for (char c : p.toCharArray()) {
+                n = n.children.computeIfAbsent(c, x -&gt; new TrieNode());
+                path.add(n);
+            }
+            if (n.entry == null) n.entry = new Entry(p);
+            n.entry.count += times;
+            n.entry.lastUsed = ++clock;
+            if (cacheTopK) for (TrieNode node : path) offer(node, n.entry);
+        } finally {
+            rw.writeLock().unlock();
+        }
+    }
+
+    // Only this entry's score changed, and it only went up. So "take it out, put it back,
+    // sort, keep the first k" keeps every cached list on the path correct.
+    private void offer(TrieNode node, Entry e) {
+        if (node.topK == null) node.topK = new ArrayList&lt;&gt;();
+        node.topK.remove(e);
+        node.topK.add(e);
+        node.topK.sort(rank);
+        if (node.topK.size() &gt; k) node.topK.remove(k);
+    }
+
+    /** Removing makes a score go DOWN, so the lists on the path are rebuilt from the children, bottom up. */
+    boolean remove(String phrase) {
+        String p = normalize(phrase, true);
+        rw.writeLock().lock();
+        try {
+            List&lt;TrieNode&gt; path = new ArrayList&lt;&gt;();
+            TrieNode n = root;
+            path.add(n);
+            for (char c : p.toCharArray()) {
+                n = n.children.get(c);
+                if (n == null) return false;
+                path.add(n);
+            }
+            if (n.entry == null) return false;
+            n.entry = null;
+            for (int i = path.size() - 1; i &gt;= 1; i--) {          // cut off empty leaf nodes
+                TrieNode child = path.get(i);
+                if (child.entry == null &amp;&amp; child.children.isEmpty()) path.get(i - 1).children.remove(p.charAt(i - 1));
+                else break;
+            }
+            if (cacheTopK) for (int i = path.size() - 1; i &gt;= 0; i--) rebuild(path.get(i));
+            return true;
+        } finally {
+            rw.writeLock().unlock();
+        }
+    }
+
+    private void rebuild(TrieNode node) {
+        List&lt;Entry&gt; all = new ArrayList&lt;&gt;();
+        if (node.entry != null) all.add(node.entry);
+        for (TrieNode ch : node.children.values()) if (ch.topK != null) all.addAll(ch.topK);
+        all.sort(rank);
+        node.topK = new ArrayList&lt;&gt;(all.subList(0, Math.min(k, all.size())));
+    }
+
+    List&lt;Suggestion&gt; suggest(String prefix) {
+        String p = normalize(prefix, false);
+        rw.readLock().lock();
+        try {
+            TrieNode n = root;
+            for (char c : p.toCharArray()) {
+                n = n.children.get(c);
+                if (n == null) return List.of();               // nobody typed this prefix
+            }
+            List&lt;Entry&gt; best;
+            if (!cacheTopK) best = topKByScan(n);
+            else if (n.topK == null) best = List.of();
+            else best = n.topK;
+            List&lt;Suggestion&gt; out = new ArrayList&lt;&gt;();
+            for (Entry e : best) out.add(new Suggestion(e.text, e.count));   // copies, not the live entries
+            return out;
+        } finally {
+            rw.readLock().unlock();
+        }
+    }
+
+    /** No cache: visit the whole subtree and keep the best k in a heap whose top is the worst one kept. */
+    private List&lt;Entry&gt; topKByScan(TrieNode start) {
+        PriorityQueue&lt;Entry&gt; heap = new PriorityQueue&lt;&gt;(rank.reversed());
+        Deque&lt;TrieNode&gt; stack = new ArrayDeque&lt;&gt;();
+        stack.push(start);
+        while (!stack.isEmpty()) {
+            TrieNode n = stack.pop();
+            if (n.entry != null) {
+                heap.offer(n.entry);
+                if (heap.size() &gt; k) heap.poll();
+            }
+            for (TrieNode ch : n.children.values()) stack.push(ch);
+        }
+        List&lt;Entry&gt; out = new ArrayList&lt;&gt;(heap);
+        out.sort(rank);
+        return out;
+    }
+
+    TypingSession session() { return new TypingSession(this); }
+    String describe() { return rank.name() + ", k=" + k + (cacheTopK ? ", cached top-k" : ", scan"); }
+}
+
+/** LeetCode 642 style: letters arrive one by one; '#' ends the sentence and records it. */
+final class TypingSession {
+    private final AutocompleteEngine engine;
+    private final StringBuilder typed = new StringBuilder();
+    TypingSession(AutocompleteEngine engine) { this.engine = engine; }
+
+    List&lt;Suggestion&gt; type(char c) {
+        if (c == '#') {
+            engine.record(typed.toString());
+            typed.setLength(0);
+            return List.of();
+        }
+        typed.append(c);
+        return engine.suggest(typed.toString());
+    }
+}
+
+// =====================================================================
+// Part 2: wildcard router (Atlassian "middleware router") and wildcard get
+// =====================================================================
+
+final class RouteMatch&lt;V&gt; {
+    final V value;
+    final String pattern;
+    final Map&lt;String, String&gt; params;
+    RouteMatch(V value, String pattern, Map&lt;String, String&gt; params) { this.value = value; this.pattern = pattern; this.params = params; }
+    @Override public String toString() { return value + " via " + pattern + (params.isEmpty() ? "" : " " + params); }
+}
+
+/**
+ * A trie with one path segment per node.
+ *   put("/users/:id", v)   literal, ":name" (one segment, saved), "*" (one segment), "**" (the rest, last only)
+ *   match("/users/42")     a real path against the stored patterns; literal beats :param beats * beats **
+ *   findAll("/team/*\/lead") a query with "*" against stored plain keys (the key-value follow-up)
+ */
+final class PathTrie&lt;V&gt; {
+    private static final class Node&lt;V&gt; {
+        final TreeMap&lt;String, Node&lt;V&gt;&gt; literal = new TreeMap&lt;&gt;();
+        Node&lt;V&gt; param; String paramName;
+        Node&lt;V&gt; star, globstar;
+        V value; String pattern;
+    }
+
+    private final Node&lt;V&gt; root = new Node&lt;&gt;();
+    private final ReadWriteLock rw = new ReentrantReadWriteLock();
+
+    static List&lt;String&gt; segments(String path) {
+        if (path == null || !path.startsWith("/")) throw new IllegalArgumentException("path must start with /: " + path);
+        List&lt;String&gt; out = new ArrayList&lt;&gt;();
+        for (String s : path.split("/")) if (!s.isEmpty()) out.add(s);    // "/a//b/" is the same as "/a/b"
+        return out;
+    }
+
+    void put(String pattern, V value) {
+        List&lt;String&gt; segs = segments(pattern);
+        String norm = "/" + String.join("/", segs);
+        rw.writeLock().lock();
+        try {
+            Node&lt;V&gt; n = root;
+            for (int i = 0; i &lt; segs.size(); i++) {
+                String s = segs.get(i);
+                if (s.equals("**")) {
+                    if (i != segs.size() - 1) throw new IllegalArgumentException("** must be the last segment: " + pattern);
+                    if (n.globstar == null) n.globstar = new Node&lt;&gt;();
+                    n = n.globstar;
+                } else if (s.equals("*")) {
+                    if (n.star == null) n.star = new Node&lt;&gt;();
+                    n = n.star;
+                } else if (s.startsWith(":")) {
+                    String name = s.substring(1);
+                    if (name.isEmpty()) throw new IllegalArgumentException("empty parameter name: " + pattern);
+                    if (n.param == null) { n.param = new Node&lt;&gt;(); n.paramName = name; }
+                    else if (!n.paramName.equals(name))
+                        throw new IllegalArgumentException("conflict: :" + name + " vs :" + n.paramName + " in " + pattern);
+                    n = n.param;
+                } else {
+                    n = n.literal.computeIfAbsent(s, x -&gt; new Node&lt;&gt;());
+                }
+            }
+            if (n.value != null) throw new IllegalArgumentException("duplicate route " + norm + " (already " + n.pattern + ")");
+            n.value = value;
+            n.pattern = norm;
+        } finally {
+            rw.writeLock().unlock();
+        }
+    }
+
+    /** Returns null when no route matches (the caller prints 404). */
+    RouteMatch&lt;V&gt; match(String path) {
+        List&lt;String&gt; segs = segments(path);
+        rw.readLock().lock();
+        try {
+            Map&lt;String, String&gt; params = new LinkedHashMap&lt;&gt;();
+            Node&lt;V&gt; hit = match(root, segs, 0, params);
+            if (hit == null) return null;
+            return new RouteMatch&lt;&gt;(hit.value, hit.pattern, params);
+        } finally {
+            rw.readLock().unlock();
+        }
+    }
+
+    // Depth-first search with backtracking: try the most specific branch first.
+    private Node&lt;V&gt; match(Node&lt;V&gt; n, List&lt;String&gt; segs, int i, Map&lt;String, String&gt; params) {
+        if (i == segs.size()) {
+            if (n.value != null) return n;
+            if (n.globstar != null &amp;&amp; n.globstar.value != null) { params.put("**", ""); return n.globstar; }
+            return null;
+        }
+        String s = segs.get(i);
+        Node&lt;V&gt; lit = n.literal.get(s);
+        if (lit != null) {                                   // 1. exact word
+            Node&lt;V&gt; r = match(lit, segs, i + 1, params);
+            if (r != null) return r;
+        }
+        if (n.param != null) {                               // 2. :param, and remember the value
+            params.put(n.paramName, s);
+            Node&lt;V&gt; r = match(n.param, segs, i + 1, params);
+            if (r != null) return r;
+            params.remove(n.paramName);                      // dead end: forget it again
+        }
+        if (n.star != null) {                                // 3. * (any one segment)
+            Node&lt;V&gt; r = match(n.star, segs, i + 1, params);
+            if (r != null) return r;
+        }
+        if (n.globstar != null &amp;&amp; n.globstar.value != null) {   // 4. ** (all the rest)
+            params.put("**", String.join("/", segs.subList(i, segs.size())));
+            return n.globstar;
+        }
+        return null;
+    }
+
+    /** Key-value follow-up: keys are plain paths, the QUERY has "*" for exactly one segment. Sorted by key. */
+    List&lt;String&gt; findAll(String query) {
+        List&lt;String&gt; segs = segments(query);
+        List&lt;String&gt; out = new ArrayList&lt;&gt;();
+        rw.readLock().lock();
+        try {
+            collect(root, segs, 0, out);
+        } finally {
+            rw.readLock().unlock();
+        }
+        return out;
+    }
+
+    private void collect(Node&lt;V&gt; n, List&lt;String&gt; segs, int i, List&lt;String&gt; out) {
+        if (i == segs.size()) {
+            if (n.value != null) out.add(n.pattern + "=" + n.value);
+            return;
+        }
+        String s = segs.get(i);
+        if (s.equals("*")) {
+            for (Node&lt;V&gt; ch : n.literal.values()) collect(ch, segs, i + 1, out);   // every child, in sorted order
+        } else {
+            Node&lt;V&gt; ch = n.literal.get(s);
+            if (ch != null) collect(ch, segs, i + 1, out);
+        }
+    }
+}
+
+// =====================================================================
+// Demo with checks
+// =====================================================================
+public class Main {
+    static int checks = 0;
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError("FAILED: " + what);
+        checks++;
+    }
+    static void expectError(Runnable r, String contains) {
+        try { r.run(); } catch (IllegalArgumentException e) {
+            System.out.println("  rejected: " + e.getMessage());
+            check(e.getMessage().contains(contains), "error mentions " + contains);
+            return;
+        }
+        throw new AssertionError("expected error: " + contains);
+    }
+    static void seed(AutocompleteEngine e) {
+        e.record("pizza near me", 5);
+        e.record("pizza dough", 3);
+        e.record("pizza oven", 3);
+        e.record("pizzeria", 2);
+        e.record("Pumpkin   Soup", 4);           // stored as "pumpkin soup"
+        e.record("pizza near me open now", 1);
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.println("== autocomplete");
+        AutocompleteEngine freq = new AutocompleteEngine(new ByFrequency(), 3, true);
+        AutocompleteEngine recent = new AutocompleteEngine(new ByRecency(), 3, true);
+        seed(freq);
+        seed(recent);
+        System.out.println("  [" + freq.describe() + "] 'piz' -&gt; " + freq.suggest("piz"));
+        System.out.println("  [" + recent.describe() + "] 'piz' -&gt; " + recent.suggest("piz"));
+        check(freq.suggest("piz").toString().equals("[pizza near me(5), pizza dough(3), pizza oven(3)]"), "frequency, ties alphabetical");
+        check(recent.suggest("piz").get(0).text().equals("pizza near me open now"), "recency puts the last one first");
+        System.out.println("  'PI' -&gt; " + freq.suggest("PI") + "   'xyz' -&gt; " + freq.suggest("xyz"));
+        check(freq.suggest("xyz").isEmpty(), "unknown prefix gives nothing");
+
+        System.out.println("== typing session (LeetCode 642 style)");
+        TypingSession t = freq.session();
+        String typed = "pumpkin soup#";
+        for (int i = 0; i &lt; typed.length(); i++) {
+            char c = typed.charAt(i);
+            List&lt;Suggestion&gt; s = t.type(c);
+            if (i &lt; 2 || c == '#') System.out.println("  typed '" + c + "' -&gt; " + s);   // print the first 2 letters and '#'
+        }
+        System.out.println("  'p' now -&gt; " + freq.suggest("p"));
+        check(freq.suggest("p").get(1).toString().equals("pumpkin soup(5)"), "recorded via '#', tie broken alphabetically");
+
+        System.out.println("== remove 'pizza near me'");
+        check(freq.remove("pizza near me"), "removed");
+        check(!freq.remove("pizza near me"), "second remove does nothing");
+        System.out.println("  'piz' -&gt; " + freq.suggest("piz") + "   'pizza near' -&gt; " + freq.suggest("pizza near"));
+        check(freq.suggest("pizza near").toString().equals("[pizza near me open now(1)]"), "longer phrase survives");
+
+        System.out.println("== cached top-k equals full scan (random workload)");
+        Random rnd = new Random(7);
+        String[] vocab = {"a", "ab", "abc", "abd", "b", "ba", "bab", "bad", "c", "ca", "cab", "cad", "dab", "dad"};
+        AutocompleteEngine cached = new AutocompleteEngine(new ByFrequency(), 3, true);
+        AutocompleteEngine scan = new AutocompleteEngine(new ByFrequency(), 3, false);
+        int mismatches = 0, ops = 2000;
+        for (int i = 0; i &lt; ops; i++) {
+            String w = vocab[rnd.nextInt(vocab.length)];
+            if (rnd.nextInt(10) == 0) { cached.remove(w); scan.remove(w); }
+            else { cached.record(w); scan.record(w); }
+            for (String p : new String[]{"", "a", "b", "ba", "c", "d"})
+                if (!cached.suggest(p).equals(scan.suggest(p))) mismatches++;
+        }
+        System.out.println("  " + ops + " ops, " + mismatches + " mismatches");
+        check(mismatches == 0, "cache matches scan");
+
+        System.out.println("== router");
+        PathTrie&lt;String&gt; r = new PathTrie&lt;&gt;();
+        r.put("/users", "listUsers");
+        r.put("/users/:id", "getUser");
+        r.put("/users/me", "currentUser");
+        r.put("/users/:id/orders/*", "ordersByStatus");
+        r.put("/static/**", "staticFiles");
+        r.put("/a/b/x", "abx");
+        r.put("/a/*/c", "anyC");
+        String[] paths = {"/users/me", "/users/42", "/users/42/orders/open", "/static/css/site.css", "/static", "/a/b/c", "//users//", "/nope"};
+        for (String p : paths) {
+            RouteMatch&lt;String&gt; m = r.match(p);
+            System.out.println("  " + p + " -&gt; " + (m == null ? "404" : m.toString()));
+        }
+        check(r.match("/users/me").value.equals("currentUser"), "literal beats param");
+        check(r.match("/users/42").params.get("id").equals("42"), "param saved");
+        check(r.match("/a/b/c").value.equals("anyC"), "backtracks from the literal branch");
+        check(r.match("/static").value.equals("staticFiles"), "** matches zero segments");
+        check(r.match("/nope") == null, "no route");
+        expectError(() -&gt; r.put("/users/:id", "again"), "duplicate");
+        expectError(() -&gt; r.put("/users/:uid/cart", "cart"), "conflict");
+        expectError(() -&gt; r.put("/x/**/y", "bad"), "last segment");
+        expectError(() -&gt; r.match("users"), "must start with /");
+
+        System.out.println("== wildcard get over plain keys (key-value follow-up)");
+        PathTrie&lt;String&gt; kv = new PathTrie&lt;&gt;();
+        kv.put("/team/alpha/lead", "asha");
+        kv.put("/team/alpha/dev", "ben");
+        kv.put("/team/beta/lead", "chen");
+        System.out.println("  /team/*/lead  -&gt; " + kv.findAll("/team/*/lead"));
+        System.out.println("  /team/alpha/* -&gt; " + kv.findAll("/team/alpha/*"));
+        System.out.println("  /*/*/*        -&gt; " + kv.findAll("/*/*/*").size() + " keys");
+        check(kv.findAll("/team/*/lead").size() == 2 &amp;&amp; kv.findAll("/*/*/*").size() == 3, "wildcard query");
+
+        System.out.println("== 4 writers x 500 records while 2 readers suggest");
+        AutocompleteEngine shared = new AutocompleteEngine(new ByFrequency(), 3, true);
+        ExecutorService pool = Executors.newFixedThreadPool(6);
+        List&lt;Future&lt;?&gt;&gt; fs = new ArrayList&lt;&gt;();
+        for (int w = 0; w &lt; 4; w++) fs.add(pool.submit(() -&gt; { for (int i = 0; i &lt; 500; i++) shared.record("masala tea"); }));
+        for (int q = 0; q &lt; 2; q++) fs.add(pool.submit(() -&gt; { for (int i = 0; i &lt; 500; i++) shared.suggest("ma"); }));
+        for (Future&lt;?&gt; f : fs) f.get();
+        pool.shutdown();
+        System.out.println("  'ma' -&gt; " + shared.suggest("ma"));
+        check(shared.suggest("ma").get(0).count() == 2000, "no lost updates");
+
+        System.out.println("All " + checks + " checks passed");
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// Autocomplete (a trie, a top-k list cached on every node, a ranking Strategy) and a wildcard path router.
+// Go has no classes and no inheritance: we use structs, methods and small interfaces instead.
+package main
+
+import (
+	"errors"
+	"fmt"
+	"math/rand"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+)
+
+// =====================================================================
+// Part 1: autocomplete
+// =====================================================================
+
+// Entry is one stored phrase. Changed only while the engine holds its write lock.
+type Entry struct {
+	Text     string
+	Count    int64 // how many times it was searched
+	LastUsed int64 // a counter (logical clock), not wall time, so tests always give the same result
+}
+
+// Suggestion is what callers get back: a copy, not the live entry.
+type Suggestion struct {
+	Text  string
+	Count int64
+}
+
+func (s Suggestion) String() string { return fmt.Sprintf("%s(%d)", s.Text, s.Count) }
+
+// RankingStrategy (the Strategy pattern): says whether a is better than b.
+// A score may only go UP when a phrase is recorded.
+type RankingStrategy interface {
+	Name() string
+	Better(a, b *Entry) bool
+}
+
+type ByFrequency struct{}
+
+func (ByFrequency) Name() string { return "frequency" }
+func (ByFrequency) Better(a, b *Entry) bool {
+	if a.Count != b.Count {
+		return a.Count &gt; b.Count // bigger count first
+	}
+	return a.Text &lt; b.Text // tie: alphabetical
+}
+
+type ByRecency struct{}
+
+func (ByRecency) Name() string { return "recency" }
+func (ByRecency) Better(a, b *Entry) bool {
+	if a.LastUsed != b.LastUsed {
+		return a.LastUsed &gt; b.LastUsed // newest first
+	}
+	return a.Text &lt; b.Text
+}
+
+type TrieNode struct {
+	children map[rune]*TrieNode
+	entry    *Entry   // not nil when a phrase ends here
+	topK     []*Entry // cached best k phrases below this node (cache mode only)
+}
+
+func newTrieNode() *TrieNode { return &amp;TrieNode{children: map[rune]*TrieNode{}} }
+
+type AutocompleteEngine struct {
+	mu        sync.RWMutex // many readers at once, or one writer
+	root      *TrieNode
+	rank      RankingStrategy
+	k         int
+	cacheTopK bool
+	clock     int64
+}
+
+func NewAutocompleteEngine(rank RankingStrategy, k int, cacheTopK bool) *AutocompleteEngine {
+	if k &lt; 1 {
+		panic("k must be &gt;= 1")
+	}
+	return &amp;AutocompleteEngine{root: newTrieNode(), rank: rank, k: k, cacheTopK: cacheTopK}
+}
+
+// normalize: lower case, one space between words. A phrase is also trimmed at the end.
+func normalize(s string, trimEnd bool) string {
+	var b strings.Builder
+	lastSpace := true // true at the start, so leading spaces are dropped
+	for _, c := range strings.ToLower(s) {
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			if !lastSpace {
+				b.WriteRune(' ')
+			}
+			lastSpace = true
+			continue
+		}
+		b.WriteRune(c)
+		lastSpace = false
+	}
+	out := b.String()
+	if trimEnd {
+		out = strings.TrimRight(out, " ")
+	}
+	return out
+}
+
+func (e *AutocompleteEngine) sortEntries(list []*Entry) {
+	sort.Slice(list, func(i, j int) bool { return e.rank.Better(list[i], list[j]) })
+}
+
+func (e *AutocompleteEngine) Record(phrase string, times int64) error {
+	p := normalize(phrase, true)
+	if p == "" {
+		return errors.New("empty phrase")
+	}
+	if times &lt; 1 {
+		return errors.New("times must be &gt;= 1")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	path := []*TrieNode{e.root} // every node from the root to the last letter
+	n := e.root
+	for _, c := range p {
+		child, ok := n.children[c]
+		if !ok {
+			child = newTrieNode()
+			n.children[c] = child
+		}
+		n = child
+		path = append(path, n)
+	}
+	if n.entry == nil {
+		n.entry = &amp;Entry{Text: p}
+	}
+	n.entry.Count += times
+	e.clock++
+	n.entry.LastUsed = e.clock
+	if e.cacheTopK {
+		for _, node := range path {
+			e.offer(node, n.entry)
+		}
+	}
+	return nil
+}
+
+// offer: only this entry's score changed, and it only went up. So "take it out, put it back,
+// sort, keep the first k" keeps every cached list on the path correct.
+func (e *AutocompleteEngine) offer(node *TrieNode, en *Entry) {
+	list := make([]*Entry, 0, len(node.topK)+1)
+	for _, x := range node.topK {
+		if x != en {
+			list = append(list, x)
+		}
+	}
+	list = append(list, en)
+	e.sortEntries(list)
+	if len(list) &gt; e.k {
+		list = list[:e.k]
+	}
+	node.topK = list
+}
+
+// Remove makes a score go DOWN, so the lists on the path are rebuilt from the children, bottom up.
+func (e *AutocompleteEngine) Remove(phrase string) bool {
+	p := []rune(normalize(phrase, true))
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	path := []*TrieNode{e.root}
+	n := e.root
+	for _, c := range p {
+		child, ok := n.children[c]
+		if !ok {
+			return false
+		}
+		n = child
+		path = append(path, n)
+	}
+	if n.entry == nil {
+		return false
+	}
+	n.entry = nil
+	for i := len(path) - 1; i &gt;= 1; i-- { // cut off empty leaf nodes
+		child := path[i]
+		if child.entry == nil &amp;&amp; len(child.children) == 0 {
+			delete(path[i-1].children, p[i-1])
+		} else {
+			break
+		}
+	}
+	if e.cacheTopK {
+		for i := len(path) - 1; i &gt;= 0; i-- {
+			e.rebuild(path[i])
+		}
+	}
+	return true
+}
+
+func (e *AutocompleteEngine) rebuild(node *TrieNode) {
+	var all []*Entry
+	if node.entry != nil {
+		all = append(all, node.entry)
+	}
+	for _, ch := range node.children {
+		all = append(all, ch.topK...)
+	}
+	e.sortEntries(all)
+	if len(all) &gt; e.k {
+		all = all[:e.k]
+	}
+	node.topK = all
+}
+
+func (e *AutocompleteEngine) Suggest(prefix string) []Suggestion {
+	p := normalize(prefix, false)
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	n := e.root
+	for _, c := range p {
+		child, ok := n.children[c]
+		if !ok {
+			return nil // nobody typed this prefix
+		}
+		n = child
+	}
+	best := n.topK
+	if !e.cacheTopK {
+		best = e.topKByScan(n)
+	}
+	out := make([]Suggestion, 0, len(best))
+	for _, en := range best {
+		out = append(out, Suggestion{en.Text, en.Count}) // copies, not the live entries
+	}
+	return out
+}
+
+// topKByScan: no cache, so visit the whole subtree, then sort and keep the best k.
+func (e *AutocompleteEngine) topKByScan(start *TrieNode) []*Entry {
+	var found []*Entry
+	stack := []*TrieNode{start}
+	for len(stack) &gt; 0 {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if n.entry != nil {
+			found = append(found, n.entry)
+		}
+		for _, ch := range n.children {
+			stack = append(stack, ch)
+		}
+	}
+	e.sortEntries(found)
+	if len(found) &gt; e.k {
+		found = found[:e.k]
+	}
+	return found
+}
+
+func (e *AutocompleteEngine) Describe() string {
+	mode := ", scan"
+	if e.cacheTopK {
+		mode = ", cached top-k"
+	}
+	return fmt.Sprintf("%s, k=%d%s", e.rank.Name(), e.k, mode)
+}
+
+// TypingSession is LeetCode 642 style: letters arrive one by one; '#' ends the sentence and records it.
+type TypingSession struct {
+	engine *AutocompleteEngine
+	typed  strings.Builder
+}
+
+func (t *TypingSession) Type(c rune) []Suggestion {
+	if c == '#' {
+		t.engine.Record(t.typed.String(), 1)
+		t.typed.Reset()
+		return nil
+	}
+	t.typed.WriteRune(c)
+	return t.engine.Suggest(t.typed.String())
+}
+
+// =====================================================================
+// Part 2: wildcard router (Atlassian "middleware router") and wildcard get
+// =====================================================================
+
+type Param struct{ Name, Value string }
+
+type RouteMatch struct {
+	Value, Pattern string
+	Params         []Param
+}
+
+func (m RouteMatch) String() string {
+	s := m.Value + " via " + m.Pattern
+	if len(m.Params) &gt; 0 {
+		parts := make([]string, len(m.Params))
+		for i, p := range m.Params {
+			parts[i] = p.Name + "=" + p.Value
+		}
+		s += " {" + strings.Join(parts, ", ") + "}"
+	}
+	return s
+}
+
+type routeNode struct {
+	literal        map[string]*routeNode
+	param          *routeNode
+	paramName      string
+	star, globstar *routeNode
+	has            bool // true when a route ends here
+	value, pattern string
+}
+
+func newRouteNode() *routeNode { return &amp;routeNode{literal: map[string]*routeNode{}} }
+
+// PathTrie is a trie with one path segment per node.
+//
+//	Put("/users/:id", v)  literal, ":name" (one segment, saved), "*" (one segment), "**" (the rest, last only)
+//	Match("/users/42")    a real path against the stored patterns; literal beats :param beats * beats **
+//	FindAll("/team/*/lead") a query with "*" against stored plain keys (the key-value follow-up)
+type PathTrie struct {
+	mu   sync.RWMutex
+	root *routeNode
+}
+
+func NewPathTrie() *PathTrie { return &amp;PathTrie{root: newRouteNode()} }
+
+func segments(path string) ([]string, error) {
+	if !strings.HasPrefix(path, "/") {
+		return nil, errors.New("path must start with /: " + path)
+	}
+	var out []string
+	for _, s := range strings.Split(path, "/") {
+		if s != "" { // "/a//b/" is the same as "/a/b"
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+
+func (t *PathTrie) Put(pattern, value string) error {
+	segs, err := segments(pattern)
+	if err != nil {
+		return err
+	}
+	norm := "/" + strings.Join(segs, "/")
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := t.root
+	for i, s := range segs {
+		switch {
+		case s == "**":
+			if i != len(segs)-1 {
+				return errors.New("** must be the last segment: " + pattern)
+			}
+			if n.globstar == nil {
+				n.globstar = newRouteNode()
+			}
+			n = n.globstar
+		case s == "*":
+			if n.star == nil {
+				n.star = newRouteNode()
+			}
+			n = n.star
+		case strings.HasPrefix(s, ":"):
+			name := s[1:]
+			if name == "" {
+				return errors.New("empty parameter name: " + pattern)
+			}
+			if n.param == nil {
+				n.param = newRouteNode()
+				n.paramName = name
+			} else if n.paramName != name {
+				return fmt.Errorf("conflict: :%s vs :%s in %s", name, n.paramName, pattern)
+			}
+			n = n.param
+		default:
+			child, ok := n.literal[s]
+			if !ok {
+				child = newRouteNode()
+				n.literal[s] = child
+			}
+			n = child
+		}
+	}
+	if n.has {
+		return fmt.Errorf("duplicate route %s (already %s)", norm, n.pattern)
+	}
+	n.has, n.value, n.pattern = true, value, norm
+	return nil
+}
+
+// Match returns ok == false when no route matches (the caller prints 404).
+func (t *PathTrie) Match(path string) (RouteMatch, bool, error) {
+	segs, err := segments(path)
+	if err != nil {
+		return RouteMatch{}, false, err
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var params []Param
+	hit := match(t.root, segs, 0, &amp;params)
+	if hit == nil {
+		return RouteMatch{}, false, nil
+	}
+	return RouteMatch{hit.value, hit.pattern, params}, true, nil
+}
+
+// match: depth-first search with backtracking; try the most specific branch first.
+func match(n *routeNode, segs []string, i int, params *[]Param) *routeNode {
+	if i == len(segs) {
+		if n.has {
+			return n
+		}
+		if n.globstar != nil &amp;&amp; n.globstar.has {
+			*params = append(*params, Param{"**", ""})
+			return n.globstar
+		}
+		return nil
+	}
+	s := segs[i]
+	if lit, ok := n.literal[s]; ok { // 1. exact word
+		if r := match(lit, segs, i+1, params); r != nil {
+			return r
+		}
+	}
+	if n.param != nil { // 2. :param, and remember the value
+		*params = append(*params, Param{n.paramName, s})
+		if r := match(n.param, segs, i+1, params); r != nil {
+			return r
+		}
+		*params = (*params)[:len(*params)-1] // dead end: forget it again
+	}
+	if n.star != nil { // 3. * (any one segment)
+		if r := match(n.star, segs, i+1, params); r != nil {
+			return r
+		}
+	}
+	if n.globstar != nil &amp;&amp; n.globstar.has { // 4. ** (all the rest)
+		*params = append(*params, Param{"**", strings.Join(segs[i:], "/")})
+		return n.globstar
+	}
+	return nil
+}
+
+// FindAll is the key-value follow-up: keys are plain paths, the QUERY has "*" for one segment. Sorted by key.
+func (t *PathTrie) FindAll(query string) ([]string, error) {
+	segs, err := segments(query)
+	if err != nil {
+		return nil, err
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var out []string
+	collect(t.root, segs, 0, &amp;out)
+	return out, nil
+}
+
+func collect(n *routeNode, segs []string, i int, out *[]string) {
+	if i == len(segs) {
+		if n.has {
+			*out = append(*out, n.pattern+"="+n.value)
+		}
+		return
+	}
+	if segs[i] == "*" {
+		keys := make([]string, 0, len(n.literal)) // Go maps have no order, so sort the keys
+		for k := range n.literal {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			collect(n.literal[k], segs, i+1, out)
+		}
+	} else if ch, ok := n.literal[segs[i]]; ok {
+		collect(ch, segs, i+1, out)
+	}
+}
+
+// =====================================================================
+// Demo with checks
+// =====================================================================
+
+var checks = 0
+
+func check(ok bool, what string) {
+	if !ok {
+		fmt.Println("FAILED:", what)
+		os.Exit(1)
+	}
+	checks++
+}
+
+func expectError(err error, contains string) {
+	if err == nil {
+		fmt.Println("expected error:", contains)
+		os.Exit(1)
+	}
+	fmt.Println("  rejected:", err.Error())
+	check(strings.Contains(err.Error(), contains), "error mentions "+contains)
+}
+
+func show(list []Suggestion) string {
+	parts := make([]string, len(list))
+	for i, s := range list {
+		parts[i] = s.String()
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+func same(a, b []Suggestion) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func seed(e *AutocompleteEngine) {
+	e.Record("pizza near me", 5)
+	e.Record("pizza dough", 3)
+	e.Record("pizza oven", 3)
+	e.Record("pizzeria", 2)
+	e.Record("Pumpkin   Soup", 4) // stored as "pumpkin soup"
+	e.Record("pizza near me open now", 1)
+}
+
+func main() {
+	fmt.Println("== autocomplete")
+	freq := NewAutocompleteEngine(ByFrequency{}, 3, true)
+	recent := NewAutocompleteEngine(ByRecency{}, 3, true)
+	seed(freq)
+	seed(recent)
+	fmt.Printf("  [%s] 'piz' -&gt; %s\n", freq.Describe(), show(freq.Suggest("piz")))
+	fmt.Printf("  [%s] 'piz' -&gt; %s\n", recent.Describe(), show(recent.Suggest("piz")))
+	check(show(freq.Suggest("piz")) == "[pizza near me(5), pizza dough(3), pizza oven(3)]", "frequency, ties alphabetical")
+	check(recent.Suggest("piz")[0].Text == "pizza near me open now", "recency puts the last one first")
+	fmt.Printf("  'PI' -&gt; %s   'xyz' -&gt; %s\n", show(freq.Suggest("PI")), show(freq.Suggest("xyz")))
+	check(len(freq.Suggest("xyz")) == 0, "unknown prefix gives nothing")
+
+	fmt.Println("== typing session (LeetCode 642 style)")
+	t := &amp;TypingSession{engine: freq}
+	for i, c := range "pumpkin soup#" {
+		s := t.Type(c)
+		if i &lt; 2 || c == '#' { // print the first 2 letters and '#'
+			fmt.Printf("  typed '%c' -&gt; %s\n", c, show(s))
+		}
+	}
+	fmt.Println("  'p' now -&gt;", show(freq.Suggest("p")))
+	check(freq.Suggest("p")[1].String() == "pumpkin soup(5)", "recorded via '#', tie broken alphabetically")
+
+	fmt.Println("== remove 'pizza near me'")
+	check(freq.Remove("pizza near me"), "removed")
+	check(!freq.Remove("pizza near me"), "second remove does nothing")
+	fmt.Printf("  'piz' -&gt; %s   'pizza near' -&gt; %s\n", show(freq.Suggest("piz")), show(freq.Suggest("pizza near")))
+	check(show(freq.Suggest("pizza near")) == "[pizza near me open now(1)]", "longer phrase survives")
+
+	fmt.Println("== cached top-k equals full scan (random workload)")
+	rnd := rand.New(rand.NewSource(7))
+	vocab := []string{"a", "ab", "abc", "abd", "b", "ba", "bab", "bad", "c", "ca", "cab", "cad", "dab", "dad"}
+	cached := NewAutocompleteEngine(ByFrequency{}, 3, true)
+	scan := NewAutocompleteEngine(ByFrequency{}, 3, false)
+	mismatches, ops := 0, 2000
+	for i := 0; i &lt; ops; i++ {
+		w := vocab[rnd.Intn(len(vocab))]
+		if rnd.Intn(10) == 0 {
+			cached.Remove(w)
+			scan.Remove(w)
+		} else {
+			cached.Record(w, 1)
+			scan.Record(w, 1)
+		}
+		for _, p := range []string{"", "a", "b", "ba", "c", "d"} {
+			if !same(cached.Suggest(p), scan.Suggest(p)) {
+				mismatches++
+			}
+		}
+	}
+	fmt.Printf("  %d ops, %d mismatches\n", ops, mismatches)
+	check(mismatches == 0, "cache matches scan")
+
+	fmt.Println("== router")
+	r := NewPathTrie()
+	r.Put("/users", "listUsers")
+	r.Put("/users/:id", "getUser")
+	r.Put("/users/me", "currentUser")
+	r.Put("/users/:id/orders/*", "ordersByStatus")
+	r.Put("/static/**", "staticFiles")
+	r.Put("/a/b/x", "abx")
+	r.Put("/a/*/c", "anyC")
+	for _, p := range []string{"/users/me", "/users/42", "/users/42/orders/open", "/static/css/site.css", "/static", "/a/b/c", "//users//", "/nope"} {
+		m, ok, _ := r.Match(p)
+		if ok {
+			fmt.Println("  "+p+" -&gt;", m)
+		} else {
+			fmt.Println("  " + p + " -&gt; 404")
+		}
+	}
+	m, _, _ := r.Match("/users/me")
+	check(m.Value == "currentUser", "literal beats param")
+	m, _, _ = r.Match("/users/42")
+	check(m.Params[0].Value == "42", "param saved")
+	m, _, _ = r.Match("/a/b/c")
+	check(m.Value == "anyC", "backtracks from the literal branch")
+	m, _, _ = r.Match("/static")
+	check(m.Value == "staticFiles", "** matches zero segments")
+	_, ok, _ := r.Match("/nope")
+	check(!ok, "no route")
+	expectError(r.Put("/users/:id", "again"), "duplicate")
+	expectError(r.Put("/users/:uid/cart", "cart"), "conflict")
+	expectError(r.Put("/x/**/y", "bad"), "last segment")
+	_, _, err := r.Match("users")
+	expectError(err, "must start with /")
+
+	fmt.Println("== wildcard get over plain keys (key-value follow-up)")
+	kv := NewPathTrie()
+	kv.Put("/team/alpha/lead", "asha")
+	kv.Put("/team/alpha/dev", "ben")
+	kv.Put("/team/beta/lead", "chen")
+	leads, _ := kv.FindAll("/team/*/lead")
+	alpha, _ := kv.FindAll("/team/alpha/*")
+	all, _ := kv.FindAll("/*/*/*")
+	fmt.Println("  /team/*/lead  -&gt; [" + strings.Join(leads, ", ") + "]")
+	fmt.Println("  /team/alpha/* -&gt; [" + strings.Join(alpha, ", ") + "]")
+	fmt.Printf("  /*/*/*        -&gt; %d keys\n", len(all))
+	check(len(leads) == 2 &amp;&amp; len(all) == 3, "wildcard query")
+
+	fmt.Println("== 4 writers x 500 records while 2 readers suggest")
+	shared := NewAutocompleteEngine(ByFrequency{}, 3, true)
+	var wg sync.WaitGroup
+	for w := 0; w &lt; 4; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i &lt; 500; i++ {
+				shared.Record("masala tea", 1)
+			}
+		}()
+	}
+	for q := 0; q &lt; 2; q++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i &lt; 500; i++ {
+				shared.Suggest("ma")
+			}
+		}()
+	}
+	wg.Wait()
+	fmt.Println("  'ma' -&gt;", show(shared.Suggest("ma")))
+	check(shared.Suggest("ma")[0].Count == 2000, "no lost updates")
+
+	fmt.Printf("All %d checks passed\n", checks)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Autocomplete (a trie, a top-k list cached on every node, a ranking Strategy) and a wildcard path router, C++14.
+// Locking: a read-write lock per AutocompleteEngine and per PathTrie. suggest()/match() take the shared
+// (read) side and run in parallel; record()/remove()/put() take the exclusive (write) side.
+// std::shared_mutex is C++17, so C++14 uses std::shared_timed_mutex.
+// Linux (real lock + threads): g++ -std=c++14 -Wall -Wextra -pthread -DHAVE_STD_MUTEX main.cpp -o main
+// MinGW g++ 6.3 has no std::mutex or std::thread, so there the lock does nothing and the
+// concurrency test runs its 6 workers one after another instead of on 6 threads.
+#include &lt;algorithm&gt;
+#include &lt;cctype&gt;
+#include &lt;cstdio&gt;
+#include &lt;cstdlib&gt;
+#include &lt;functional&gt;
+#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;random&gt;
+#include &lt;sstream&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+#ifdef HAVE_STD_MUTEX
+#include &lt;shared_mutex&gt;
+#include &lt;thread&gt;
+using RwLock = std::shared_timed_mutex;
+#else
+struct RwLock {   // MinGW g++ 6.3: no threads, so a lock that does nothing (same method names)
+    void lock() {}
+    void unlock() {}
+    void lock_shared() {}
+    void unlock_shared() {}
+};
+#endif
+// Small guards: lock in the constructor, unlock in the destructor (also when an exception is thrown).
+struct WriteGuard {
+    RwLock&amp; m;
+    explicit WriteGuard(RwLock&amp; x) : m(x) { m.lock(); }
+    ~WriteGuard() { m.unlock(); }
+};
+struct ReadGuard {
+    RwLock&amp; m;
+    explicit ReadGuard(RwLock&amp; x) : m(x) { m.lock_shared(); }
+    ~ReadGuard() { m.unlock_shared(); }
+};
+// CHECK, not assert: assert() and any call inside it vanish under -DNDEBUG; CHECK always runs.
+static int checks = 0;   // counts passed checks
+#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "CHECK failed (line %d): %s\n", __LINE__, #x); std::exit(1); } checks++; } while (0)
+
+// ---------------- Part 1: autocomplete ----------------
+struct Entry {
+    std::string text;
+    long count = 0;
+    long lastUsed = 0;
+};
+using EntryPtr = std::shared_ptr&lt;Entry&gt;;
+
+// Strategy: says whether a is better than b. A score may only go UP when a phrase is recorded.
+struct RankingStrategy {
+    virtual ~RankingStrategy() = default;
+    virtual std::string name() const = 0;
+    virtual bool better(const Entry&amp; a, const Entry&amp; b) const = 0;
+};
+struct ByFrequency : RankingStrategy {
+    std::string name() const override { return "frequency"; }
+    bool better(const Entry&amp; a, const Entry&amp; b) const override {
+        if (a.count != b.count) return a.count &gt; b.count;    // bigger count first
+        return a.text &lt; b.text;                              // tie: alphabetical
+    }
+};
+struct ByRecency : RankingStrategy {
+    std::string name() const override { return "recency"; }
+    bool better(const Entry&amp; a, const Entry&amp; b) const override {
+        if (a.lastUsed != b.lastUsed) return a.lastUsed &gt; b.lastUsed;   // newest first
+        return a.text &lt; b.text;
+    }
+};
+
+struct TrieNode {
+    std::map&lt;char, std::unique_ptr&lt;TrieNode&gt;&gt; children;
+    EntryPtr entry;                // not null when a phrase ends here
+    std::vector&lt;EntryPtr&gt; topK;    // cached best k phrases below this node
+};
+
+std::string normalize(const std::string&amp; s, bool trimEnd) {
+    std::string out;
+    for (char c : s) {
+        char l = static_cast&lt;char&gt;(std::tolower(static_cast&lt;unsigned char&gt;(c)));
+        if (std::isspace(static_cast&lt;unsigned char&gt;(l))) {
+            if (!out.empty() &amp;&amp; out.back() != ' ') out += ' ';
+        } else {
+            out += l;
+        }
+    }
+    if (!s.empty() &amp;&amp; std::isspace(static_cast&lt;unsigned char&gt;(s.back())) &amp;&amp; !out.empty() &amp;&amp; out.back() != ' ') out += ' ';
+    if (trimEnd &amp;&amp; !out.empty() &amp;&amp; out.back() == ' ') out.pop_back();
+    return out;
+}
+
+using Suggestions = std::vector&lt;std::pair&lt;std::string, long&gt;&gt;;
+
+std::string fmt(const Suggestions&amp; v) {
+    std::string s = "[";
+    for (size_t i = 0; i &lt; v.size(); i++) s += (i ? ", " : "") + v[i].first + "(" + std::to_string(v[i].second) + ")";
+    return s + "]";
+}
+
+class AutocompleteEngine {
+public:
+    AutocompleteEngine(std::shared_ptr&lt;RankingStrategy&gt; r, size_t k, bool cache) : rank_(std::move(r)), k_(k), cache_(cache) {
+        if (k &lt; 1) throw std::invalid_argument("k must be &gt;= 1");
+    }
+    std::string describe() const {
+        return rank_-&gt;name() + ", k=" + std::to_string(k_) + (cache_ ? ", cached top-k" : ", scan");
+    }
+    void record(const std::string&amp; phrase, long times = 1) {
+        WriteGuard g(mu_);
+        std::string p = normalize(phrase, true);
+        if (p.empty()) throw std::invalid_argument("empty phrase");
+        if (times &lt; 1) throw std::invalid_argument("times must be &gt;= 1");
+        std::vector&lt;TrieNode*&gt; path{&amp;root_};
+        TrieNode* n = &amp;root_;
+        for (char c : p) {
+            auto&amp; ch = n-&gt;children[c];
+            if (!ch) ch.reset(new TrieNode());
+            n = ch.get();
+            path.push_back(n);
+        }
+        if (!n-&gt;entry) { n-&gt;entry = std::make_shared&lt;Entry&gt;(); n-&gt;entry-&gt;text = p; }
+        n-&gt;entry-&gt;count += times;
+        n-&gt;entry-&gt;lastUsed = ++clock_;
+        if (cache_) for (TrieNode* node : path) offer(*node, n-&gt;entry);
+    }
+    bool remove(const std::string&amp; phrase) {
+        WriteGuard g(mu_);
+        std::string p = normalize(phrase, true);
+        std::vector&lt;TrieNode*&gt; path{&amp;root_};
+        TrieNode* n = &amp;root_;
+        for (char c : p) {
+            auto it = n-&gt;children.find(c);
+            if (it == n-&gt;children.end()) return false;
+            n = it-&gt;second.get();
+            path.push_back(n);
+        }
+        if (!n-&gt;entry) return false;
+        n-&gt;entry.reset();
+        size_t keep = path.size();
+        for (size_t i = path.size() - 1; i &gt;= 1; i--) {          // cut off empty leaf nodes
+            if (!path[i]-&gt;entry &amp;&amp; path[i]-&gt;children.empty()) { path[i - 1]-&gt;children.erase(p[i - 1]); keep = i; }
+            else break;
+        }
+        if (cache_) for (size_t i = keep; i-- &gt; 0;) rebuild(*path[i]);   // removing makes a score go DOWN: rebuild
+        return true;
+    }
+    Suggestions suggest(const std::string&amp; prefix) const {
+        ReadGuard g(mu_);
+        std::string p = normalize(prefix, false);
+        const TrieNode* n = &amp;root_;
+        for (char c : p) {
+            auto it = n-&gt;children.find(c);
+            if (it == n-&gt;children.end()) return {};
+            n = it-&gt;second.get();
+        }
+        std::vector&lt;EntryPtr&gt; best = cache_ ? n-&gt;topK : scan(*n);
+        Suggestions out;
+        for (const auto&amp; e : best) out.emplace_back(e-&gt;text, e-&gt;count);
+        return out;
+    }
+
+private:
+    bool cmp(const EntryPtr&amp; a, const EntryPtr&amp; b) const { return rank_-&gt;better(*a, *b); }
+    void offer(TrieNode&amp; node, const EntryPtr&amp; e) {
+        auto&amp; v = node.topK;
+        v.erase(std::remove(v.begin(), v.end(), e), v.end());
+        v.push_back(e);
+        std::sort(v.begin(), v.end(), [this](const EntryPtr&amp; a, const EntryPtr&amp; b) { return cmp(a, b); });
+        if (v.size() &gt; k_) v.resize(k_);
+    }
+    void rebuild(TrieNode&amp; node) {
+        std::vector&lt;EntryPtr&gt; pool;
+        if (node.entry) pool.push_back(node.entry);
+        for (const auto&amp; kv : node.children) pool.insert(pool.end(), kv.second-&gt;topK.begin(), kv.second-&gt;topK.end());
+        std::sort(pool.begin(), pool.end(), [this](const EntryPtr&amp; a, const EntryPtr&amp; b) { return cmp(a, b); });
+        if (pool.size() &gt; k_) pool.resize(k_);
+        node.topK = pool;
+    }
+    std::vector&lt;EntryPtr&gt; scan(const TrieNode&amp; start) const {
+        std::vector&lt;EntryPtr&gt; found;
+        std::vector&lt;const TrieNode*&gt; stack{&amp;start};
+        while (!stack.empty()) {
+            const TrieNode* n = stack.back();
+            stack.pop_back();
+            if (n-&gt;entry) found.push_back(n-&gt;entry);
+            for (const auto&amp; kv : n-&gt;children) stack.push_back(kv.second.get());
+        }
+        auto c = [this](const EntryPtr&amp; a, const EntryPtr&amp; b) { return cmp(a, b); };
+        size_t m = std::min(k_, found.size());
+        std::partial_sort(found.begin(), found.begin() + m, found.end(), c);
+        found.resize(m);
+        return found;
+    }
+    TrieNode root_;
+    std::shared_ptr&lt;RankingStrategy&gt; rank_;
+    size_t k_;
+    bool cache_;
+    long clock_ = 0;
+    mutable RwLock mu_;                    // guards the whole trie (children, entries, cached top-k) and clock_
+};
+
+class TypingSession {   // LeetCode 642 style: letters arrive one by one; '#' ends the sentence and records it
+public:
+    explicit TypingSession(AutocompleteEngine&amp; e) : engine_(e) {}
+    Suggestions type(char c) {
+        if (c == '#') { engine_.record(typed_); typed_.clear(); return {}; }
+        typed_ += c;
+        return engine_.suggest(typed_);
+    }
+private:
+    AutocompleteEngine&amp; engine_;
+    std::string typed_;
+};
+
+// ---------------- Part 2: wildcard router ----------------
+std::vector&lt;std::string&gt; segments(const std::string&amp; path) {
+    if (path.empty() || path[0] != '/') throw std::invalid_argument("path must start with /: " + path);
+    std::vector&lt;std::string&gt; out;
+    std::stringstream ss(path);
+    std::string s;
+    while (std::getline(ss, s, '/')) if (!s.empty()) out.push_back(s);   // "/a//b/" == "/a/b"
+    return out;
+}
+std::string join(const std::vector&lt;std::string&gt;&amp; v, size_t from) {
+    std::string s;
+    for (size_t i = from; i &lt; v.size(); i++) s += (i &gt; from ? "/" : "") + v[i];
+    return s;
+}
+
+struct RouteMatch {
+    std::string value, pattern;
+    std::vector&lt;std::pair&lt;std::string, std::string&gt;&gt; params;
+    std::string str() const {
+        std::string s = value + " via " + pattern;
+        if (!params.empty()) {
+            s += " {";
+            for (size_t i = 0; i &lt; params.size(); i++) s += (i ? ", " : "") + params[i].first + "=" + params[i].second;
+            s += "}";
+        }
+        return s;
+    }
+};
+
+class PathTrie {
+    struct Node {
+        std::map&lt;std::string, std::unique_ptr&lt;Node&gt;&gt; literal;
+        std::unique_ptr&lt;Node&gt; param, star, globstar;
+        std::string paramName, value, pattern;
+        bool has = false;
+    };
+
+public:
+    void put(const std::string&amp; pattern, const std::string&amp; value) {
+        WriteGuard g(mu_);
+        auto segs = segments(pattern);
+        std::string norm = "/" + join(segs, 0);
+        Node* n = &amp;root_;
+        for (size_t i = 0; i &lt; segs.size(); i++) {
+            const std::string&amp; s = segs[i];
+            if (s == "**") {
+                if (i != segs.size() - 1) throw std::invalid_argument("** must be the last segment: " + pattern);
+                if (!n-&gt;globstar) n-&gt;globstar.reset(new Node());
+                n = n-&gt;globstar.get();
+            } else if (s == "*") {
+                if (!n-&gt;star) n-&gt;star.reset(new Node());
+                n = n-&gt;star.get();
+            } else if (s[0] == ':') {
+                std::string name = s.substr(1);
+                if (name.empty()) throw std::invalid_argument("empty parameter name: " + pattern);
+                if (!n-&gt;param) { n-&gt;param.reset(new Node()); n-&gt;paramName = name; }
+                else if (n-&gt;paramName != name)
+                    throw std::invalid_argument("conflict: :" + name + " vs :" + n-&gt;paramName + " in " + pattern);
+                n = n-&gt;param.get();
+            } else {
+                auto&amp; ch = n-&gt;literal[s];
+                if (!ch) ch.reset(new Node());
+                n = ch.get();
+            }
+        }
+        if (n-&gt;has) throw std::invalid_argument("duplicate route " + norm + " (already " + n-&gt;pattern + ")");
+        n-&gt;has = true; n-&gt;value = value; n-&gt;pattern = norm;
+    }
+    bool match(const std::string&amp; path, RouteMatch&amp; out) const {
+        ReadGuard g(mu_);
+        auto segs = segments(path);
+        out.params.clear();
+        const Node* hit = match(&amp;root_, segs, 0, out.params);
+        if (!hit) return false;
+        out.value = hit-&gt;value; out.pattern = hit-&gt;pattern;
+        return true;
+    }
+    std::vector&lt;std::string&gt; findAll(const std::string&amp; query) const {
+        ReadGuard g(mu_);
+        std::vector&lt;std::string&gt; out;
+        collect(&amp;root_, segments(query), 0, out);
+        return out;
+    }
+
+private:
+    using Params = std::vector&lt;std::pair&lt;std::string, std::string&gt;&gt;;
+    const Node* match(const Node* n, const std::vector&lt;std::string&gt;&amp; segs, size_t i, Params&amp; ps) const {
+        if (i == segs.size()) {
+            if (n-&gt;has) return n;
+            if (n-&gt;globstar &amp;&amp; n-&gt;globstar-&gt;has) { ps.emplace_back("**", ""); return n-&gt;globstar.get(); }
+            return nullptr;
+        }
+        const std::string&amp; s = segs[i];
+        auto it = n-&gt;literal.find(s);
+        if (it != n-&gt;literal.end()) if (const Node* r = match(it-&gt;second.get(), segs, i + 1, ps)) return r;
+        if (n-&gt;param) {
+            ps.emplace_back(n-&gt;paramName, s);
+            if (const Node* r = match(n-&gt;param.get(), segs, i + 1, ps)) return r;
+            ps.pop_back();
+        }
+        if (n-&gt;star) if (const Node* r = match(n-&gt;star.get(), segs, i + 1, ps)) return r;
+        if (n-&gt;globstar &amp;&amp; n-&gt;globstar-&gt;has) { ps.emplace_back("**", join(segs, i)); return n-&gt;globstar.get(); }
+        return nullptr;
+    }
+    void collect(const Node* n, const std::vector&lt;std::string&gt;&amp; segs, size_t i, std::vector&lt;std::string&gt;&amp; out) const {
+        if (i == segs.size()) { if (n-&gt;has) out.push_back(n-&gt;pattern + "=" + n-&gt;value); return; }
+        if (segs[i] == "*") {
+            for (const auto&amp; kv : n-&gt;literal) collect(kv.second.get(), segs, i + 1, out);
+        } else {
+            auto it = n-&gt;literal.find(segs[i]);
+            if (it != n-&gt;literal.end()) collect(it-&gt;second.get(), segs, i + 1, out);
+        }
+    }
+    Node root_;
+    mutable RwLock mu_;                    // guards every node
+};
+
+// ---------------- demo ----------------
+template &lt;class F&gt;
+void expectError(F f, const std::string&amp; contains) {
+    try { f(); } catch (const std::invalid_argument&amp; e) {
+        std::cout &lt;&lt; "  rejected: " &lt;&lt; e.what() &lt;&lt; "\n";
+        CHECK(std::string(e.what()).find(contains) != std::string::npos);
+        return;
+    }
+    throw std::logic_error("expected error: " + contains);
+}
+
+void seed(AutocompleteEngine&amp; e) {
+    e.record("pizza near me", 5);
+    e.record("pizza dough", 3);
+    e.record("pizza oven", 3);
+    e.record("pizzeria", 2);
+    e.record("Pumpkin   Soup", 4);           // stored as "pumpkin soup"
+    e.record("pizza near me open now", 1);
+}
+
+std::string list(const std::vector&lt;std::string&gt;&amp; v) {
+    std::string s = "[";
+    for (size_t i = 0; i &lt; v.size(); i++) s += (i ? ", " : "") + v[i];
+    return s + "]";
+}
+
+int main() {
+    std::cout &lt;&lt; "== autocomplete\n";
+    AutocompleteEngine freq(std::make_shared&lt;ByFrequency&gt;(), 3, true);
+    AutocompleteEngine recent(std::make_shared&lt;ByRecency&gt;(), 3, true);
+    seed(freq);
+    seed(recent);
+    std::cout &lt;&lt; "  [" &lt;&lt; freq.describe() &lt;&lt; "] 'piz' -&gt; " &lt;&lt; fmt(freq.suggest("piz")) &lt;&lt; "\n";
+    std::cout &lt;&lt; "  [" &lt;&lt; recent.describe() &lt;&lt; "] 'piz' -&gt; " &lt;&lt; fmt(recent.suggest("piz")) &lt;&lt; "\n";
+    CHECK(fmt(freq.suggest("piz")) == "[pizza near me(5), pizza dough(3), pizza oven(3)]");
+    CHECK(recent.suggest("piz")[0].first == "pizza near me open now");
+    std::cout &lt;&lt; "  'PI' -&gt; " &lt;&lt; fmt(freq.suggest("PI")) &lt;&lt; "   'xyz' -&gt; " &lt;&lt; fmt(freq.suggest("xyz")) &lt;&lt; "\n";
+    CHECK(freq.suggest("xyz").empty());
+
+    std::cout &lt;&lt; "== typing session (LeetCode 642 style)\n";
+    TypingSession t(freq);
+    std::string typed = "pumpkin soup#";
+    for (size_t i = 0; i &lt; typed.size(); i++) {
+        char c = typed[i];
+        Suggestions s = t.type(c);
+        if (i &lt; 2 || c == '#') std::cout &lt;&lt; "  typed '" &lt;&lt; c &lt;&lt; "' -&gt; " &lt;&lt; fmt(s) &lt;&lt; "\n";   // first 2 letters and '#'
+    }
+    std::cout &lt;&lt; "  'p' now -&gt; " &lt;&lt; fmt(freq.suggest("p")) &lt;&lt; "\n";
+    CHECK(freq.suggest("p")[1] == std::make_pair(std::string("pumpkin soup"), 5L));
+
+    std::cout &lt;&lt; "== remove 'pizza near me'\n";
+    CHECK(freq.remove("pizza near me"));
+    CHECK(!freq.remove("pizza near me"));
+    std::cout &lt;&lt; "  'piz' -&gt; " &lt;&lt; fmt(freq.suggest("piz")) &lt;&lt; "   'pizza near' -&gt; " &lt;&lt; fmt(freq.suggest("pizza near")) &lt;&lt; "\n";
+    CHECK(fmt(freq.suggest("pizza near")) == "[pizza near me open now(1)]");
+
+    std::cout &lt;&lt; "== cached top-k equals full scan (random workload)\n";
+    std::mt19937 rnd(7);
+    std::vector&lt;std::string&gt; vocab{"a", "ab", "abc", "abd", "b", "ba", "bab", "bad", "c", "ca", "cab", "cad", "dab", "dad"};
+    AutocompleteEngine cached(std::make_shared&lt;ByFrequency&gt;(), 3, true), scan(std::make_shared&lt;ByFrequency&gt;(), 3, false);
+    int mismatches = 0, ops = 2000;
+    for (int i = 0; i &lt; ops; i++) {
+        const std::string&amp; w = vocab[rnd() % vocab.size()];
+        if (rnd() % 10 == 0) { cached.remove(w); scan.remove(w); }
+        else { cached.record(w); scan.record(w); }
+        for (const char* p : {"", "a", "b", "ba", "c", "d"})
+            if (cached.suggest(p) != scan.suggest(p)) mismatches++;
+    }
+    std::cout &lt;&lt; "  " &lt;&lt; ops &lt;&lt; " ops, " &lt;&lt; mismatches &lt;&lt; " mismatches\n";
+    CHECK(mismatches == 0);
+
+    std::cout &lt;&lt; "== router\n";
+    PathTrie r;
+    r.put("/users", "listUsers");
+    r.put("/users/:id", "getUser");
+    r.put("/users/me", "currentUser");
+    r.put("/users/:id/orders/*", "ordersByStatus");
+    r.put("/static/**", "staticFiles");
+    r.put("/a/b/x", "abx");
+    r.put("/a/*/c", "anyC");
+    RouteMatch m;
+    for (const char* p : {"/users/me", "/users/42", "/users/42/orders/open", "/static/css/site.css", "/static",
+                          "/a/b/c", "//users//", "/nope"})
+        std::cout &lt;&lt; "  " &lt;&lt; p &lt;&lt; " -&gt; " &lt;&lt; (r.match(p, m) ? m.str() : "404") &lt;&lt; "\n";
+    CHECK(r.match("/users/me", m) &amp;&amp; m.value == "currentUser");
+    CHECK(r.match("/users/42", m) &amp;&amp; m.params[0].second == "42");
+    CHECK(r.match("/a/b/c", m) &amp;&amp; m.value == "anyC");
+    CHECK(r.match("/static", m) &amp;&amp; m.value == "staticFiles");
+    CHECK(!r.match("/nope", m));
+    expectError([&amp;] { r.put("/users/:id", "again"); }, "duplicate");
+    expectError([&amp;] { r.put("/users/:uid/cart", "cart"); }, "conflict");
+    expectError([&amp;] { r.put("/x/**/y", "bad"); }, "last segment");
+    expectError([&amp;] { r.match("users", m); }, "must start with /");
+
+    std::cout &lt;&lt; "== wildcard get over plain keys (key-value follow-up)\n";
+    PathTrie kv;
+    kv.put("/team/alpha/lead", "asha");
+    kv.put("/team/alpha/dev", "ben");
+    kv.put("/team/beta/lead", "chen");
+    std::cout &lt;&lt; "  /team/*/lead  -&gt; " &lt;&lt; list(kv.findAll("/team/*/lead")) &lt;&lt; "\n";
+    std::cout &lt;&lt; "  /team/alpha/* -&gt; " &lt;&lt; list(kv.findAll("/team/alpha/*")) &lt;&lt; "\n";
+    std::cout &lt;&lt; "  /*/*/*        -&gt; " &lt;&lt; kv.findAll("/*/*/*").size() &lt;&lt; " keys\n";
+    CHECK(kv.findAll("/team/*/lead").size() == 2 &amp;&amp; kv.findAll("/*/*/*").size() == 3);
+
+    std::cout &lt;&lt; "== 4 writers x 500 records while 2 readers suggest\n";
+    AutocompleteEngine shared(std::make_shared&lt;ByFrequency&gt;(), 3, true);
+    auto writer = [&amp;shared] { for (int i = 0; i &lt; 500; i++) shared.record("masala tea"); };
+    auto reader = [&amp;shared] { for (int i = 0; i &lt; 500; i++) shared.suggest("ma"); };
+#ifdef HAVE_STD_MUTEX
+    std::vector&lt;std::thread&gt; threads;
+    for (int w = 0; w &lt; 4; w++) threads.emplace_back(writer);
+    for (int q = 0; q &lt; 2; q++) threads.emplace_back(reader);
+    for (auto&amp; th : threads) th.join();
+#else
+    for (int w = 0; w &lt; 4; w++) writer();    // no std::thread on MinGW g++ 6.3: one by one
+    for (int q = 0; q &lt; 2; q++) reader();
+#endif
+    std::cout &lt;&lt; "  'ma' -&gt; " &lt;&lt; fmt(shared.suggest("ma")) &lt;&lt; "\n";
+    CHECK(shared.suggest("ma")[0].second == 2000);
+    std::cout &lt;&lt; "All " &lt;&lt; checks &lt;&lt; " checks passed\n";
+    return 0;
+}</code></pre>
+    </div>
+  </div>
+  

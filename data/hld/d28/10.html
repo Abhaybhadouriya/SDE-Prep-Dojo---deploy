@@ -1,0 +1,194 @@
+
+        <h2>Interview: driving the 45 minutes</h2>
+        <div class="callout interview"><p><b>How to answer, in plain words:</b> "First I will ask which databases, which readers, and how fresh the data must be. A quick estimate shows 50 MB a second, which is easy for Kafka, so the real problems are correctness and operations. Then I will explain why I do not poll or dual-write, and draw the pipeline: database log, Debezium, Kafka, then one reader per destination. Then I will go deep on the first snapshot, order and deletes, the replication slot risk, schema changes, and making every sink safe to repeat."</p></div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Minute</th><th>What you do</th><th>What you say</th></tr></thead>
+            <tbody>
+              <tr><td>0-5</td><td>Requirements</td><td>"Which databases, which tables, which readers, how fresh? Can we lose or repeat a change? Can we add load to the database?"</td></tr>
+              <tr><td>5-10</td><td>Estimation</td><td>"About 50,000 changes a second x 1 KB = 50 MB a second, about 4.3 TB a day. Not a throughput problem; a correctness and operations problem."</td></tr>
+              <tr><td>10-15</td><td>Why CDC</td><td>"Polling misses deletes and loads the database; dual writes are not atomic; so read the binlog or WAL."</td></tr>
+              <tr><td>15-25</td><td>Diagram</td><td>Database log → Debezium on Connect → Kafka (primary key as key, registry) → Flink → Iceberg, search sink, cache cleaner.</td></tr>
+              <tr><td>25-38</td><td>Deep dives</td><td>Snapshot handoff, order and tombstones, replication slot risk, schema changes, idempotent upserts.</td></tr>
+              <tr><td>38-45</td><td>Failures + wrap-up</td><td>Failover, binlog deletion, monitoring: connector state, database-to-Kafka delay, retained WAL, <a href="{{BASE}}interview/glossary#consumer-lag">consumer lag</a> (how far behind a reader is) per sink.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout interview"><p><b>60-second answer:</b> "I would not poll tables or dual-write. Every database already has a change log: the binlog in MySQL, the WAL in Postgres. So I run Debezium connectors on Kafka Connect, one per database. They read that log like a replica and publish one event per row change to a Kafka topic per table, keyed by primary key, so each row's changes stay in order. Schemas go through Schema Registry with backward compatibility. Each reader is its own consumer group: a Flink job upserts into Iceberg for the lake, a sink upserts Elasticsearch, a small service deletes stale cache keys. Delivery is at-least-once, so every sink is idempotent: upsert by key and skip older log positions. New tables are copied with incremental watermark snapshots, so there are no locks. The scary failure is an abandoned Postgres replication slot filling the disk, so I alert on retained WAL and cap it."</p></div>
+
+        <details class="qa" data-level="3" data-topic="hld,cdc,kafka" data-company="Amazon,Flipkart,Walmart">
+          <summary>Why not just have the application write to the database and then publish to Kafka?</summary>
+          <div class="answer">
+            <p>That is the <b>dual-write problem</b>. The two writes are not <b>atomic</b> (all-or-nothing). Two ways it goes wrong:</p>
+            <ul>
+              <li>The database commit succeeds and the Kafka publish fails (or the process crashes in between). Readers never hear about the change.</li>
+              <li>You publish first, and then the database transaction rolls back. Readers hear about a change that never happened.</li>
+            </ul>
+            <p>Retries do not fix it; they only shrink the window. CDC fixes it by making the database log the single source: if it committed, it is in the log, and the log is what we publish. For events between services, the <b>outbox pattern</b> does the same: write the business row and an outbox row in one transaction, and let Debezium publish the outbox row.</p>
+            <div class="approach"><h5>How to answer</h5><p>Name the problem, give both failure orders (commit-then-fail, publish-then-rollback), then the fix (one atomic write, carried by the log). Mention the relay is still at-least-once, so readers stay idempotent.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>Why not a distributed transaction (<a href="{{BASE}}interview/glossary#two-phase-commit">2PC</a>, two-phase commit) across the database and Kafka? (Kafka does not join <a href="{{BASE}}interview/glossary#xa">XA</a> transactions, the standard for 2PC; and 2PC is slow and fragile.)</li><li>Outbox with a poller instead of CDC? (It works, with more database load and delay; you still need to care about order.)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="3" data-topic="hld,cdc" data-company="Microsoft,Amazon">
+          <summary>How does Debezium read MySQL vs Postgres, and what must be set up on each?</summary>
+          <div class="answer">
+            <p><b>MySQL:</b> the connector registers as a replication client and reads the binlog. The server needs:</p>
+            <ul>
+              <li><code>binlog_format=ROW</code> (log the changed rows, not the SQL statements).</li>
+              <li><code>binlog_row_image=FULL</code> (the full row before and after).</li>
+              <li>GTIDs are recommended, so it can continue after a failover.</li>
+            </ul>
+            <p><b>Postgres:</b> it uses <b>logical decoding</b> (turning WAL into row changes) through a <b>replication slot</b>, normally with the built-in <code>pgoutput</code> plug-in and a publication that lists the tables. The server needs <code>wal_level=logical</code>. The slot remembers how far the connector has confirmed, and Postgres keeps WAL until then.</p>
+            <div class="approach"><h5>How to answer</h5><p>Two lines per database: how it reads, then the required settings. Then the risk of each (binlog deleted vs WAL growing).</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>Why is a statement-based binlog not enough? (Some statements give different results each time, like <code>NOW()</code> or <code>RAND()</code>, and it holds no row values.)</li><li>What about MongoDB or DynamoDB? (Change streams / DynamoDB Streams: the same idea.)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="4" data-topic="hld,cdc,kafka" data-company="Google,Uber">
+          <summary>How do you make sure the lake applies an update and a delete for the same row in the right order?</summary>
+          <div class="answer">
+            <p>Order comes from three links in a chain:</p>
+            <ol>
+              <li>The database log is in commit order.</li>
+              <li>Debezium keys each event by primary key, and Kafka keeps one partition's messages in order. So all events for row 1042 are in one partition, in order.</li>
+              <li>The Flink job keys by the same primary key, so one task applies them in order, and the Iceberg upsert writes the last state per key per commit.</li>
+            </ol>
+            <p>For safety, the sink also stores the source position (LSN) and ignores any event older than what it has. That protects against replays and against an old snapshot row arriving late.</p>
+            <div class="approach"><h5>How to answer</h5><p>Walk the chain link by link and show order is kept at each one. Then say where it is <i>not</i> kept (across tables, after a partition-count change).</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>What if you increase the partitions of the topic? (hash(key) mod N changes, so new changes for a row can land on a different partition than its older ones, and a reader may apply them out of order. Pick the count up front. If you must grow, create a new topic and re-snapshot into it.)</li><li>What if the primary key itself is updated? (Debezium sends a delete + tombstone for the old key and a create for the new key, on two partitions, so for a moment readers see both rows or neither. Sinks must tolerate that, or forbid primary-key updates.)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="4" data-topic="hld,cdc" data-company="Netflix,Amazon">
+          <summary>A new team needs the full history of a 3 TB table. How do you get it to them without hurting production?</summary>
+          <div class="answer">
+            <p>Two options:</p>
+            <ul>
+              <li><b>Cheap path:</b> if a compacted "latest state" topic exists, they simply read it from the beginning. Kafka already holds the latest row per key.</li>
+              <li><b>Otherwise:</b> trigger an <b>incremental snapshot</b> for that table through the signal table. Debezium reads it in primary-key chunks while streaming continues, and uses low and high watermarks to drop chunk rows that changed in the meantime (the DBLog technique).</li>
+            </ul>
+            <p>Protect the source: read from a replica if supported, keep chunks small, and run it outside peak hours. No table locks, and the main stream never stops.</p>
+            <div class="approach"><h5>How to answer</h5><p>Offer the cheap path (compacted topic) first, then the snapshot method, then how you protect the source (chunks, throttling, off-peak).</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>Explain exactly why watermarks prevent old values overwriting new ones. (The chunk is read between a LOW and a HIGH marker written into the log. Any row that also appears as a log event between the markers is dropped from the chunk, because the log event is newer. So a snapshot row is sent only if nothing changed it during the read; it can never overwrite a newer change.)</li><li>Why not just <code>mysqldump</code> (MySQL's export tool)? (No clean handoff to the stream; it needs locks or long transactions.)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="4" data-topic="hld,cdc,postgres" data-company="Microsoft,Walmart">
+          <summary>The Postgres primary's disk went from 40% to 95% overnight. CDC is involved. What happened?</summary>
+          <div class="answer">
+            <p>Most likely an inactive replication slot. The connector stopped (crash, pause, or deleted without dropping the slot), so Postgres kept every WAL file since then.</p>
+            <ol>
+              <li><b>Confirm</b> with <code>pg_replication_slots</code>: <code>active = f</code>, large retained WAL.</li>
+              <li><b>Fix now:</b> restart the connector if it can catch up quickly, or drop the slot to free the disk (then re-snapshot).</li>
+              <li><b>Prevent:</b> alerts on retained WAL and connector state, <code>max_slot_wal_keep_size</code>, Debezium heartbeats for quiet databases, and a runbook that always drops slots of retired connectors.</li>
+            </ol>
+            <div class="approach"><h5>How to answer</h5><p>Make it stable first (free disk), confirm with one query, then prevention. Say you would rather lose the slot (re-snapshot) than lose the primary.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>Why do heartbeats help on a database with no traffic on the captured tables? (Debezium writes to a heartbeat table or sends heartbeat events, so the slot's confirmed position keeps moving and Postgres can free WAL that other, busy tables created. Without it the slot stands still and WAL piles up.)</li><li>What is MySQL's version of this risk? (The binlog is deleted on a timer, so the connector must re-snapshot.)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="4" data-topic="hld,cdc,schema" data-company="Amazon,Google">
+          <summary>A developer renames a column in the orders table. What happens to the pipeline?</summary>
+          <div class="answer">
+            <p>Debezium sends events with the new field name and tries to register a new schema. Under BACKWARD compatibility, a rename registers as "delete old field + add new field".</p>
+            <ul>
+              <li>If the new column is nullable (optional, default null), the registry <b>accepts</b> it. Old readers silently stop seeing the old field. That is the real danger.</li>
+              <li>If the new column is NOT NULL with no default, the registry rejects it and the connector fails loudly.</li>
+              <li>FULL / FULL_TRANSITIVE compatibility would catch the silent case.</li>
+            </ul>
+            <p>To do it safely, use <b>expand and contract</b>: add the new column, write both, move readers over, then drop the old one. Longer term, put a contract layer in front: outbox events, or a stream job that maps raw table events to a stable, versioned schema, so internal changes do not break readers.</p>
+            <div class="approach"><h5>How to answer</h5><p>Say what technically happens, then the safe migration, then the long-term fix (a contract layer).</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>BACKWARD vs FORWARD vs FULL? (BACKWARD = the new schema can read data written with the old one, so upgrade readers first. FORWARD = the old schema can read data written with the new one, so upgrade writers first. FULL = both. The _TRANSITIVE variants check against every older version, not just the last.)</li><li>How does Iceberg handle a renamed column? (Columns are tracked by ID, so a rename only changes metadata.)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="3" data-topic="hld,cdc,cache" data-company="Flipkart,Amazon">
+          <summary>How would you use CDC to keep a Redis cache correct?</summary>
+          <div class="answer">
+            <p>A small reader takes the change topic and <b>deletes</b> the cache key for each changed row (<code>DEL product:77</code>). The next read misses the cache and loads from the database.</p>
+            <p>Why delete and not set? Events can repeat or be slightly reordered across restarts. A delete is always safe; a set could write an older value. Debezium's own blog describes CDC-driven cache invalidation. This replaces fragile "app updates the database, then the cache" code, which has the same dual-write race.</p>
+            <div class="approach"><h5>How to answer</h5><p>Delete, not set, and why. Mention the small staleness window (seconds), and that a <a href="{{BASE}}interview/glossary#ttl">TTL</a> (an expiry time on each key) is still a good safety net.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>A read refills the cache from a replica that is behind, right after the delete. How do you avoid that? (Read from the primary on a miss for <a href="{{BASE}}interview/glossary#hot-partition">hot keys</a> (keys with much more traffic than others), or store a version with each value.)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="5" data-topic="hld,cdc,kafka" data-company="Shopify,Uber">
+          <summary>You have 100+ MySQL shards. How do you organise connectors and topics?</summary>
+          <div class="answer">
+            <p>Start from "one log = one task": one connector per shard, because each shard has its own binlog.</p>
+            <ul>
+              <li><b>Placement:</b> run them on a Kafka Connect cluster on Kubernetes, managed as files (Strimzi <code>KafkaConnector</code> resources generated from a list of shards). Spread connectors across workers.</li>
+              <li><b>Topics:</b> either one topic per shard per table, or send all shards of a table into one topic with the shard ID in the key (key = shard + primary key). The second keeps per-row order and gives readers one stream.</li>
+              <li><b>Automation:</b> keep connector configs identical through templates; watch the delay per connector.</li>
+            </ul>
+            <p>Shopify reported about 150 connectors on 12 Connect pods for 100+ shards.</p>
+            <div class="approach"><h5>How to answer</h5><p>"One log = one task", then placement, then the topic layout trade-off (many topics vs one merged topic), then automation.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>What happens when a shard is split? (New connectors, snapshot the new shard; keys must still be unique.)</li><li>How do you spot one shard falling behind? (Delay per connector, in time: compare the source commit time in each event with now, per shard, and alert on the worst shard. An average across shards hides one stuck connector. Also watch retained WAL or binlog per connector.)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="4" data-topic="hld,cdc,lakehouse" data-company="Google,Microsoft">
+          <summary>Why Iceberg (or Hudi or Delta) and not just Parquet files in S3?</summary>
+          <div class="answer">
+            <p>Plain Parquet folders have no transactions:</p>
+            <ul>
+              <li>A reader can see half-written files.</li>
+              <li>There is no safe way to update or delete a row.</li>
+              <li>Listing millions of files is slow.</li>
+            </ul>
+            <p>A table format adds a metadata layer. Each commit creates a new <b>snapshot</b> that points to an exact set of data files and delete files. So readers always see a complete table, writers can upsert (v2 delete files), you get time travel and schema changes, and query engines skip files using stored statistics. The cost is maintenance: compaction, expiring snapshots and cleaning up orphan files.</p>
+            <div class="approach"><h5>How to answer</h5><p>List what plain files lack (all-or-nothing writes, updates, metadata), then what the table format gives, then the maintenance cost.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>Copy-on-write vs merge-on-read? (Copy-on-write rewrites the affected data files on every upsert: slow writes, fast reads. Merge-on-read writes small delete and change files and merges them when you query: fast writes, slower reads until compaction runs.)</li><li>How fresh can the lake be? (Limited by the commit interval: minutes, not seconds.)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="3" data-topic="hld,cdc,kafka" data-company="Amazon,Walmart">
+          <summary>What do you monitor for a CDC pipeline?</summary>
+          <div class="answer">
+            <p>Go link by link:</p>
+            <ul>
+              <li><b>Per connector:</b> task state, and <b>source-to-Kafka delay</b> (the Kafka message time minus the <code>source.ts_ms</code> commit time).</li>
+              <li><b>Per database:</b> retained WAL per slot (Postgres) or binlog position lag (MySQL).</li>
+              <li><b>Per sink:</b> consumer lag in <b>time</b>, error and <a href="{{BASE}}interview/glossary#dlq">DLQ</a> (dead-letter queue: where failed messages go) rate, and end-to-end freshness (newest row time in the lake or index).</li>
+              <li><b>Correctness:</b> daily row counts or checksums per table, source vs lake, with an alert when they differ.</li>
+            </ul>
+            <div class="approach"><h5>How to answer</h5><p>Go link by link (source, connector, Kafka, sink), then say "and I check correctness with a daily comparison". Interviewers like that last line.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>Why lag in time rather than in messages? (A message count means nothing without the rate. Example: 60,000 messages behind at 1,000 a second = 60 seconds; at 100 a second = 10 minutes.)</li></ul></div>
+          </div>
+        </details>
+
+        <h3>Common mistakes</h3>
+        <ul>
+          <li>Proposing dual writes from the app, or polling with <code>updated_at</code>, without saying what they miss (deletes, atomicity).</li>
+          <li>Claiming "exactly-once end to end" without explaining idempotent sinks.</li>
+          <li>Forgetting the first snapshot, or not knowing how the snapshot and the stream hand off.</li>
+          <li>Ignoring the replication slot or binlog retention risk: the classic real outage.</li>
+          <li>Publishing raw tables as the public contract between services, with no schema rules.</li>
+          <li>Random or missing keys on change topics, which destroys per-row order.</li>
+          <li>No compaction plan for the lake, so it slows down a little more every day.</li>
+        </ul>
+
+        <div class="scenario">
+          <h4>Scenario: the search index shows cancelled orders as active</h4>
+          <div class="situation"><p>Support reports that orders cancelled hours ago still show as "PLACED" in the order search tool. The database is correct. CDC is supposed to keep Elasticsearch in sync.</p></div>
+          <div class="bad"><p>Weak answer: "Re-index everything from the database every night."</p></div>
+          <div class="good"><p>Strong answer: "Find which link is behind.</p>
+            <ol>
+              <li>Connector status and source-to-Kafka delay tell me if events are being produced. If the event for that order is in the topic (I can look it up by key), the problem is downstream.</li>
+              <li>Then the search sink's consumer lag and DLQ. Maybe the sink fails on a mapping error and sends these events to a dead-letter topic. Or the lag is hours because Elasticsearch is rejecting bulk writes.</li>
+              <li>Fix the cause, then replay: move the sink group's position back to before the incident. That is safe because the sink upserts by order ID.</li>
+              <li>Add alerts on sink lag in time and DLQ rate, plus a daily count comparison."</li>
+            </ol></div>
+          <div class="followups"><h5>Likely follow-ups</h5><ul><li>The event is missing from the topic entirely. Now what? (Check connector filters and the table include list, or whether the slot was invalidated; then run an incremental snapshot.)</li></ul></div>
+        </div>
+
+        <div class="scenario">
+          <h4>Scenario: database failover during Big Billion Days</h4>
+          <div class="situation"><p>During Flipkart-style Big Billion Days (a huge annual sale), the MySQL primary for shard 17 fails and a replica is promoted. The Debezium connector for shard 17 starts failing with "could not find binlog position".</p></div>
+          <div class="bad"><p>Weak answer: "Delete the connector and create it again with a snapshot."</p></div>
+          <div class="good"><p>Strong answer: "Binlog file names and positions differ between servers, so a position from the old primary means nothing on the new one. With GTIDs turned on, the connector resumes by transaction ID on the new primary. That is why GTIDs are a requirement in my design. If GTIDs were not on, I would point the connector at the new primary and run an incremental snapshot for the shard 17 tables. I accept some repeats (sinks are idempotent) rather than a full blocking snapshot during peak traffic."</p></div>
+          <div class="followups"><h5>Likely follow-ups</h5><ul><li>How do you test failover before the sale? (A "game day": a planned practice failover on a staging shard.)</li></ul></div>
+        </div>
+      

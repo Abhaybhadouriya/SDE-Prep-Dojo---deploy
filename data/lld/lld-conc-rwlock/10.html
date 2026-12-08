@@ -1,0 +1,912 @@
+
+  <h2>Code: the full runnable demo</h2>
+  <p>One program per language, from <code>lld-code/lld-conc-rwlock/</code> (<code>java/RwDemo.java</code>, <code>go/demo/main.go</code>, <code>cpp/rw_demo.cpp</code>). Each one runs four experiments: (1) readers share an RW lock, and an upgrade is refused; (2) a writer arrives while readers keep coming, on three different locks; (3) optimistic reads; (4) an immutable snapshot.</p>
+  <p class="small"><b>How these were run.</b> Java 21 and Go 1.27 on Windows. The C++ needs a compiler with <code>std::thread</code>: we built it with <code>g++ -std=c++14 -O2 -Wall -pthread</code> (g++ 13.3) in WSL Ubuntu 24.04 (WSL = Windows Subsystem for Linux). The old MinGW.org g++ 6.3 found on many Windows machines has no <code>std::thread</code> or <code>std::mutex</code> and fails with "<code>'mutex' in namespace 'std' does not name a type</code>". Timings and retry counts change on every run.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.concurrent.locks.StampedLock;
+
+// Read-write locks, optimistic reads and snapshots in one runnable demo.
+// Run: javac RwDemo.java &amp;&amp; java RwDemo
+public class RwDemo {
+
+    // ---- 1. A cache guarded by a read-write lock ----
+    static class RwCache {
+        private final Map&lt;String, String&gt; map = new HashMap&lt;&gt;();
+        private final ReentrantReadWriteLock rw = new ReentrantReadWriteLock();
+        private final AtomicInteger inside = new AtomicInteger();   // readers inside right now
+        final AtomicInteger maxInside = new AtomicInteger();         // the most we ever saw
+
+        String get(String key) {
+            rw.readLock().lock();
+            try {
+                int n = inside.incrementAndGet();
+                maxInside.accumulateAndGet(n, Math::max);
+                sleep(2);                                  // pretend the read takes 2 ms
+                inside.decrementAndGet();
+                return map.get(key);
+            } finally {
+                rw.readLock().unlock();
+            }
+        }
+
+        void put(String key, String value) {
+            rw.writeLock().lock();
+            try {
+                map.put(key, value);
+            } finally {
+                rw.writeLock().unlock();
+            }
+        }
+
+        // Upgrade (read -&gt; write) is not allowed: the writer waits for ALL readers, including us.
+        boolean tryUpgrade() throws InterruptedException {
+            rw.readLock().lock();
+            try {
+                boolean got = rw.writeLock().tryLock(200, TimeUnit.MILLISECONDS); // lock() would hang forever
+                if (got) rw.writeLock().unlock();
+                return got;
+            } finally {
+                rw.readLock().unlock();
+            }
+        }
+    }
+
+    // ---- 2. Three read-write locks, to show writer starvation ----
+    interface RwLock {
+        void lockRead() throws InterruptedException;
+        void unlockRead();
+        void lockWrite() throws InterruptedException;
+        void unlockWrite();
+    }
+
+    // Reader-preferring: a reader gets in whenever no writer HOLDS the lock.
+    static class NaiveRwLock implements RwLock {
+        private int readers = 0;
+        private boolean writing = false;
+
+        public synchronized void lockRead() throws InterruptedException {
+            while (writing) wait();
+            readers++;
+        }
+        public synchronized void unlockRead() {
+            readers--;
+            if (readers == 0) notifyAll();
+        }
+        public synchronized void lockWrite() throws InterruptedException {
+            while (writing || readers &gt; 0) wait();
+            writing = true;
+        }
+        public synchronized void unlockWrite() {
+            writing = false;
+            notifyAll();
+        }
+    }
+
+    // Writer-preferring: new readers also wait while a writer is WAITING.
+    static class WriterFirstRwLock implements RwLock {
+        private int readers = 0;
+        private int writersWaiting = 0;
+        private boolean writing = false;
+
+        public synchronized void lockRead() throws InterruptedException {
+            while (writing || writersWaiting &gt; 0) wait();
+            readers++;
+        }
+        public synchronized void unlockRead() {
+            readers--;
+            if (readers == 0) notifyAll();
+        }
+        public synchronized void lockWrite() throws InterruptedException {
+            writersWaiting++;
+            try {
+                while (writing || readers &gt; 0) wait();
+            } catch (InterruptedException e) {
+                writersWaiting--;      // we gave up: let the readers we held back go in
+                notifyAll();
+                throw e;
+            }
+            writersWaiting--;
+            writing = true;
+        }
+        public synchronized void unlockWrite() {
+            writing = false;
+            notifyAll();
+        }
+    }
+
+    // The library lock, wrapped so it fits the same interface.
+    static class LibraryRwLock implements RwLock {
+        private final ReentrantReadWriteLock rw = new ReentrantReadWriteLock();
+        public void lockRead() { rw.readLock().lock(); }
+        public void unlockRead() { rw.readLock().unlock(); }
+        public void lockWrite() { rw.writeLock().lock(); }
+        public void unlockWrite() { rw.writeLock().unlock(); }
+    }
+
+    // 4 readers keep the lock busy for about 1 s. A writer arrives at 100 ms. How long does it wait?
+    static long writerWaitMs(RwLock lock) throws InterruptedException {
+        AtomicBoolean stop = new AtomicBoolean(false);
+        List&lt;Thread&gt; readers = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; 4; i++) {
+            final int offset = i;
+            Thread t = new Thread(() -&gt; {
+                sleep(offset);                             // start at different times so reads overlap
+                while (!stop.get()) {
+                    try {
+                        lock.lockRead();
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    try {
+                        sleep(4);                          // each read takes 4 ms
+                    } finally {
+                        lock.unlockRead();
+                    }
+                }
+            });
+            readers.add(t);
+            t.start();
+        }
+        sleep(100);
+        long start = System.nanoTime();
+        Thread writer = new Thread(() -&gt; {
+            try {
+                lock.lockWrite();
+                lock.unlockWrite();
+            } catch (InterruptedException ignored) {
+            }
+        });
+        writer.start();
+        writer.join(1200);                                 // give up watching after 1.2 s
+        stop.set(true);                                    // readers stop arriving
+        writer.join();
+        long waited = (System.nanoTime() - start) / 1_000_000;
+        for (Thread t : readers) t.join();
+        return waited;
+    }
+
+    // ---- 3. Optimistic reads with StampedLock ----
+    static class Point {
+        private int x = 0, y = 0;                          // rule: x == y after every move
+        private final StampedLock sl = new StampedLock();
+        long fallbacks = 0;                                // only the main thread reads, so a plain long is fine
+
+        void move() {
+            long stamp = sl.writeLock();
+            try {
+                x++;
+                y++;
+            } finally {
+                sl.unlockWrite(stamp);
+            }
+        }
+
+        int[] read() {
+            long stamp = sl.tryOptimisticRead();           // no lock: just a version number
+            int cx = x, cy = y;                            // copy into locals first
+            if (!sl.validate(stamp)) {                     // a writer ran in between: the copy may be mixed
+                fallbacks++;
+                stamp = sl.readLock();                     // fall back to a real read lock
+                try {
+                    cx = x;
+                    cy = y;
+                } finally {
+                    sl.unlockRead(stamp);
+                }
+            }
+            return new int[] {cx, cy};                     // only now use the values
+        }
+    }
+
+    // ---- 4. Immutable snapshot behind an AtomicReference: readers never lock ----
+    record Config(Map&lt;String, String&gt; flags, long version) {
+        Config with(String key, String value) {
+            Map&lt;String, String&gt; copy = new HashMap&lt;&gt;(flags);
+            copy.put(key, value);
+            return new Config(Map.copyOf(copy), version + 1);   // a new, read-only object
+        }
+    }
+
+    static final AtomicReference&lt;Config&gt; CONFIG =
+            new AtomicReference&lt;&gt;(new Config(Map.of("dark-mode", "off"), 1));
+
+    static String flag(String key) {
+        return CONFIG.get().flags().get(key);              // one read of the reference, no lock
+    }
+
+    static void setFlag(String key, String value) {
+        CONFIG.updateAndGet(c -&gt; c.with(key, value));      // copy, change, swap (retries if two writers race)
+    }
+
+    static void sleep(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.println("1) read-write lock: readers share, writers wait");
+        RwCache cache = new RwCache();
+        cache.put("route", "v1");
+        List&lt;Thread&gt; readers = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; 8; i++) {
+            Thread t = new Thread(() -&gt; {
+                for (int k = 0; k &lt; 5; k++) cache.get("route");
+            });
+            readers.add(t);
+            t.start();
+        }
+        for (Thread t : readers) t.join();
+        System.out.println("  most readers inside at once: " + cache.maxInside.get() + " (a plain lock allows 1)");
+        System.out.println("  upgrade read -&gt; write granted? " + cache.tryUpgrade());
+
+        System.out.println("2) a writer arrives while 4 readers keep coming");
+        System.out.println("  naive reader-first lock : writer waited " + writerWaitMs(new NaiveRwLock()) + " ms");
+        System.out.println("  writer-first lock       : writer waited " + writerWaitMs(new WriterFirstRwLock()) + " ms");
+        System.out.println("  ReentrantReadWriteLock  : writer waited " + writerWaitMs(new LibraryRwLock()) + " ms");
+
+        System.out.println("3) optimistic reads (StampedLock)");
+        Point p = new Point();
+        AtomicBoolean stop = new AtomicBoolean(false);
+        Thread mover = new Thread(() -&gt; {
+            while (!stop.get()) {
+                p.move();
+                sleep(1);
+            }
+        });
+        mover.start();
+        int reads = 2_000_000, torn = 0;
+        for (int i = 0; i &lt; reads; i++) {
+            int[] xy = p.read();
+            if (xy[0] != xy[1]) torn++;
+        }
+        stop.set(true);
+        mover.join();
+        System.out.println("  " + reads + " reads, " + p.fallbacks + " had to retry, torn reads = " + torn);
+
+        System.out.println("4) immutable snapshot + atomic reference");
+        Config before = CONFIG.get();                      // an old reader keeps this one
+        setFlag("dark-mode", "on");
+        System.out.println("  old reader still sees " + before.flags().get("dark-mode") + " (v" + before.version()
+                + "), new readers see " + flag("dark-mode") + " (v" + CONFIG.get().version() + ")");
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// Read-write locks, optimistic reads and snapshots in one runnable demo.
+// Run: go run ./demo
+package main
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// ---- 1. A cache guarded by a read-write lock ----
+type RwCache struct {
+	rw        sync.RWMutex
+	data      map[string]string
+	inside    atomic.Int32 // readers inside right now
+	maxInside atomic.Int32 // the most we ever saw
+}
+
+func (c *RwCache) Get(key string) string {
+	c.rw.RLock()
+	defer c.rw.RUnlock()
+	n := c.inside.Add(1)
+	for {
+		old := c.maxInside.Load()
+		if n &lt;= old || c.maxInside.CompareAndSwap(old, n) {
+			break
+		}
+	}
+	time.Sleep(2 * time.Millisecond) // pretend the read takes 2 ms
+	c.inside.Add(-1)
+	return c.data[key]
+}
+
+func (c *RwCache) Put(key, value string) {
+	c.rw.Lock()
+	defer c.rw.Unlock()
+	c.data[key] = value
+}
+
+// Upgrade (read -&gt; write) is not allowed: the writer waits for ALL readers, including us.
+func (c *RwCache) TryUpgrade() bool {
+	c.rw.RLock()
+	defer c.rw.RUnlock()
+	got := c.rw.TryLock() // Lock() here would hang forever
+	if got {
+		c.rw.Unlock()
+	}
+	return got
+}
+
+// ---- 2. Three read-write locks, to show writer starvation ----
+type RwLock interface {
+	RLock()
+	RUnlock()
+	Lock()
+	Unlock()
+}
+
+// Reader-preferring: a reader gets in whenever no writer HOLDS the lock.
+type NaiveRwLock struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	readers int
+	writing bool
+}
+
+func NewNaiveRwLock() *NaiveRwLock {
+	l := &amp;NaiveRwLock{}
+	l.cond = sync.NewCond(&amp;l.mu)
+	return l
+}
+
+func (l *NaiveRwLock) RLock() {
+	l.mu.Lock()
+	for l.writing {
+		l.cond.Wait()
+	}
+	l.readers++
+	l.mu.Unlock()
+}
+
+func (l *NaiveRwLock) RUnlock() {
+	l.mu.Lock()
+	l.readers--
+	if l.readers == 0 {
+		l.cond.Broadcast()
+	}
+	l.mu.Unlock()
+}
+
+func (l *NaiveRwLock) Lock() {
+	l.mu.Lock()
+	for l.writing || l.readers &gt; 0 {
+		l.cond.Wait()
+	}
+	l.writing = true
+	l.mu.Unlock()
+}
+
+func (l *NaiveRwLock) Unlock() {
+	l.mu.Lock()
+	l.writing = false
+	l.cond.Broadcast()
+	l.mu.Unlock()
+}
+
+// Writer-preferring: new readers also wait while a writer is WAITING.
+type WriterFirstRwLock struct {
+	mu             sync.Mutex
+	cond           *sync.Cond
+	readers        int
+	writersWaiting int
+	writing        bool
+}
+
+func NewWriterFirstRwLock() *WriterFirstRwLock {
+	l := &amp;WriterFirstRwLock{}
+	l.cond = sync.NewCond(&amp;l.mu)
+	return l
+}
+
+func (l *WriterFirstRwLock) RLock() {
+	l.mu.Lock()
+	for l.writing || l.writersWaiting &gt; 0 {
+		l.cond.Wait()
+	}
+	l.readers++
+	l.mu.Unlock()
+}
+
+func (l *WriterFirstRwLock) RUnlock() {
+	l.mu.Lock()
+	l.readers--
+	if l.readers == 0 {
+		l.cond.Broadcast()
+	}
+	l.mu.Unlock()
+}
+
+func (l *WriterFirstRwLock) Lock() {
+	l.mu.Lock()
+	l.writersWaiting++
+	for l.writing || l.readers &gt; 0 {
+		l.cond.Wait()
+	}
+	l.writersWaiting--
+	l.writing = true
+	l.mu.Unlock()
+}
+
+func (l *WriterFirstRwLock) Unlock() {
+	l.mu.Lock()
+	l.writing = false
+	l.cond.Broadcast()
+	l.mu.Unlock()
+}
+
+// 4 readers keep the lock busy for about 1 s. A writer arrives at 100 ms. How long does it wait?
+func writerWaitMs(lock RwLock) int64 {
+	var stop atomic.Bool
+	var readers sync.WaitGroup
+	for i := 0; i &lt; 4; i++ {
+		readers.Add(1)
+		go func(offset int) {
+			defer readers.Done()
+			time.Sleep(time.Duration(offset) * time.Millisecond) // start at different times
+			for !stop.Load() {
+				lock.RLock()
+				time.Sleep(4 * time.Millisecond) // each read takes 4 ms
+				lock.RUnlock()
+			}
+		}(i)
+	}
+	time.Sleep(100 * time.Millisecond)
+	start := time.Now()
+	done := make(chan struct{})
+	go func() {
+		lock.Lock()
+		lock.Unlock()
+		close(done)
+	}()
+	select {
+	case &lt;-done:
+	case &lt;-time.After(1200 * time.Millisecond): // give up watching after 1.2 s
+	}
+	stop.Store(true) // readers stop arriving
+	&lt;-done
+	waited := time.Since(start).Milliseconds()
+	readers.Wait()
+	return waited
+}
+
+// ---- 3. Optimistic reads: Go has no StampedLock, so we write a seqlock ----
+type SeqPoint struct {
+	writers sync.Mutex    // writers still take turns
+	seq     atomic.Uint64 // even = quiet, odd = a write is in progress
+	x, y    atomic.Int64  // rule: x == y after every move
+}
+
+func (p *SeqPoint) Move() {
+	p.writers.Lock()
+	p.seq.Add(1) // now odd: writing
+	p.x.Add(1)
+	p.y.Add(1)
+	p.seq.Add(1) // even again: done
+	p.writers.Unlock()
+}
+
+// Read returns a consistent (x, y) and how many times it had to retry.
+func (p *SeqPoint) Read() (x, y int64, retries int) {
+	for {
+		s1 := p.seq.Load()
+		if s1%2 == 1 { // a writer is busy: try again
+			retries++
+			continue
+		}
+		x, y = p.x.Load(), p.y.Load()
+		if p.seq.Load() == s1 { // nobody wrote while we copied
+			return x, y, retries
+		}
+		retries++
+	}
+}
+
+// ---- 4. Immutable snapshot behind an atomic pointer: readers never lock ----
+type Config struct {
+	Flags   map[string]string // never changed after the Config is published
+	Version int64
+}
+
+func (c *Config) With(key, value string) *Config {
+	copied := make(map[string]string, len(c.Flags)+1)
+	for k, v := range c.Flags {
+		copied[k] = v
+	}
+	copied[key] = value
+	return &amp;Config{Flags: copied, Version: c.Version + 1}
+}
+
+var current atomic.Pointer[Config]
+
+func flag(key string) string {
+	return current.Load().Flags[key] // one atomic load, no lock
+}
+
+func setFlag(key, value string) {
+	for { // copy, change, swap; retry if another writer swapped first
+		old := current.Load()
+		if current.CompareAndSwap(old, old.With(key, value)) {
+			return
+		}
+	}
+}
+
+func main() {
+	fmt.Println("1) read-write lock: readers share, writers wait")
+	cache := &amp;RwCache{data: map[string]string{}}
+	cache.Put("route", "v1")
+	var wg sync.WaitGroup
+	for i := 0; i &lt; 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for k := 0; k &lt; 5; k++ {
+				cache.Get("route")
+			}
+		}()
+	}
+	wg.Wait()
+	fmt.Printf("  most readers inside at once: %d (a plain lock allows 1)\n", cache.maxInside.Load())
+	fmt.Println("  upgrade read -&gt; write granted?", cache.TryUpgrade())
+
+	fmt.Println("2) a writer arrives while 4 readers keep coming")
+	fmt.Printf("  naive reader-first lock : writer waited %d ms\n", writerWaitMs(NewNaiveRwLock()))
+	fmt.Printf("  writer-first lock       : writer waited %d ms\n", writerWaitMs(NewWriterFirstRwLock()))
+	fmt.Printf("  sync.RWMutex            : writer waited %d ms\n", writerWaitMs(&amp;sync.RWMutex{}))
+
+	fmt.Println("3) optimistic reads (seqlock)")
+	p := &amp;SeqPoint{}
+	var stop atomic.Bool
+	moverDone := make(chan struct{})
+	go func() {
+		for !stop.Load() {
+			p.Move()
+			time.Sleep(time.Millisecond)
+		}
+		close(moverDone)
+	}()
+	reads, retries, torn := 2000000, 0, 0
+	for i := 0; i &lt; reads; i++ {
+		x, y, r := p.Read()
+		retries += r
+		if x != y {
+			torn++
+		}
+	}
+	stop.Store(true)
+	&lt;-moverDone
+	fmt.Printf("  %d reads, %d had to retry, torn reads = %d\n", reads, retries, torn)
+
+	fmt.Println("4) immutable snapshot + atomic pointer")
+	current.Store(&amp;Config{Flags: map[string]string{"dark-mode": "off"}, Version: 1})
+	before := current.Load() // an old reader keeps this one
+	setFlag("dark-mode", "on")
+	fmt.Printf("  old reader still sees %s (v%d), new readers see %s (v%d)\n",
+		before.Flags["dark-mode"], before.Version, flag("dark-mode"), current.Load().Version)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Read-write locks, optimistic reads and snapshots in one runnable demo (C++14).
+// Build: g++ -std=c++14 -O2 -Wall -pthread rw_demo.cpp -o rw_demo &amp;&amp; ./rw_demo
+// Needs a g++ with std::thread (Linux, WSL, or MinGW-w64 "posix"); the old MinGW.org g++ 6.3 has none.
+#include &lt;algorithm&gt;
+#include &lt;atomic&gt;
+#include &lt;chrono&gt;
+#include &lt;condition_variable&gt;
+#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;mutex&gt;
+#include &lt;shared_mutex&gt;
+#include &lt;string&gt;
+#include &lt;thread&gt;
+#include &lt;vector&gt;
+
+using Clock = std::chrono::steady_clock;
+
+void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+// ---- 1. A cache guarded by a read-write lock ----
+class RwCache {
+public:
+    std::string get(const std::string&amp; key) {
+        std::shared_lock&lt;std::shared_timed_mutex&gt; lk(rw_);
+        int n = ++inside_;
+        int old = maxInside.load();
+        while (n &gt; old &amp;&amp; !maxInside.compare_exchange_weak(old, n)) {}
+        sleepMs(2);                                     // pretend the read takes 2 ms
+        --inside_;
+        auto it = map_.find(key);
+        return it == map_.end() ? "" : it-&gt;second;
+    }
+    void put(const std::string&amp; key, const std::string&amp; value) {
+        std::unique_lock&lt;std::shared_timed_mutex&gt; lk(rw_);
+        map_[key] = value;
+    }
+    // Upgrade is not allowed. In C++ even TRYING it from the same thread is undefined behaviour,
+    // so we hold the read lock here and let a second thread try to write.
+    bool writerGetsInWhileWeRead() {
+        std::shared_lock&lt;std::shared_timed_mutex&gt; lk(rw_);
+        bool got = false;
+        std::thread w([this, &amp;got] {
+            got = rw_.try_lock_for(std::chrono::milliseconds(200));
+            if (got) rw_.unlock();
+        });
+        w.join();
+        return got;
+    }
+    std::atomic&lt;int&gt; maxInside{0};                      // the most readers we ever saw
+private:
+    std::shared_timed_mutex rw_;
+    std::map&lt;std::string, std::string&gt; map_;
+    std::atomic&lt;int&gt; inside_{0};                        // readers inside right now
+};
+
+// ---- 2. Three read-write locks, to show writer starvation ----
+class RwLock {
+public:
+    virtual ~RwLock() {}
+    virtual void lockRead() = 0;
+    virtual void unlockRead() = 0;
+    virtual void lockWrite() = 0;
+    virtual void unlockWrite() = 0;
+};
+
+// Reader-preferring: a reader gets in whenever no writer HOLDS the lock.
+class NaiveRwLock : public RwLock {
+public:
+    void lockRead() override {
+        std::unique_lock&lt;std::mutex&gt; lk(m_);
+        cv_.wait(lk, [this] { return !writing_; });
+        ++readers_;
+    }
+    void unlockRead() override {
+        std::lock_guard&lt;std::mutex&gt; lk(m_);
+        if (--readers_ == 0) cv_.notify_all();
+    }
+    void lockWrite() override {
+        std::unique_lock&lt;std::mutex&gt; lk(m_);
+        cv_.wait(lk, [this] { return !writing_ &amp;&amp; readers_ == 0; });
+        writing_ = true;
+    }
+    void unlockWrite() override {
+        std::lock_guard&lt;std::mutex&gt; lk(m_);
+        writing_ = false;
+        cv_.notify_all();
+    }
+private:
+    std::mutex m_;
+    std::condition_variable cv_;
+    int readers_ = 0;
+    bool writing_ = false;
+};
+
+// Writer-preferring: new readers also wait while a writer is WAITING.
+class WriterFirstRwLock : public RwLock {
+public:
+    void lockRead() override {
+        std::unique_lock&lt;std::mutex&gt; lk(m_);
+        cv_.wait(lk, [this] { return !writing_ &amp;&amp; writersWaiting_ == 0; });
+        ++readers_;
+    }
+    void unlockRead() override {
+        std::lock_guard&lt;std::mutex&gt; lk(m_);
+        if (--readers_ == 0) cv_.notify_all();
+    }
+    void lockWrite() override {
+        std::unique_lock&lt;std::mutex&gt; lk(m_);
+        ++writersWaiting_;
+        cv_.wait(lk, [this] { return !writing_ &amp;&amp; readers_ == 0; });
+        --writersWaiting_;
+        writing_ = true;
+    }
+    void unlockWrite() override {
+        std::lock_guard&lt;std::mutex&gt; lk(m_);
+        writing_ = false;
+        cv_.notify_all();
+    }
+private:
+    std::mutex m_;
+    std::condition_variable cv_;
+    int readers_ = 0;
+    int writersWaiting_ = 0;
+    bool writing_ = false;
+};
+
+// The library lock, wrapped so it fits the same interface.
+class LibraryRwLock : public RwLock {
+public:
+    void lockRead() override { m_.lock_shared(); }
+    void unlockRead() override { m_.unlock_shared(); }
+    void lockWrite() override { m_.lock(); }
+    void unlockWrite() override { m_.unlock(); }
+private:
+    std::shared_timed_mutex m_;
+};
+
+// 4 readers keep the lock busy for about 1 s. A writer arrives at 100 ms. How long does it wait?
+long writerWaitMs(RwLock&amp; lock) {
+    std::atomic&lt;bool&gt; stop{false};
+    std::vector&lt;std::thread&gt; readers;
+    for (int i = 0; i &lt; 4; ++i) {
+        readers.emplace_back([&amp;lock, &amp;stop, i] {
+            sleepMs(i);                                 // start at different times so reads overlap
+            while (!stop) {
+                lock.lockRead();
+                sleepMs(4);                             // each read takes 4 ms
+                lock.unlockRead();
+            }
+        });
+    }
+    sleepMs(100);
+    auto start = Clock::now();
+    std::atomic&lt;bool&gt; done{false};
+    std::thread writer([&amp;lock, &amp;done] {
+        lock.lockWrite();
+        lock.unlockWrite();
+        done = true;
+    });
+    while (!done &amp;&amp; Clock::now() - start &lt; std::chrono::milliseconds(1200)) sleepMs(1);  // watch up to 1.2 s
+    stop = true;                                        // readers stop arriving
+    writer.join();
+    long waited = (long)std::chrono::duration_cast&lt;std::chrono::milliseconds&gt;(Clock::now() - start).count();
+    for (auto&amp; t : readers) t.join();
+    return waited;
+}
+
+// ---- 3. Optimistic reads: C++ has no StampedLock, so we write a seqlock ----
+class SeqPoint {
+public:
+    void move() {
+        std::lock_guard&lt;std::mutex&gt; g(writers_);        // writers still take turns
+        ++seq_;                                         // now odd: writing
+        ++x_;
+        ++y_;
+        ++seq_;                                         // even again: done
+    }
+    // Fills a consistent (x, y) and returns how many times it had to retry.
+    int read(long&amp; x, long&amp; y) const {
+        int retries = 0;
+        for (;;) {
+            unsigned s1 = seq_.load();
+            if (s1 % 2 == 1) { ++retries; continue; }   // a writer is busy: try again
+            x = x_.load();
+            y = y_.load();
+            if (seq_.load() == s1) return retries;      // nobody wrote while we copied
+            ++retries;
+        }
+    }
+private:
+    std::mutex writers_;
+    std::atomic&lt;unsigned&gt; seq_{0};                      // even = quiet, odd = a write is in progress
+    std::atomic&lt;long&gt; x_{0}, y_{0};                     // rule: x == y after every move
+};
+
+// ---- 4. Immutable snapshot behind an atomic shared_ptr: readers never lock ----
+struct Config {
+    std::map&lt;std::string, std::string&gt; flags;
+    long version;
+};
+
+std::shared_ptr&lt;const Config&gt; current =
+    std::make_shared&lt;const Config&gt;(Config{{{"dark-mode", "off"}}, 1});
+
+std::string flag(const std::string&amp; key) {
+    std::shared_ptr&lt;const Config&gt; c = std::atomic_load(&amp;current);   // one atomic load, no lock
+    return c-&gt;flags.at(key);
+}
+
+void setFlag(const std::string&amp; key, const std::string&amp; value) {
+    std::shared_ptr&lt;const Config&gt; old = std::atomic_load(&amp;current);
+    for (;;) {                                          // copy, change, swap; retry if another writer won
+        auto next = std::make_shared&lt;Config&gt;(*old);
+        next-&gt;flags[key] = value;
+        next-&gt;version = old-&gt;version + 1;
+        std::shared_ptr&lt;const Config&gt; fresh = next;
+        if (std::atomic_compare_exchange_weak(&amp;current, &amp;old, fresh)) return;
+    }
+}
+
+int main() {
+    std::cout &lt;&lt; "1) read-write lock: readers share, writers wait\n";
+    RwCache cache;
+    cache.put("route", "v1");
+    std::vector&lt;std::thread&gt; readers;
+    for (int i = 0; i &lt; 8; ++i)
+        readers.emplace_back([&amp;cache] { for (int k = 0; k &lt; 5; ++k) cache.get("route"); });
+    for (auto&amp; t : readers) t.join();
+    std::cout &lt;&lt; "  most readers inside at once: " &lt;&lt; cache.maxInside &lt;&lt; " (a plain lock allows 1)\n";
+    std::cout &lt;&lt; "  writer granted while we read? " &lt;&lt; std::boolalpha &lt;&lt; cache.writerGetsInWhileWeRead() &lt;&lt; "\n";
+
+    std::cout &lt;&lt; "2) a writer arrives while 4 readers keep coming\n";
+    NaiveRwLock naive;
+    WriterFirstRwLock writerFirst;
+    LibraryRwLock library;
+    std::cout &lt;&lt; "  naive reader-first lock : writer waited " &lt;&lt; writerWaitMs(naive) &lt;&lt; " ms\n";
+    std::cout &lt;&lt; "  writer-first lock       : writer waited " &lt;&lt; writerWaitMs(writerFirst) &lt;&lt; " ms\n";
+    std::cout &lt;&lt; "  std::shared_timed_mutex : writer waited " &lt;&lt; writerWaitMs(library) &lt;&lt; " ms\n";
+
+    std::cout &lt;&lt; "3) optimistic reads (seqlock)\n";
+    SeqPoint p;
+    std::atomic&lt;bool&gt; stop{false};
+    std::thread mover([&amp;p, &amp;stop] { while (!stop) { p.move(); sleepMs(1); } });
+    long reads = 2000000, retries = 0, torn = 0;
+    for (long i = 0; i &lt; reads; ++i) {
+        long x, y;
+        retries += p.read(x, y);
+        if (x != y) ++torn;
+    }
+    stop = true;
+    mover.join();
+    std::cout &lt;&lt; "  " &lt;&lt; reads &lt;&lt; " reads, " &lt;&lt; retries &lt;&lt; " had to retry, torn reads = " &lt;&lt; torn &lt;&lt; "\n";
+
+    std::cout &lt;&lt; "4) immutable snapshot + atomic shared_ptr\n";
+    std::shared_ptr&lt;const Config&gt; before = std::atomic_load(&amp;current);   // an old reader keeps this one
+    setFlag("dark-mode", "on");
+    std::cout &lt;&lt; "  old reader still sees " &lt;&lt; before-&gt;flags.at("dark-mode") &lt;&lt; " (v" &lt;&lt; before-&gt;version
+              &lt;&lt; "), new readers see " &lt;&lt; flag("dark-mode") &lt;&lt; " (v" &lt;&lt; std::atomic_load(&amp;current)-&gt;version &lt;&lt; ")\n";
+    return 0;
+}</code></pre>
+    </div>
+  </div>
+  <p>Output of each (one run; the tabs above also switch these):</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre class="terminal"><code>$ javac RwDemo.java &amp;&amp; java RwDemo
+1) read-write lock: readers share, writers wait
+  most readers inside at once: 8 (a plain lock allows 1)
+  upgrade read -&gt; write granted? false
+2) a writer arrives while 4 readers keep coming
+  naive reader-first lock : writer waited 1203 ms
+  writer-first lock       : writer waited 4 ms
+  ReentrantReadWriteLock  : writer waited 2 ms
+3) optimistic reads (StampedLock)
+  2000000 reads, 9 had to retry, torn reads = 0
+4) immutable snapshot + atomic reference
+  old reader still sees off (v1), new readers see on (v2)</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre class="terminal"><code>$ go run ./demo
+1) read-write lock: readers share, writers wait
+  most readers inside at once: 8 (a plain lock allows 1)
+  upgrade read -&gt; write granted? false
+2) a writer arrives while 4 readers keep coming
+  naive reader-first lock : writer waited 1204 ms
+  writer-first lock       : writer waited 3 ms
+  sync.RWMutex            : writer waited 2 ms
+3) optimistic reads (seqlock)
+  2000000 reads, 117 had to retry, torn reads = 0
+4) immutable snapshot + atomic pointer
+  old reader still sees off (v1), new readers see on (v2)</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre class="terminal"><code>$ g++ -std=c++14 -O2 -Wall -pthread rw_demo.cpp -o rw_demo &amp;&amp; ./rw_demo
+1) read-write lock: readers share, writers wait
+  most readers inside at once: 8 (a plain lock allows 1)
+  writer granted while we read? false
+2) a writer arrives while 4 readers keep coming
+  naive reader-first lock : writer waited 1204 ms
+  writer-first lock       : writer waited 3 ms
+  std::shared_timed_mutex : writer waited 1203 ms
+3) optimistic reads (seqlock)
+  2000000 reads, 136 had to retry, torn reads = 0
+4) immutable snapshot + atomic shared_ptr
+  old reader still sees off (v1), new readers see on (v2)</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li><b>Part 1</b> counts how many readers are inside the read lock at once (8 of 8 threads). Then it tries an upgrade. Java uses <code>tryLock(200 ms)</code> and Go uses <code>TryLock()</code>, so the demo does not hang; both say <code>false</code>. In C++ even trying an upgrade from the same thread is undefined behaviour, so a second thread asks for the write lock while we read, and also gets <code>false</code>.</li>
+    <li><b>Part 2</b> runs the same starvation test on three locks behind one small interface (<code>RwLock</code>). The naive lock and the C++ library lock let the writer wait the full 1.2 s; the writer-first lock and the Java and Go library locks let it in within a few milliseconds.</li>
+    <li><b>Part 3</b> does 2,000,000 optimistic reads while another thread moves the point every millisecond. Java uses <code>StampedLock</code>; Go and C++ use a hand-written seqlock. No read is torn.</li>
+    <li><b>Part 4</b> keeps an old snapshot, changes a flag, and shows that the old reader still sees <code>off</code> (version 1) while new readers see <code>on</code> (version 2).</li>
+  </ul>

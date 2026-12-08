@@ -1,0 +1,377 @@
+
+        <h2>Data model: the four algorithms are four data models</h2>
+        <p>Each algorithm stores something different per key. Pick the algorithm and you have picked the data model.</p>
+
+        <h3>1. Token bucket (our default)</h3>
+        <p><b>Everyday example:</b> the cookie jar from the story. Tokens drip in at a steady rate; each request takes one.</p>
+        <p>Store <code>{tokens, last_refill_ts}</code> per key (<code>ts</code> = timestamp, the time something happened). On each request: add <code>(now − last) × rate</code> tokens, up to the capacity, then spend one if there is one. Short bursts up to the capacity are allowed; over a long time the rate equals the refill rate. Stripe uses this (in Redis), and so does AWS API Gateway throttling.</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 300" role="img" aria-label="Token bucket: tokens drip in at a fixed rate, each request takes one, an empty bucket means 429">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <text class="label title" x="400" y="22">Token bucket: holds 10, adds 1 token every 6 s</text>
+            <rect class="box svc" x="330" y="40" width="140" height="40"/>
+            <text class="label small" x="400" y="60">refill: rate r</text>
+            <path class="arrow none" d="M320 110 L340 250 L460 250 L480 110"/>
+            <text class="label small" x="530" y="120">capacity B = 10</text>
+            <rect class="cell filled" x="352" y="216" width="24" height="24"/>
+            <rect class="cell filled" x="380" y="216" width="24" height="24"/>
+            <rect class="cell filled" x="408" y="216" width="24" height="24"/>
+            <rect class="cell filled" x="364" y="188" width="24" height="24"/>
+            <rect class="cell filled" x="392" y="188" width="24" height="24"/>
+            <rect class="cell new" x="420" y="188" width="24" height="24"/>
+            <circle class="packet gold" r="7"><animateMotion dur="3s" repeatCount="indefinite" path="M400 80 L400 180"/></circle>
+            <rect class="box client" x="30" y="150" width="140" height="50"/>
+            <text class="label" x="100" y="170">requests</text>
+            <text class="label small" x="100" y="189">each costs 1</text>
+            <path class="arrow" d="M170 175 L314 205"/>
+            <circle class="packet" r="6"><animateMotion dur="1.5s" repeatCount="indefinite" path="M170 175 L340 210 L480 210 L620 160"/></circle>
+            <rect class="box db" x="620" y="140" width="160" height="44"/>
+            <text class="label ok" x="700" y="162">token? → allow</text>
+            <rect class="box fail" x="620" y="220" width="160" height="44"/>
+            <text class="label bad" x="700" y="242">empty → 429</text>
+            <path class="arrow" d="M480 200 L614 165"/>
+            <path class="arrow bad" d="M480 230 L614 240"/>
+          </svg>
+          <figcaption>Tokens (gold) drip in at rate r, each request (blue) takes one, and an empty bucket means the request gets a 429.</figcaption>
+        </figure>
+        <p><b>The two numbers, step by step:</b> capacity 10 and 1 token every 6 seconds. Long-run rate: 60 seconds ÷ 6 = 10 tokens a minute. Biggest burst: 10 requests at once (a full bucket). After a burst the bucket is empty, and it takes 10 × 6 = 60 seconds to fill again.</p>
+
+        <h3>2. Leaky bucket</h3>
+        <p><b>Everyday example:</b> a funnel. You can pour water in fast, but it drips out of the bottom at one steady speed. If the funnel overflows, the extra water is lost.</p>
+        <p>Keep a <b>FIFO queue</b> (first in, first out: a waiting line) per key that drains at a fixed rate. Requests that find the queue full are rejected. The output is perfectly smooth, which protects a fragile backend, but a burst waits in line and so gets slower. NGINX's <code>limit_req</code> is a leaky bucket: its <code>burst</code> sets the queue size, and <code>nodelay</code> serves queued requests at once while still counting them.</p>
+
+        <h3>3. Fixed window counter</h3>
+        <p><b>Everyday example:</b> "10 library books per calendar month". The count resets on the 1st, whatever you did on the 31st.</p>
+        <p>Store one whole number per key per window: <code>INCR rl:{key}:{minute}</code> (INCR adds 1 and returns the new value), and set a 60-second TTL (time to live: Redis deletes the key after that) only on the first request of the window. Simplest and cheapest. <b>Flaw:</b> a client can send 100 at 12:00:59 and 100 more at 12:01:00, which is <b>200 requests in 2 seconds</b> with a 100-a-minute limit.</p>
+<pre class="terminal"><code>$ redis-cli
+127.0.0.1:6379&gt; MULTI
+OK
+127.0.0.1:6379(TX)&gt; INCR rl:k_8f2:202611231405
+QUEUED
+127.0.0.1:6379(TX)&gt; EXPIRE rl:k_8f2:202611231405 60 NX
+QUEUED
+127.0.0.1:6379(TX)&gt; EXEC
+1) (integer) 1
+2) (integer) 1</code></pre>
+        <ul>
+          <li><code>MULTI</code> ... <code>EXEC</code> sends both commands as one <b>transaction</b>: Redis runs them back to back with nothing in between.</li>
+          <li>The key name holds the minute: <code>202611231405</code> = 2026-11-23, 14:05.</li>
+          <li>The first reply is the new count for this minute; the second (1) means the 60-second TTL was set.</li>
+          <li><code>NX</code> (Redis 7 and later) means "set the TTL only if the key has none yet", so later requests in the same minute do not keep pushing the expiry forward. On older Redis, use the pattern from the Redis <code>INCR</code> docs: run <code>EXPIRE</code> only when <code>INCR</code> returned 1.</li>
+          <li>If the count is above the limit, reject.</li>
+        </ul>
+
+        <h3>4. Sliding window log and sliding window counter</h3>
+        <p><b>Everyday example:</b> instead of "10 books per calendar month", the librarian checks "10 books in the <i>last 30 days</i>, counting back from today". There is no reset day to game.</p>
+        <p><b>Log:</b> keep every request's timestamp in a Redis <b>sorted set</b> (a set where each item has a number, its score, and items stay ordered by it). Drop entries older than the window (<code>ZREMRANGEBYSCORE</code>), and count the rest (<code>ZCARD</code>). Exact, but memory grows with the limit (80 GB in our estimate).</p>
+        <p><b>Counter (an approximation):</b> keep only this window's count and the previous window's count. Weight the previous one by how much of it still overlaps the last 60 seconds. Cloudflare described this in its post "Counting things, a lot of different things": two numbers per key, and very close to exact.</p>
+        <p><b>The sliding counter, step by step:</b> limit 100 a minute. The previous minute had 100 requests; it is now 12:01:01, and this minute has 0 so far. One second of the new minute has passed, so 59 of the last 60 seconds still lie in the old minute. Estimate = 100 × 59 ÷ 60 + 0 ≈ 98.3. So only about 1-2 more requests are allowed right now.</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 260" role="img" aria-label="Fixed window allows a double burst at the minute line; the sliding counter weights the previous window">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <text class="label title" x="400" y="22">Limit: 100 per minute</text>
+            <line class="arrow" x1="40" y1="150" x2="770" y2="150"/>
+            <text class="label small" x="80" y="172">12:00:00</text>
+            <text class="label small" x="400" y="172">12:01:00</text>
+            <text class="label small" x="720" y="172">12:02:00</text>
+            <line class="arrow none dashed" x1="400" y1="50" x2="400" y2="150"/>
+            <rect class="zone" x="80" y="60" width="320" height="80"/>
+            <text class="zone-label" x="92" y="78">window A</text>
+            <rect class="zone" x="400" y="60" width="320" height="80"/>
+            <text class="zone-label" x="412" y="78">window B</text>
+            <rect class="box fail" x="360" y="100" width="38" height="38"/>
+            <text class="label small" x="379" y="119">100</text>
+            <rect class="box fail" x="402" y="100" width="38" height="38"/>
+            <text class="label small" x="421" y="119">100</text>
+            <text class="label bad" x="400" y="200">fixed window: both bursts allowed = 200 in 2 s</text>
+            <path class="arrow ok" d="M88 230 L408 230"/>
+            <text class="label ok" x="400" y="248">sliding counter at 12:01:01 ≈ 100 × 59/60 ≈ 98 → only ~2 more</text>
+          </svg>
+          <figcaption>A fixed window lets a client spend a full quota on each side of the minute line; the sliding counter looks back a full minute and blocks that.</figcaption>
+        </figure>
+
+        <h3>Run all four on the same traffic</h3>
+        <p>Ten requests at second 59 and ten more at second 61, with a limit of 10 per 60 seconds. Each class keeps exactly the state described above.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.*;
+
+public class Limiters {
+    static final int LIMIT = 10;          // at most 10 requests ...
+    static final double WINDOW = 60.0;    // ... per 60 seconds
+
+    interface Limiter { boolean allow(double t); }
+
+    // One counter per fixed minute; resets at the minute line.
+    static class FixedWindow implements Limiter {
+        long win = -1; int count = 0;
+        public boolean allow(double t) {
+            long w = (long) Math.floor(t / WINDOW);
+            if (w != win) { win = w; count = 0; }      // a new window starts
+            if (count &lt; LIMIT) { count++; return true; }
+            return false;
+        }
+    }
+
+    // Keep every timestamp; drop the ones older than the window.
+    static class SlidingLog implements Limiter {
+        ArrayDeque&lt;Double&gt; log = new ArrayDeque&lt;&gt;();
+        public boolean allow(double t) {
+            while (!log.isEmpty() &amp;&amp; log.peekFirst() &lt;= t - WINDOW) log.pollFirst();
+            if (log.size() &lt; LIMIT) { log.addLast(t); return true; }
+            return false;
+        }
+    }
+
+    // Two counters: this window and the previous one (weighted by overlap).
+    static class SlidingCounter implements Limiter {
+        long win = -1; int cur = 0, prev = 0;
+        public boolean allow(double t) {
+            long w = (long) Math.floor(t / WINDOW);
+            if (w != win) {
+                prev = (win == w - 1) ? cur : 0;
+                win = w; cur = 0;
+            }
+            double overlap = 1 - (t % WINDOW) / WINDOW; // share of the old window still "in view"
+            if (prev * overlap + cur &lt; LIMIT) { cur++; return true; }
+            return false;
+        }
+    }
+
+    // Tokens drip in at LIMIT per WINDOW; each request spends one.
+    static class TokenBucket implements Limiter {
+        double cap = LIMIT, rate = LIMIT / WINDOW, tokens = LIMIT, last = 0.0;
+        public boolean allow(double t) {
+            tokens = Math.min(cap, tokens + (t - last) * rate);
+            last = t;
+            if (tokens &gt;= 1) { tokens -= 1; return true; }
+            return false;
+        }
+    }
+
+    public static void main(String[] args) {
+        double[] burst = new double[20];          // 10 requests at 59 s, 10 at 61 s
+        for (int i = 0; i &lt; 20; i++) burst[i] = (i &lt; 10) ? 59.0 : 61.0;
+        String[] names = {"FixedWindow", "SlidingLog", "SlidingCounter", "TokenBucket"};
+        Limiter[] all = {new FixedWindow(), new SlidingLog(), new SlidingCounter(), new TokenBucket()};
+        for (int k = 0; k &lt; all.length; k++) {
+            int ok = 0;
+            for (double t : burst) if (all[k].allow(t)) ok++;
+            System.out.printf("%-15s allowed %2d of 20 requests within 2 seconds%n", names[k], ok);
+        }
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"math"
+)
+
+const (
+	limit  = 10   // at most 10 requests ...
+	window = 60.0 // ... per 60 seconds
+)
+
+// Limiter is anything that can answer "allow this request at time t?".
+type Limiter interface{ Allow(t float64) bool }
+
+// FixedWindow: one counter per fixed minute; resets at the minute line.
+type FixedWindow struct {
+	win   int64
+	count int
+}
+
+func (f *FixedWindow) Allow(t float64) bool {
+	w := int64(math.Floor(t / window))
+	if w != f.win { // a new window starts
+		f.win, f.count = w, 0
+	}
+	if f.count &lt; limit {
+		f.count++
+		return true
+	}
+	return false
+}
+
+// SlidingLog: keep every timestamp; drop the ones older than the window.
+type SlidingLog struct{ log []float64 }
+
+func (s *SlidingLog) Allow(t float64) bool {
+	for len(s.log) &gt; 0 &amp;&amp; s.log[0] &lt;= t-window {
+		s.log = s.log[1:]
+	}
+	if len(s.log) &lt; limit {
+		s.log = append(s.log, t)
+		return true
+	}
+	return false
+}
+
+// SlidingCounter: this window's count plus the previous one, weighted by overlap.
+type SlidingCounter struct {
+	win       int64
+	cur, prev int
+}
+
+func (s *SlidingCounter) Allow(t float64) bool {
+	w := int64(math.Floor(t / window))
+	if w != s.win {
+		if s.win == w-1 {
+			s.prev = s.cur
+		} else {
+			s.prev = 0
+		}
+		s.win, s.cur = w, 0
+	}
+	overlap := 1 - math.Mod(t, window)/window // share of the old window still "in view"
+	if float64(s.prev)*overlap+float64(s.cur) &lt; limit {
+		s.cur++
+		return true
+	}
+	return false
+}
+
+// TokenBucket: tokens drip in at limit per window; each request spends one.
+type TokenBucket struct{ cap, rate, tokens, last float64 }
+
+func (b *TokenBucket) Allow(t float64) bool {
+	b.tokens = math.Min(b.cap, b.tokens+(t-b.last)*b.rate)
+	b.last = t
+	if b.tokens &gt;= 1 {
+		b.tokens--
+		return true
+	}
+	return false
+}
+
+func main() {
+	burst := []float64{} // 10 requests at 59 s, 10 at 61 s
+	for i := 0; i &lt; 20; i++ {
+		if i &lt; 10 {
+			burst = append(burst, 59.0)
+		} else {
+			burst = append(burst, 61.0)
+		}
+	}
+	names := []string{"FixedWindow", "SlidingLog", "SlidingCounter", "TokenBucket"}
+	all := []Limiter{
+		&amp;FixedWindow{win: -1},
+		&amp;SlidingLog{},
+		&amp;SlidingCounter{win: -1},
+		&amp;TokenBucket{cap: limit, rate: limit / window, tokens: limit},
+	}
+	for k, lim := range all {
+		ok := 0
+		for _, t := range burst {
+			if lim.Allow(t) {
+				ok++
+			}
+		}
+		fmt.Printf("%-15s allowed %2d of 20 requests within 2 seconds\n", names[k], ok)
+	}
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;cmath&gt;
+#include &lt;cstdio&gt;
+#include &lt;deque&gt;
+using namespace std;
+
+const int LIMIT = 10;          // at most 10 requests ...
+const double WINDOW = 60.0;    // ... per 60 seconds
+
+// Anything that can answer "allow this request at time t?".
+struct Limiter {
+    virtual bool allow(double t) = 0;
+    virtual ~Limiter() {}
+};
+
+// One counter per fixed minute; resets at the minute line.
+struct FixedWindow : Limiter {
+    long long win = -1; int count = 0;
+    bool allow(double t) {
+        long long w = (long long)floor(t / WINDOW);
+        if (w != win) { win = w; count = 0; }     // a new window starts
+        if (count &lt; LIMIT) { count++; return true; }
+        return false;
+    }
+};
+
+// Keep every timestamp; drop the ones older than the window.
+struct SlidingLog : Limiter {
+    deque&lt;double&gt; log;
+    bool allow(double t) {
+        while (!log.empty() &amp;&amp; log.front() &lt;= t - WINDOW) log.pop_front();
+        if ((int)log.size() &lt; LIMIT) { log.push_back(t); return true; }
+        return false;
+    }
+};
+
+// Two counters: this window and the previous one (weighted by overlap).
+struct SlidingCounter : Limiter {
+    long long win = -1; int cur = 0, prev = 0;
+    bool allow(double t) {
+        long long w = (long long)floor(t / WINDOW);
+        if (w != win) {
+            prev = (win == w - 1) ? cur : 0;
+            win = w; cur = 0;
+        }
+        double overlap = 1 - fmod(t, WINDOW) / WINDOW;  // share of the old window still "in view"
+        double estimate = prev * overlap + cur;
+        if (estimate &lt; LIMIT) { cur++; return true; }
+        return false;
+    }
+};
+
+// Tokens drip in at LIMIT per WINDOW; each request spends one.
+struct TokenBucket : Limiter {
+    double cap = LIMIT, rate = LIMIT / WINDOW, tokens = LIMIT, last = 0.0;
+    bool allow(double t) {
+        tokens = fmin(cap, tokens + (t - last) * rate);
+        last = t;
+        if (tokens &gt;= 1) { tokens -= 1; return true; }
+        return false;
+    }
+};
+
+int main() {
+    double burst[20];                          // 10 requests at 59 s, 10 at 61 s
+    for (int i = 0; i &lt; 20; i++) burst[i] = (i &lt; 10) ? 59.0 : 61.0;
+    const char* names[] = {"FixedWindow", "SlidingLog", "SlidingCounter", "TokenBucket"};
+    FixedWindow f; SlidingLog l; SlidingCounter c; TokenBucket b;
+    Limiter* all[] = {&amp;f, &amp;l, &amp;c, &amp;b};
+    for (int k = 0; k &lt; 4; k++) {
+        int ok = 0;
+        for (int i = 0; i &lt; 20; i++) if (all[k]-&gt;allow(burst[i])) ok++;
+        printf("%-15s allowed %2d of 20 requests within 2 seconds\n", names[k], ok);
+    }
+    return 0;
+}</code></pre>
+  </div>
+</div>
+<pre class="terminal"><code>FixedWindow     allowed 20 of 20 requests within 2 seconds
+SlidingLog      allowed 10 of 20 requests within 2 seconds
+SlidingCounter  allowed 11 of 20 requests within 2 seconds
+TokenBucket     allowed 10 of 20 requests within 2 seconds</code></pre>
+        <ul>
+          <li><b>FixedWindow</b> lets through <b>double</b> the limit: second 59 is in window 0, second 61 in window 1, and each window starts at 0.</li>
+          <li><b>SlidingLog</b> is exact: at second 61 the ten timestamps from second 59 are still inside the last 60 seconds.</li>
+          <li><b>SlidingCounter</b> allows one extra. At second 61: overlap = 1 − 1/60 ≈ 0.983, estimate = 10 × 0.983 ≈ 9.83, just under 10, so one more gets in. That is the "approximate" in "approximation".</li>
+          <li><b>TokenBucket</b> is exact here too: at second 61 it has gained only 2 × (10 ÷ 60) ≈ 0.33 tokens. It is the only one with a clear, tunable burst size.</li>
+          <li>Go has no classes: each limiter is a <b>struct</b> (a group of fields) with an <code>Allow</code> method, and the <code>Limiter</code> <b>interface</b> lets the main loop treat all four the same way.</li>
+        </ul>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Algorithm</th><th>State per key</th><th>Bursts</th><th>Accuracy</th><th>Used by</th></tr></thead>
+            <tbody>
+              <tr><td>Token bucket</td><td>2 numbers</td><td>Allowed up to B (tunable)</td><td class="yes">Good</td><td>Stripe, AWS API Gateway</td></tr>
+              <tr><td>Leaky bucket</td><td>Queue or 2 numbers</td><td>Smoothed (queued)</td><td class="yes">Good, adds delay</td><td>NGINX <code>limit_req</code></td></tr>
+              <tr><td>Fixed window</td><td>1 counter</td><td class="no">2x at the boundary</td><td class="no">Weak</td><td>Quick quotas</td></tr>
+              <tr><td>Sliding log</td><td>All timestamps</td><td>None</td><td class="yes">Exact</td><td>Low-volume security limits</td></tr>
+              <tr><td>Sliding counter</td><td>2 counters</td><td>Nearly none</td><td class="yes">Very close</td><td>Cloudflare</td></tr>
+            </tbody>
+          </table>
+        </div>

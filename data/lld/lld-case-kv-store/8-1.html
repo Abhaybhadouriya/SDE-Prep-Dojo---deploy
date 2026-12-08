@@ -1,0 +1,802 @@
+<h3 id="code-part-2">Part 2: the demo with its checks</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p><code>Main.java</code></p>
+<pre><code class="language-java">import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Random;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class Main {
+    static int checks = 0;
+
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError("FAILED: " + what);
+        checks++;
+    }
+
+    interface Action { void run(); }
+
+    static void expectThrows(Class&lt;? extends RuntimeException&gt; type, Action action, String what) {
+        try {
+            action.run();
+        } catch (RuntimeException e) {
+            check(type.isInstance(e), what + " (got " + e.getClass().getSimpleName() + ")");
+            System.out.println("  rejected as expected: " + e.getMessage());
+            return;
+        }
+        throw new AssertionError("FAILED: expected " + type.getSimpleName() + " for " + what);
+    }
+
+    static Duration s(long seconds) { return Duration.ofSeconds(seconds); }
+
+    /** The value, or "(nil)" when the key is missing (Redis prints nil). */
+    static String show(KeyValueStore kv, String key) { return kv.get(key).orElse("(nil)"); }
+
+    /** Read-modify-write with retry: the normal way to use an optimistic store. Returns the attempts used. */
+    static int addWithRetry(InMemoryStore store, String key, int delta) {
+        for (int attempt = 1; ; attempt++) {
+            Session tx = store.session();
+            tx.begin();
+            int v = Integer.parseInt(tx.get(key).orElse("0"));
+            tx.set(key, String.valueOf(v + delta));
+            try {
+                tx.commit();
+                return attempt;
+            } catch (ConflictException e) {
+                // someone else changed this key first: read again and retry
+            }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        ManualClock clock = new ManualClock(1_000_000);
+        InMemoryStore store = new InMemoryStore(clock);
+        List&lt;String&gt; expired = Collections.synchronizedList(new ArrayList&lt;&gt;());   // listener runs on many threads in scene 9
+        store.addListener((k, v) -&gt; expired.add(k + "=" + v));
+
+        System.out.println("== 1. get / set / delete ==");
+        store.set("user:1", "asha");
+        store.set("user:2", "ravi");
+        store.set("user:1", "asha.k");
+        System.out.println("  user:1 = " + show(store, "user:1") + ", size " + store.size());
+        check(show(store, "user:1").equals("asha.k"), "overwrite");
+        check(store.delete("user:2") &amp;&amp; !store.delete("user:2"), "delete is true once, then false");
+        check(show(store, "user:2").equals("(nil)") &amp;&amp; store.size() == 1, "deleted key is gone");
+        expectThrows(IllegalArgumentException.class, () -&gt; store.set("", "x"), "empty key");
+
+        System.out.println("== 2. TTL: lazy on read, active on purge ==");
+        store.set("otp:42", "918273", s(30));
+        clock.advance(s(29));
+        System.out.println("  after 29 s: otp = " + show(store, "otp:42") + ", ttl " + store.ttlMillis("otp:42") + " ms");
+        check(store.ttlMillis("otp:42") == 1000, "1 s left");
+        clock.advance(s(1));
+        System.out.println("  after 30 s: otp = " + show(store, "otp:42") + ", ttl " + store.ttlMillis("otp:42"));
+        check(show(store, "otp:42").equals("(nil)") &amp;&amp; store.ttlMillis("otp:42") == -2, "expired key reads as missing at exactly its deadline");
+        int purged = store.purgeExpired(100);
+        System.out.println("  purge removed " + purged + " key(s); listener saw " + expired);
+        check(purged == 1 &amp;&amp; expired.equals(List.of("otp:42=918273")), "active expiry removes it and tells the listener once");
+        check(store.ttlMillis("user:1") == -1, "no TTL = -1");
+        check(store.expire("user:1", s(5)) &amp;&amp; store.ttlMillis("user:1") == 5000, "EXPIRE adds a TTL");
+        store.set("user:1", "asha.k");
+        check(store.ttlMillis("user:1") == -1, "plain SET clears the TTL, like Redis");
+        check(!store.expire("nobody", s(5)), "EXPIRE on a missing key is false");
+
+        System.out.println("== 3. stale heap items are skipped ==");
+        store.set("session:9", "a", s(5));
+        store.set("session:9", "b", s(60));   // the 5 s heap item is now stale
+        clock.advance(s(10));
+        check(store.purgeExpired(100) == 0 &amp;&amp; show(store, "session:9").equals("b"), "rewrite with a longer TTL survives");
+        System.out.println("  session:9 = " + show(store, "session:9") + " (ttl " + store.ttlMillis("session:9") / 1000 + " s)");
+        store.checkInvariants();
+
+        System.out.println("== 4. nested transactions ==");
+        store.set("a", "10");
+        store.set("b", "20");
+        Session tx = store.session();
+        tx.begin();                       // T1
+        tx.set("a", "11");
+        tx.begin();                       // T2 inside T1
+        tx.set("a", "12");
+        tx.delete("b");
+        tx.set("c", "30");
+        System.out.println("  inside T2: a=" + show(tx, "a") + " b=" + show(tx, "b") + " c=" + show(tx, "c") + "; store a=" + show(store, "a"));
+        check(show(store, "a").equals("10"), "uncommitted writes are invisible to others");
+        tx.rollback();                    // undo T2 only
+        System.out.println("  after T2 rollback: a=" + show(tx, "a") + " b=" + show(tx, "b") + " c=" + show(tx, "c") + " depth " + tx.depth());
+        check(show(tx, "a").equals("11") &amp;&amp; show(tx, "b").equals("20") &amp;&amp; show(tx, "c").equals("(nil)"), "T1 state is back");
+        tx.begin();                       // T3 inside T1
+        tx.set("d", "40");
+        tx.commit();                      // merges T3 into T1; nothing reaches the store yet
+        check(show(store, "d").equals("(nil)") &amp;&amp; show(tx, "d").equals("40") &amp;&amp; tx.depth() == 1, "inner commit merges into the parent");
+        tx.commit();                      // T1 commits: a=11, d=40 written in one step
+        System.out.println("  after T1 commit: store a=" + show(store, "a") + " b=" + show(store, "b") + " d=" + show(store, "d"));
+        check(show(store, "a").equals("11") &amp;&amp; show(store, "d").equals("40"), "outer commit applies everything");
+        expectThrows(NoTransactionException.class, () -&gt; tx.commit(), "commit with no transaction");
+        expectThrows(NoTransactionException.class, () -&gt; tx.rollback(), "rollback with no transaction");
+
+        System.out.println("== 5. TTL and delete inside a transaction ==");
+        tx.begin();
+        tx.set("cart:7", "3 items", s(20));
+        tx.delete("d");
+        clock.advance(s(5));
+        check(tx.ttlMillis("cart:7") == 15000 &amp;&amp; show(tx, "d").equals("(nil)"), "TTL counts from the SET, tombstone hides d");
+        tx.commit();
+        check(store.ttlMillis("cart:7") == 15000 &amp;&amp; show(store, "d").equals("(nil)"), "both applied at commit");
+        System.out.println("  cart:7 ttl " + store.ttlMillis("cart:7") / 1000 + " s, d = " + show(store, "d"));
+
+        System.out.println("== 6. optimistic conflict: first committer wins ==");
+        store.set("balance", "100");
+        Session alice = store.session();
+        Session bob = store.session();
+        alice.begin();
+        int seen = Integer.parseInt(show(alice, "balance"));       // alice reads balance at its current version
+        bob.set("balance", "50");                                  // bob has no transaction: written at once
+        alice.set("balance", String.valueOf(seen + 10));
+        expectThrows(ConflictException.class, () -&gt; alice.commit(), "alice read an old balance");
+        check(show(store, "balance").equals("50") &amp;&amp; alice.depth() == 0, "bob's write kept, alice's transaction is over");
+        int attempts = addWithRetry(store, "balance", 10);
+        System.out.println("  retry after conflict: balance = " + show(store, "balance") + " (" + attempts + " attempt)");
+        check(show(store, "balance").equals("60"), "retry works on the fresh value");
+        Session blind = store.session();
+        blind.begin();
+        blind.set("balance", "999");                               // write without reading: nothing to check
+        store.set("balance", "70");
+        blind.commit();
+        check(show(store, "balance").equals("999"), "blind writes do not conflict (last writer wins)");
+
+        System.out.println("== 7. Memento: snapshot and restore ==");
+        InMemoryStore.Snapshot snap = store.snapshot();
+        store.set("a", "changed");
+        store.delete("balance");
+        store.set("temp", "x");
+        System.out.println("  snapshot has " + snap.keyCount() + " keys; store now a=" + show(store, "a") + ", balance=" + show(store, "balance"));
+        check(snap.keyCount() == 6, "snapshot keeps its own copy");
+        Session open = store.session();
+        open.begin();
+        open.get("a");                                             // an open transaction that read "a"
+        store.restore(snap);
+        System.out.println("  restored: a=" + show(store, "a") + ", balance=" + show(store, "balance") + ", temp=" + show(store, "temp"));
+        check(show(store, "a").equals("11") &amp;&amp; show(store, "balance").equals("999") &amp;&amp; show(store, "temp").equals("(nil)"), "restore");
+        open.set("a", "late");
+        expectThrows(ConflictException.class, () -&gt; open.commit(), "restore gives new versions, so open readers conflict");
+        clock.advance(s(20));
+        check(show(store, "cart:7").equals("(nil)"), "restored TTL is absolute: cart:7 still expires on time");
+        store.checkInvariants();
+
+        System.out.println("== 8. threads: 8 x 500 increments through transactions ==");
+        store.set("counter", "0");
+        AtomicInteger retries = new AtomicInteger();
+        runThreads(8, id -&gt; {
+            for (int n = 0; n &lt; 500; n++) retries.addAndGet(addWithRetry(store, "counter", 1) - 1);
+        });
+        System.out.println("  counter = " + show(store, "counter") + " (" + retries.get() + " retries after conflicts)");
+        check(show(store, "counter").equals("4000"), "no lost update");
+
+        System.out.println("== 9. threads: TTL writers, readers and a purger together ==");
+        AtomicInteger badReads = new AtomicInteger();
+        runThreads(6, id -&gt; {
+            Random r = new Random(id);
+            for (int n = 0; n &lt; 2000; n++) {
+                String k = "k" + r.nextInt(200);
+                if (id % 3 == 0) {                                 // writers: short TTLs
+                    store.set(k, "v" + n, Duration.ofMillis(1 + r.nextInt(50)));
+                } else if (id % 3 == 1) {                          // readers: never see a broken value
+                    String v = show(store, k);
+                    if (!v.equals("(nil)") &amp;&amp; !v.startsWith("v")) badReads.incrementAndGet();
+                } else {                                           // purgers: sweep and move time on
+                    store.purgeExpired(10);
+                    clock.advance(Duration.ofMillis(1));
+                }
+            }
+        });
+        store.checkInvariants();
+        clock.advance(s(1));
+        int left = store.size();
+        System.out.println("  bad reads " + badReads.get() + ", live keys after the k* TTLs ran out: " + left);
+        check(badReads.get() == 0 &amp;&amp; left == 6, "every k* key expired; the 6 earlier keys remain");
+
+        System.out.println("ALL " + checks + " CHECKS PASSED");
+    }
+
+    interface Task { void run(int id); }
+
+    /** Starts n threads that all run task(id), then waits for all of them. Fails if any thread failed. */
+    static void runThreads(int n, Task task) throws InterruptedException {
+        AtomicInteger failed = new AtomicInteger();
+        Thread[] threads = new Thread[n];
+        for (int i = 0; i &lt; n; i++) {
+            final int id = i;
+            threads[i] = new Thread(() -&gt; {
+                try {
+                    task.run(id);
+                } catch (RuntimeException | Error e) {
+                    failed.incrementAndGet();
+                    System.out.println("  thread " + id + " failed: " + e);
+                }
+            });
+        }
+        for (Thread t : threads) t.start();
+        for (Thread t : threads) t.join();
+        check(failed.get() == 0, "no thread failed");
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p><code>main.go</code>, second part</p>
+<pre><code class="language-go">// ======================= demo with checks =======================
+
+var checks atomic.Int32
+
+func check(ok bool, what string) {
+	if !ok {
+		panic("FAILED: " + what)
+	}
+	checks.Add(1)
+}
+
+func expectErr(err error, what string) {
+	check(err != nil, what)
+	fmt.Println("  rejected as expected: " + err.Error())
+}
+
+func expectConflict(err error, what string) {
+	var c *ConflictError
+	check(errors.As(err, &amp;c), what)
+	fmt.Println("  rejected as expected: " + err.Error())
+}
+
+func s(seconds int64) time.Duration { return time.Duration(seconds) * time.Second }
+
+// show returns the value, or "(nil)" when the key is missing (Redis prints nil).
+func show(kv KeyValueStore, key string) string {
+	if v, ok := kv.Get(key); ok {
+		return v
+	}
+	return "(nil)"
+}
+
+// addWithRetry: read-modify-write with retry, the normal way to use an optimistic store. Returns attempts used.
+func addWithRetry(store *InMemoryStore, key string, delta int) int {
+	for attempt := 1; ; attempt++ {
+		tx := store.Session()
+		tx.Begin()
+		v := 0
+		if old, ok := tx.Get(key); ok {
+			v, _ = strconv.Atoi(old)
+		}
+		tx.Set(key, strconv.Itoa(v+delta))
+		err := tx.Commit()
+		if err == nil {
+			return attempt
+		}
+		var c *ConflictError
+		if !errors.As(err, &amp;c) {
+			panic(err)
+		}
+		// someone else changed this key first: read again and retry
+	}
+}
+
+// runThreads starts n goroutines that all run task(id), then waits for all of them. Fails if any one failed.
+func runThreads(n int, task func(id int)) {
+	var wg sync.WaitGroup
+	var failed atomic.Int32
+	for i := 0; i &lt; n; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil { // a panic in this goroutine
+					failed.Add(1)
+					fmt.Println("  thread", id, "failed:", r)
+				}
+			}()
+			task(id)
+		}(i)
+	}
+	wg.Wait()
+	check(failed.Load() == 0, "no thread failed")
+}
+
+func main() {
+	clock := NewManualClock(1_000_000)
+	store := NewInMemoryStore(clock)
+	var expired []string
+	var expiredMu sync.Mutex // the listener may run on many goroutines at once (scene 9)
+	store.AddListener(func(k, v string) {
+		expiredMu.Lock()
+		defer expiredMu.Unlock()
+		expired = append(expired, k+"="+v)
+	})
+
+	fmt.Println("== 1. get / set / delete ==")
+	store.Set("user:1", "asha")
+	store.Set("user:2", "ravi")
+	store.Set("user:1", "asha.k")
+	fmt.Printf("  user:1 = %s, size %d\n", show(store, "user:1"), store.Size())
+	check(show(store, "user:1") == "asha.k", "overwrite")
+	check(store.Delete("user:2") &amp;&amp; !store.Delete("user:2"), "delete is true once, then false")
+	check(show(store, "user:2") == "(nil)" &amp;&amp; store.Size() == 1, "deleted key is gone")
+	expectErr(store.Set("", "x"), "empty key")
+
+	fmt.Println("== 2. TTL: lazy on read, active on purge ==")
+	store.SetTTL("otp:42", "918273", s(30))
+	clock.Advance(s(29))
+	fmt.Printf("  after 29 s: otp = %s, ttl %d ms\n", show(store, "otp:42"), store.TTLMillis("otp:42"))
+	check(store.TTLMillis("otp:42") == 1000, "1 s left")
+	clock.Advance(s(1))
+	fmt.Printf("  after 30 s: otp = %s, ttl %d\n", show(store, "otp:42"), store.TTLMillis("otp:42"))
+	check(show(store, "otp:42") == "(nil)" &amp;&amp; store.TTLMillis("otp:42") == -2, "expired key reads as missing at exactly its deadline")
+	purged := store.PurgeExpired(100)
+	fmt.Printf("  purge removed %d key(s); listener saw [%s]\n", purged, strings.Join(expired, ", "))
+	check(purged == 1 &amp;&amp; len(expired) == 1 &amp;&amp; expired[0] == "otp:42=918273", "active expiry removes it and tells the listener once")
+	check(store.TTLMillis("user:1") == -1, "no TTL = -1")
+	ok, _ := store.Expire("user:1", s(5))
+	check(ok &amp;&amp; store.TTLMillis("user:1") == 5000, "EXPIRE adds a TTL")
+	store.Set("user:1", "asha.k")
+	check(store.TTLMillis("user:1") == -1, "plain SET clears the TTL, like Redis")
+	ok, _ = store.Expire("nobody", s(5))
+	check(!ok, "EXPIRE on a missing key is false")
+
+	fmt.Println("== 3. stale heap items are skipped ==")
+	store.SetTTL("session:9", "a", s(5))
+	store.SetTTL("session:9", "b", s(60)) // the 5 s heap item is now stale
+	clock.Advance(s(10))
+	check(store.PurgeExpired(100) == 0 &amp;&amp; show(store, "session:9") == "b", "rewrite with a longer TTL survives")
+	fmt.Printf("  session:9 = %s (ttl %d s)\n", show(store, "session:9"), store.TTLMillis("session:9")/1000)
+	store.CheckInvariants()
+
+	fmt.Println("== 4. nested transactions ==")
+	store.Set("a", "10")
+	store.Set("b", "20")
+	tx := store.Session()
+	tx.Begin() // T1
+	tx.Set("a", "11")
+	tx.Begin() // T2 inside T1
+	tx.Set("a", "12")
+	tx.Delete("b")
+	tx.Set("c", "30")
+	fmt.Printf("  inside T2: a=%s b=%s c=%s; store a=%s\n", show(tx, "a"), show(tx, "b"), show(tx, "c"), show(store, "a"))
+	check(show(store, "a") == "10", "uncommitted writes are invisible to others")
+	tx.Rollback() // undo T2 only
+	fmt.Printf("  after T2 rollback: a=%s b=%s c=%s depth %d\n", show(tx, "a"), show(tx, "b"), show(tx, "c"), tx.Depth())
+	check(show(tx, "a") == "11" &amp;&amp; show(tx, "b") == "20" &amp;&amp; show(tx, "c") == "(nil)", "T1 state is back")
+	tx.Begin() // T3 inside T1
+	tx.Set("d", "40")
+	tx.Commit() // merges T3 into T1; nothing reaches the store yet
+	check(show(store, "d") == "(nil)" &amp;&amp; show(tx, "d") == "40" &amp;&amp; tx.Depth() == 1, "inner commit merges into the parent")
+	tx.Commit() // T1 commits: a=11, d=40 written in one step
+	fmt.Printf("  after T1 commit: store a=%s b=%s d=%s\n", show(store, "a"), show(store, "b"), show(store, "d"))
+	check(show(store, "a") == "11" &amp;&amp; show(store, "d") == "40", "outer commit applies everything")
+	expectErr(tx.Commit(), "commit with no transaction")
+	expectErr(tx.Rollback(), "rollback with no transaction")
+
+	fmt.Println("== 5. TTL and delete inside a transaction ==")
+	tx.Begin()
+	tx.SetTTL("cart:7", "3 items", s(20))
+	tx.Delete("d")
+	clock.Advance(s(5))
+	check(tx.TTLMillis("cart:7") == 15000 &amp;&amp; show(tx, "d") == "(nil)", "TTL counts from the SET, tombstone hides d")
+	tx.Commit()
+	check(store.TTLMillis("cart:7") == 15000 &amp;&amp; show(store, "d") == "(nil)", "both applied at commit")
+	fmt.Printf("  cart:7 ttl %d s, d = %s\n", store.TTLMillis("cart:7")/1000, show(store, "d"))
+
+	fmt.Println("== 6. optimistic conflict: first committer wins ==")
+	store.Set("balance", "100")
+	alice := store.Session()
+	bob := store.Session()
+	alice.Begin()
+	seen, _ := strconv.Atoi(show(alice, "balance")) // alice reads balance at its current version
+	bob.Set("balance", "50")                        // bob has no transaction: written at once
+	alice.Set("balance", strconv.Itoa(seen+10))
+	expectConflict(alice.Commit(), "alice read an old balance")
+	check(show(store, "balance") == "50" &amp;&amp; alice.Depth() == 0, "bob's write kept, alice's transaction is over")
+	attempts := addWithRetry(store, "balance", 10)
+	fmt.Printf("  retry after conflict: balance = %s (%d attempt)\n", show(store, "balance"), attempts)
+	check(show(store, "balance") == "60", "retry works on the fresh value")
+	blind := store.Session()
+	blind.Begin()
+	blind.Set("balance", "999") // write without reading: nothing to check
+	store.Set("balance", "70")
+	blind.Commit()
+	check(show(store, "balance") == "999", "blind writes do not conflict (last writer wins)")
+
+	fmt.Println("== 7. Memento: snapshot and restore ==")
+	snap := store.Snapshot()
+	store.Set("a", "changed")
+	store.Delete("balance")
+	store.Set("temp", "x")
+	fmt.Printf("  snapshot has %d keys; store now a=%s, balance=%s\n", snap.KeyCount(), show(store, "a"), show(store, "balance"))
+	check(snap.KeyCount() == 6, "snapshot keeps its own copy")
+	open := store.Session()
+	open.Begin()
+	open.Get("a") // an open transaction that read "a"
+	store.Restore(snap)
+	fmt.Printf("  restored: a=%s, balance=%s, temp=%s\n", show(store, "a"), show(store, "balance"), show(store, "temp"))
+	check(show(store, "a") == "11" &amp;&amp; show(store, "balance") == "999" &amp;&amp; show(store, "temp") == "(nil)", "restore")
+	open.Set("a", "late")
+	expectConflict(open.Commit(), "restore gives new versions, so open readers conflict")
+	clock.Advance(s(20))
+	check(show(store, "cart:7") == "(nil)", "restored TTL is absolute: cart:7 still expires on time")
+	store.CheckInvariants()
+
+	fmt.Println("== 8. threads: 8 x 500 increments through transactions ==")
+	store.Set("counter", "0")
+	var retries atomic.Int32
+	runThreads(8, func(id int) {
+		for n := 0; n &lt; 500; n++ {
+			retries.Add(int32(addWithRetry(store, "counter", 1) - 1))
+		}
+	})
+	fmt.Printf("  counter = %s (%d retries after conflicts)\n", show(store, "counter"), retries.Load())
+	check(show(store, "counter") == "4000", "no lost update")
+
+	fmt.Println("== 9. threads: TTL writers, readers and a purger together ==")
+	var badReads atomic.Int32
+	runThreads(6, func(id int) {
+		r := rand.New(rand.NewSource(int64(id)))
+		for n := 0; n &lt; 2000; n++ {
+			k := "k" + strconv.Itoa(r.Intn(200))
+			if id%3 == 0 { // writers: short TTLs
+				store.SetTTL(k, "v"+strconv.Itoa(n), time.Duration(1+r.Intn(50))*time.Millisecond)
+			} else if id%3 == 1 { // readers: never see a broken value
+				v := show(store, k)
+				if v != "(nil)" &amp;&amp; !strings.HasPrefix(v, "v") {
+					badReads.Add(1)
+				}
+			} else { // purgers: sweep and move time on
+				store.PurgeExpired(10)
+				clock.Advance(time.Millisecond)
+			}
+		}
+	})
+	store.CheckInvariants()
+	clock.Advance(s(1))
+	left := store.Size()
+	fmt.Printf("  bad reads %d, live keys after the k* TTLs ran out: %d\n", badReads.Load(), left)
+	check(badReads.Load() == 0 &amp;&amp; left == 6, "every k* key expired; the 6 earlier keys remain")
+	fmt.Printf("ALL %d CHECKS PASSED\n", checks.Load())
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p><code>main.cpp</code>, second part</p>
+<pre><code class="language-cpp">// ======================= demo with checks =======================
+
+static atomic&lt;int&gt; checks(0);
+
+static void check(bool ok, const string&amp; what) {
+    if (!ok) throw logic_error("FAILED: " + what);
+    checks++;
+}
+
+template &lt;class E&gt;
+static void expectThrows(function&lt;void()&gt; action, const string&amp; what) {
+    try {
+        action();
+    } catch (const E&amp; e) {
+        check(true, what);
+        printf("  rejected as expected: %s\n", e.what());
+        return;
+    }
+    throw logic_error("FAILED: expected an exception for " + what);
+}
+
+static int64_t s(int64_t seconds) { return seconds * 1000; }
+
+// The value, or "(nil)" when the key is missing (Redis prints nil).
+static string show(KeyValueStore&amp; kv, const string&amp; key) {
+    string v;
+    return kv.get(key, v) ? v : "(nil)";
+}
+
+// Read-modify-write with retry: the normal way to use an optimistic store. Returns the attempts used.
+static int addWithRetry(InMemoryStore&amp; store, const string&amp; key, int delta) {
+    for (int attempt = 1; ; attempt++) {
+        Session tx = store.session();
+        tx.begin();
+        string old;
+        int v = tx.get(key, old) ? stoi(old) : 0;
+        tx.set(key, to_string(v + delta));
+        try {
+            tx.commit();
+            return attempt;
+        } catch (const ConflictError&amp;) {
+            // someone else changed this key first: read again and retry
+        }
+    }
+}
+
+#ifdef HAVE_STD_MUTEX
+// Starts n threads that all run task(id), then waits for all of them. Fails if any thread failed.
+static void runThreads(int n, function&lt;void(int)&gt; task) {
+    atomic&lt;int&gt; failed(0);
+    vector&lt;thread&gt; threads;
+    for (int i = 0; i &lt; n; i++)
+        threads.emplace_back([&amp;, i] {
+            try { task(i); } catch (const exception&amp; e) { failed++; printf("  thread %d failed: %s\n", i, e.what()); }
+        });
+    for (auto&amp; t : threads) t.join();
+    check(failed == 0, "no thread failed");
+}
+#endif
+
+static string join(const vector&lt;string&gt;&amp; v) {
+    string out;
+    for (size_t i = 0; i &lt; v.size(); i++) out += (i ? ", " : "") + v[i];
+    return out;
+}
+
+int main() {
+    ManualClock clock(1000000);
+    InMemoryStore store(clock);
+    vector&lt;string&gt; expired;
+    RwLock expiredLock;                          // the listener may run on many threads at once (scene 9)
+    store.addListener([&amp;](const string&amp; k, const string&amp; v) {
+        WriteGuard g(expiredLock);
+        expired.push_back(k + "=" + v);
+    });
+
+    printf("== 1. get / set / delete ==\n");
+    store.set("user:1", "asha");
+    store.set("user:2", "ravi");
+    store.set("user:1", "asha.k");
+    printf("  user:1 = %s, size %d\n", show(store, "user:1").c_str(), (int)store.size());
+    check(show(store, "user:1") == "asha.k", "overwrite");
+    check(store.del("user:2") &amp;&amp; !store.del("user:2"), "delete is true once, then false");
+    check(show(store, "user:2") == "(nil)" &amp;&amp; store.size() == 1, "deleted key is gone");
+    expectThrows&lt;invalid_argument&gt;([&amp;] { store.set("", "x"); }, "empty key");
+
+    printf("== 2. TTL: lazy on read, active on purge ==\n");
+    store.set("otp:42", "918273", s(30));
+    clock.advance(s(29));
+    printf("  after 29 s: otp = %s, ttl %s ms\n", show(store, "otp:42").c_str(), to_string(store.ttlMillis("otp:42")).c_str());
+    check(store.ttlMillis("otp:42") == 1000, "1 s left");
+    clock.advance(s(1));
+    printf("  after 30 s: otp = %s, ttl %s\n", show(store, "otp:42").c_str(), to_string(store.ttlMillis("otp:42")).c_str());
+    check(show(store, "otp:42") == "(nil)" &amp;&amp; store.ttlMillis("otp:42") == -2, "expired key reads as missing at exactly its deadline");
+    int purged = store.purgeExpired(100);
+    printf("  purge removed %d key(s); listener saw [%s]\n", purged, join(expired).c_str());
+    check(purged == 1 &amp;&amp; expired.size() == 1 &amp;&amp; expired[0] == "otp:42=918273", "active expiry removes it and tells the listener once");
+    check(store.ttlMillis("user:1") == -1, "no TTL = -1");
+    check(store.expire("user:1", s(5)) &amp;&amp; store.ttlMillis("user:1") == 5000, "EXPIRE adds a TTL");
+    store.set("user:1", "asha.k");
+    check(store.ttlMillis("user:1") == -1, "plain SET clears the TTL, like Redis");
+    check(!store.expire("nobody", s(5)), "EXPIRE on a missing key is false");
+
+    printf("== 3. stale heap items are skipped ==\n");
+    store.set("session:9", "a", s(5));
+    store.set("session:9", "b", s(60));          // the 5 s heap item is now stale
+    clock.advance(s(10));
+    check(store.purgeExpired(100) == 0 &amp;&amp; show(store, "session:9") == "b", "rewrite with a longer TTL survives");
+    printf("  session:9 = %s (ttl %s s)\n", show(store, "session:9").c_str(), to_string(store.ttlMillis("session:9") / 1000).c_str());
+    store.checkInvariants();
+
+    printf("== 4. nested transactions ==\n");
+    store.set("a", "10");
+    store.set("b", "20");
+    Session tx = store.session();
+    tx.begin();                                  // T1
+    tx.set("a", "11");
+    tx.begin();                                  // T2 inside T1
+    tx.set("a", "12");
+    tx.del("b");
+    tx.set("c", "30");
+    printf("  inside T2: a=%s b=%s c=%s; store a=%s\n", show(tx, "a").c_str(), show(tx, "b").c_str(), show(tx, "c").c_str(), show(store, "a").c_str());
+    check(show(store, "a") == "10", "uncommitted writes are invisible to others");
+    tx.rollback();                               // undo T2 only
+    printf("  after T2 rollback: a=%s b=%s c=%s depth %d\n", show(tx, "a").c_str(), show(tx, "b").c_str(), show(tx, "c").c_str(), (int)tx.depth());
+    check(show(tx, "a") == "11" &amp;&amp; show(tx, "b") == "20" &amp;&amp; show(tx, "c") == "(nil)", "T1 state is back");
+    tx.begin();                                  // T3 inside T1
+    tx.set("d", "40");
+    tx.commit();                                 // merges T3 into T1; nothing reaches the store yet
+    check(show(store, "d") == "(nil)" &amp;&amp; show(tx, "d") == "40" &amp;&amp; tx.depth() == 1, "inner commit merges into the parent");
+    tx.commit();                                 // T1 commits: a=11, d=40 written in one step
+    printf("  after T1 commit: store a=%s b=%s d=%s\n", show(store, "a").c_str(), show(store, "b").c_str(), show(store, "d").c_str());
+    check(show(store, "a") == "11" &amp;&amp; show(store, "d") == "40", "outer commit applies everything");
+    expectThrows&lt;NoTransactionError&gt;([&amp;] { tx.commit(); }, "commit with no transaction");
+    expectThrows&lt;NoTransactionError&gt;([&amp;] { tx.rollback(); }, "rollback with no transaction");
+
+    printf("== 5. TTL and delete inside a transaction ==\n");
+    tx.begin();
+    tx.set("cart:7", "3 items", s(20));
+    tx.del("d");
+    clock.advance(s(5));
+    check(tx.ttlMillis("cart:7") == 15000 &amp;&amp; show(tx, "d") == "(nil)", "TTL counts from the SET, tombstone hides d");
+    tx.commit();
+    check(store.ttlMillis("cart:7") == 15000 &amp;&amp; show(store, "d") == "(nil)", "both applied at commit");
+    printf("  cart:7 ttl %s s, d = %s\n", to_string(store.ttlMillis("cart:7") / 1000).c_str(), show(store, "d").c_str());
+
+    printf("== 6. optimistic conflict: first committer wins ==\n");
+    store.set("balance", "100");
+    Session alice = store.session();
+    Session bob = store.session();
+    alice.begin();
+    int seen = stoi(show(alice, "balance"));     // alice reads balance at its current version
+    bob.set("balance", "50");                    // bob has no transaction: written at once
+    alice.set("balance", to_string(seen + 10));
+    expectThrows&lt;ConflictError&gt;([&amp;] { alice.commit(); }, "alice read an old balance");
+    check(show(store, "balance") == "50" &amp;&amp; alice.depth() == 0, "bob's write kept, alice's transaction is over");
+    int attempts = addWithRetry(store, "balance", 10);
+    printf("  retry after conflict: balance = %s (%d attempt)\n", show(store, "balance").c_str(), attempts);
+    check(show(store, "balance") == "60", "retry works on the fresh value");
+    Session blind = store.session();
+    blind.begin();
+    blind.set("balance", "999");                 // write without reading: nothing to check
+    store.set("balance", "70");
+    blind.commit();
+    check(show(store, "balance") == "999", "blind writes do not conflict (last writer wins)");
+
+    printf("== 7. Memento: snapshot and restore ==\n");
+    InMemoryStore::Snapshot snap = store.snapshot();
+    store.set("a", "changed");
+    store.del("balance");
+    store.set("temp", "x");
+    printf("  snapshot has %d keys; store now a=%s, balance=%s\n", (int)snap.keyCount(), show(store, "a").c_str(), show(store, "balance").c_str());
+    check(snap.keyCount() == 6, "snapshot keeps its own copy");
+    Session open = store.session();
+    open.begin();
+    show(open, "a");                             // an open transaction that read "a"
+    store.restore(snap);
+    printf("  restored: a=%s, balance=%s, temp=%s\n", show(store, "a").c_str(), show(store, "balance").c_str(), show(store, "temp").c_str());
+    check(show(store, "a") == "11" &amp;&amp; show(store, "balance") == "999" &amp;&amp; show(store, "temp") == "(nil)", "restore");
+    open.set("a", "late");
+    expectThrows&lt;ConflictError&gt;([&amp;] { open.commit(); }, "restore gives new versions, so open readers conflict");
+    clock.advance(s(20));
+    check(show(store, "cart:7") == "(nil)", "restored TTL is absolute: cart:7 still expires on time");
+    store.checkInvariants();
+
+#ifdef HAVE_STD_MUTEX
+    printf("== 8. threads: 8 x 500 increments through transactions ==\n");
+    store.set("counter", "0");
+    atomic&lt;int&gt; retries(0);
+    runThreads(8, [&amp;](int) {
+        for (int n = 0; n &lt; 500; n++) retries += addWithRetry(store, "counter", 1) - 1;
+    });
+    printf("  counter = %s (%d retries after conflicts)\n", show(store, "counter").c_str(), retries.load());
+    check(show(store, "counter") == "4000", "no lost update");
+
+    printf("== 9. threads: TTL writers, readers and a purger together ==\n");
+    atomic&lt;int&gt; badReads(0);
+    runThreads(6, [&amp;](int id) {
+        mt19937 r(id);
+        for (int n = 0; n &lt; 2000; n++) {
+            string k = "k" + to_string(r() % 200);
+            if (id % 3 == 0) {                   // writers: short TTLs
+                store.set(k, "v" + to_string(n), 1 + (int64_t)(r() % 50));
+            } else if (id % 3 == 1) {            // readers: never see a broken value
+                string v = show(store, k);
+                if (v != "(nil)" &amp;&amp; v[0] != 'v') badReads++;
+            } else {                             // purgers: sweep and move time on
+                store.purgeExpired(10);
+                clock.advance(1);
+            }
+        }
+    });
+    store.checkInvariants();
+    clock.advance(s(1));
+    int left = (int)store.size();
+    printf("  bad reads %d, live keys after the k* TTLs ran out: %d\n", badReads.load(), left);
+    check(badReads == 0 &amp;&amp; left == 6, "every k* key expired; the 6 earlier keys remain");
+#endif
+    printf("ALL %d CHECKS PASSED\n", checks.load());
+    return 0;
+}</code></pre>
+    </div>
+  </div>
+  <h3>How to build and run</h3>
+  <p>The retry count in scene 8 changes from run to run, because it depends on how the threads take turns. The final counter is always 4000. C++ note: this machine has g++ 6.3 (MinGW, for Windows), which has no <code>std::shared_timed_mutex</code> or <code>std::thread</code>. So the file uses a do-nothing lock by default and skips scenes 8 and 9 there (28 checks). On Linux, add <code>-pthread -DHAVE_STD_MUTEX</code>: the same lines then use a real read-write lock and run every scene (32 checks). Both builds were run; the outputs are below.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p>Java 17 or newer (records need it).</p>
+<pre class="terminal"><code>$ javac -d out *.java &amp;&amp; java -cp out Main
+== 1. get / set / delete ==
+  user:1 = asha.k, size 2
+  rejected as expected: key must not be empty
+== 2. TTL: lazy on read, active on purge ==
+  after 29 s: otp = 918273, ttl 1000 ms
+  after 30 s: otp = (nil), ttl -2
+  purge removed 1 key(s); listener saw [otp:42=918273]
+== 3. stale heap items are skipped ==
+  session:9 = b (ttl 50 s)
+== 4. nested transactions ==
+  inside T2: a=12 b=(nil) c=30; store a=10
+  after T2 rollback: a=11 b=20 c=(nil) depth 1
+  after T1 commit: store a=11 b=20 d=40
+  rejected as expected: no open transaction
+  rejected as expected: no open transaction
+== 5. TTL and delete inside a transaction ==
+  cart:7 ttl 15 s, d = (nil)
+== 6. optimistic conflict: first committer wins ==
+  rejected as expected: conflict on key balance
+  retry after conflict: balance = 60 (1 attempt)
+== 7. Memento: snapshot and restore ==
+  snapshot has 6 keys; store now a=changed, balance=(nil)
+  restored: a=11, balance=999, temp=(nil)
+  rejected as expected: conflict on key a
+== 8. threads: 8 x 500 increments through transactions ==
+  counter = 4000 (1161 retries after conflicts)
+== 9. threads: TTL writers, readers and a purger together ==
+  bad reads 0, live keys after the k* TTLs ran out: 6
+ALL 32 CHECKS PASSED</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p>Go 1.22 or newer.</p>
+<pre class="terminal"><code>$ go run .
+== 1. get / set / delete ==
+  user:1 = asha.k, size 2
+  rejected as expected: key must not be empty
+== 2. TTL: lazy on read, active on purge ==
+  after 29 s: otp = 918273, ttl 1000 ms
+  after 30 s: otp = (nil), ttl -2
+  purge removed 1 key(s); listener saw [otp:42=918273]
+== 3. stale heap items are skipped ==
+  session:9 = b (ttl 50 s)
+== 4. nested transactions ==
+  inside T2: a=12 b=(nil) c=30; store a=10
+  after T2 rollback: a=11 b=20 c=(nil) depth 1
+  after T1 commit: store a=11 b=20 d=40
+  rejected as expected: no open transaction
+  rejected as expected: no open transaction
+== 5. TTL and delete inside a transaction ==
+  cart:7 ttl 15 s, d = (nil)
+== 6. optimistic conflict: first committer wins ==
+  rejected as expected: conflict on key balance
+  retry after conflict: balance = 60 (1 attempt)
+== 7. Memento: snapshot and restore ==
+  snapshot has 6 keys; store now a=changed, balance=(nil)
+  restored: a=11, balance=999, temp=(nil)
+  rejected as expected: conflict on key a
+== 8. threads: 8 x 500 increments through transactions ==
+  counter = 4000 (1362 retries after conflicts)
+== 9. threads: TTL writers, readers and a purger together ==
+  bad reads 0, live keys after the k* TTLs ran out: 6
+ALL 32 CHECKS PASSED</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p>C++14.</p>
+<pre class="terminal"><code>$ g++ -std=c++14 -Wall -Wextra -O2 -pthread -DHAVE_STD_MUTEX main.cpp -o kv &amp;&amp; ./kv    # Linux, g++ 13.3: real locks
+== 1. get / set / delete ==
+  user:1 = asha.k, size 2
+  rejected as expected: key must not be empty
+== 2. TTL: lazy on read, active on purge ==
+  after 29 s: otp = 918273, ttl 1000 ms
+  after 30 s: otp = (nil), ttl -2
+  purge removed 1 key(s); listener saw [otp:42=918273]
+== 3. stale heap items are skipped ==
+  session:9 = b (ttl 50 s)
+== 4. nested transactions ==
+  inside T2: a=12 b=(nil) c=30; store a=10
+  after T2 rollback: a=11 b=20 c=(nil) depth 1
+  after T1 commit: store a=11 b=20 d=40
+  rejected as expected: no open transaction
+  rejected as expected: no open transaction
+== 5. TTL and delete inside a transaction ==
+  cart:7 ttl 15 s, d = (nil)
+== 6. optimistic conflict: first committer wins ==
+  rejected as expected: conflict on key balance
+  retry after conflict: balance = 60 (1 attempt)
+== 7. Memento: snapshot and restore ==
+  snapshot has 6 keys; store now a=changed, balance=(nil)
+  restored: a=11, balance=999, temp=(nil)
+  rejected as expected: conflict on key a
+== 8. threads: 8 x 500 increments through transactions ==
+  counter = 4000 (244 retries after conflicts)
+== 9. threads: TTL writers, readers and a purger together ==
+  bad reads 0, live keys after the k* TTLs ran out: 6
+ALL 32 CHECKS PASSED
+
+$ g++ -std=c++14 -Wall -Wextra -O2 main.cpp -o kv &amp;&amp; ./kv | tail -1    # Windows MinGW g++ 6.3: no-op lock, no thread scenes
+ALL 28 CHECKS PASSED</code></pre>
+    </div>
+  </div>
+  <p>What the full program shows:</p>
+  <ul>
+    <li>Scenes 1 to 3: plain CRUD, a key that reads as missing at exactly its end time, and an old heap item that is skipped.</li>
+    <li>Scenes 4 and 5: nested transactions. Rollback drops one layer; an inner commit merges down; only the outer commit reaches the store.</li>
+    <li>Scene 6: Alice reads a balance, Bob changes it, so Alice's commit is refused. A retry on the fresh value works. A write without a read never conflicts.</li>
+    <li>Scene 7: snapshot and restore. An open transaction that read a key before the restore now conflicts, so it cannot commit stale data.</li>
+    <li>Scenes 8 and 9: 8 threads add 1 four thousand times and the total is exactly 4000; then writers, readers and sweepers run together and the invariant check still passes.</li>
+  </ul>

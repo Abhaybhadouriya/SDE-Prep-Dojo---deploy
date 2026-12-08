@@ -1,0 +1,1580 @@
+<h3>Part 2: the shared tree, the session, the command line and the demo</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p><b>FileSystem.java</b> - the shared tree: path walk, wildcard search, every command, and the read-write lock.</p>
+<pre><code class="language-java">import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+
+/**
+ * The shared tree (a Facade: one front door for every command).
+ * Thread-safe with one read-write lock: many readers (ls, cat, find, du) at once, or one writer alone.
+ * It never stores a current directory: that belongs to each Shell (one user's session).
+ */
+final class FileSystem {
+    private final Directory root = new Directory("", null);
+    private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+
+    Directory root() { return root; }
+
+    // ---------- path parsing ----------
+    static List&lt;String&gt; segments(String path) {
+        List&lt;String&gt; out = new ArrayList&lt;&gt;();
+        for (String s : path.split("/")) if (!s.isEmpty()) out.add(s);
+        return out;
+    }
+
+    private Directory start(Directory cwd, String path) {
+        if (path.isEmpty()) throw new FsException("empty path");
+        return path.startsWith("/") ? root : cwd;
+    }
+
+    /** Walk a plain path (no wildcards), one name at a time. Returns null if a name is missing. */
+    private Node walk(Directory from, List&lt;String&gt; segs) {
+        Node cur = from;
+        for (String s : segs) {
+            if (!cur.isDirectory()) throw new FsException("not a directory: " + cur.path());
+            Directory d = (Directory) cur;
+            if (s.equals(".")) continue;
+            if (s.equals("..")) { cur = d.up(); continue; }
+            cur = d.child(s);
+            if (cur == null) return null;
+        }
+        return cur;
+    }
+
+    private Node mustExist(Directory cwd, String path) {
+        Node n = walk(start(cwd, path), segments(path));
+        if (n == null) throw new FsException("no such file or directory: " + path);
+        return n;
+    }
+
+    private Directory mustBeDir(Directory cwd, String path) {
+        Node n = mustExist(cwd, path);
+        if (!n.isDirectory()) throw new FsException("not a directory: " + path);
+        return (Directory) n;
+    }
+
+    /** The directory that holds the last name of the path (used to create a file or match a glob). */
+    private Directory parentOf(Directory cwd, String path, List&lt;String&gt; segs) {
+        Node p = walk(start(cwd, path), segs.subList(0, segs.size() - 1));
+        if (p == null) throw new FsException("no such directory: " + path);
+        if (!p.isDirectory()) throw new FsException("not a directory: " + p.path());
+        return (Directory) p;
+    }
+
+    private static void checkName(String name) {
+        if (name.equals(".") || name.equals("..") || Glob.hasWildcard(name))
+            throw new FsException("invalid name: " + name);
+    }
+
+    // ---------- commands ----------
+    Directory resolveDir(Directory cwd, String path) {
+        lock.readLock().lock();
+        try { return mustBeDir(cwd, path); } finally { lock.readLock().unlock(); }   // finally always runs, so we always unlock
+    }
+
+    /**
+     * Find every directory a wildcard path can reach. A bare "*" matches ".", ".." or any child
+     * directory (the Uber rule); a part like "a*" matches child directories by name.
+     * Returns each match once, sorted by full path.
+     */
+    List&lt;Directory&gt; resolveDirs(Directory cwd, String pattern) {
+        lock.readLock().lock();
+        try {
+            List&lt;Directory&gt; frontier = new ArrayList&lt;&gt;();             // the set of directories we stand in
+            frontier.add(start(cwd, pattern));
+            for (String seg : segments(pattern)) {
+                Set&lt;Directory&gt; seen = new HashSet&lt;&gt;();   // Directory has no equals(), so this compares objects
+                List&lt;Directory&gt; next = new ArrayList&lt;&gt;();
+                for (Directory d : frontier) {
+                    List&lt;Directory&gt; cands = new ArrayList&lt;&gt;();
+                    if (seg.equals(".")) cands.add(d);
+                    else if (seg.equals("..")) cands.add(d.up());
+                    else if (seg.equals("*")) { cands.add(d); cands.add(d.up()); cands.addAll(d.childDirs()); }
+                    else if (Glob.hasWildcard(seg)) {
+                        for (Directory c : d.childDirs()) if (Glob.matches(seg, c.name())) cands.add(c);
+                    } else {
+                        Node c = d.child(seg);
+                        if (c != null &amp;&amp; c.isDirectory()) cands.add((Directory) c);
+                    }
+                    for (Directory c : cands) if (seen.add(c)) next.add(c);
+                }
+                frontier = next;
+                if (frontier.isEmpty()) break;
+            }
+            List&lt;Directory&gt; out = new ArrayList&lt;&gt;(frontier);
+            out.sort((a, b) -&gt; a.path().compareTo(b.path()));   // sort by full path: same answer every run
+            return out;
+        } finally { lock.readLock().unlock(); }
+    }
+
+    void mkdir(Directory cwd, String path, boolean parents) {
+        lock.writeLock().lock();
+        try {
+            List&lt;String&gt; segs = segments(path);
+            if (segs.isEmpty()) throw new FsException("mkdir: missing name");
+            Directory cur = start(cwd, path);
+            for (int i = 0; i &lt; segs.size(); i++) {
+                String s = segs.get(i);
+                boolean last = i == segs.size() - 1;
+                if (s.equals(".")) continue;
+                if (s.equals("..")) { cur = cur.up(); continue; }
+                Node c = cur.child(s);
+                if (c == null) {
+                    if (!last &amp;&amp; !parents) throw new FsException("no such directory: " + s);
+                    checkName(s);
+                    Directory d = new Directory(s, cur);
+                    cur.add(d);
+                    cur = d;
+                } else if (!c.isDirectory()) {
+                    throw new FsException("not a directory: " + c.path());
+                } else if (last &amp;&amp; !parents) {
+                    throw new FsException("already exists: " + c.path());
+                } else {
+                    cur = (Directory) c;
+                }
+            }
+        } finally { lock.writeLock().unlock(); }
+    }
+
+    /** ls: a file lists itself; a directory lists its children; a wildcard in the last part filters names. */
+    List&lt;String&gt; ls(Directory cwd, String path) {
+        lock.readLock().lock();
+        try {
+            List&lt;String&gt; segs = segments(path);
+            List&lt;String&gt; out = new ArrayList&lt;&gt;();
+            if (!segs.isEmpty() &amp;&amp; Glob.hasWildcard(segs.get(segs.size() - 1))) {
+                String glob = segs.get(segs.size() - 1);
+                for (Node n : parentOf(cwd, path, segs).children())
+                    if (Glob.matches(glob, n.name())) out.add(n.name());
+                return out;
+            }
+            Node n = mustExist(cwd, path);
+            if (!n.isDirectory()) return List.of(n.name());
+            for (Node c : ((Directory) n).children()) out.add(c.name());
+            return out;
+        } finally { lock.readLock().unlock(); }
+    }
+
+    void writeFile(Directory cwd, String path, String text, boolean append) {
+        lock.writeLock().lock();
+        try {
+            List&lt;String&gt; segs = segments(path);
+            if (segs.isEmpty()) throw new FsException("not a file: " + path);
+            Directory dir = parentOf(cwd, path, segs);
+            String name = segs.get(segs.size() - 1);
+            Node n = dir.child(name);
+            if (n == null) {
+                checkName(name);
+                n = new FileNode(name, dir);
+                dir.add(n);
+            } else if (n.isDirectory()) {
+                throw new FsException("is a directory: " + n.path());
+            }
+            ((FileNode) n).write(text, append);
+        } finally { lock.writeLock().unlock(); }
+    }
+
+    String readFile(Directory cwd, String path) {
+        lock.readLock().lock();
+        try {
+            Node n = mustExist(cwd, path);
+            if (n.isDirectory()) throw new FsException("is a directory: " + path);
+            return ((FileNode) n).read();
+        } finally { lock.readLock().unlock(); }
+    }
+
+    void remove(Directory cwd, String path, boolean recursive) {
+        lock.writeLock().lock();
+        try {
+            Node n = mustExist(cwd, path);
+            if (n == root) throw new FsException("cannot remove /");
+            if (n.isDirectory() &amp;&amp; !recursive &amp;&amp; !((Directory) n).isEmpty())
+                throw new FsException("directory not empty: " + n.path());
+            n.parent.remove(n.name());
+        } finally { lock.writeLock().unlock(); }
+    }
+
+    long du(Directory cwd, String path) {
+        lock.readLock().lock();
+        try { return mustExist(cwd, path).size(); } finally { lock.readLock().unlock(); }
+    }
+
+    /** Unix find: visit every node below path with our own stack (no recursion), keep the ones the Spec accepts. */
+    List&lt;String&gt; find(Directory cwd, String path, Spec spec) {
+        lock.readLock().lock();
+        try {
+            List&lt;String&gt; out = new ArrayList&lt;&gt;();
+            Deque&lt;Node&gt; stack = new ArrayDeque&lt;&gt;();
+            stack.push(mustExist(cwd, path));
+            while (!stack.isEmpty()) {
+                Node n = stack.pop();
+                if (spec.test(n)) out.add(n.path());
+                if (n.isDirectory()) {
+                    List&lt;Node&gt; kids = new ArrayList&lt;&gt;(((Directory) n).children());
+                    for (int i = kids.size() - 1; i &gt;= 0; i--) stack.push(kids.get(i));  // keep name order
+                }
+            }
+            return out;
+        } finally { lock.readLock().unlock(); }
+    }
+
+    boolean isAttached(Node n) {
+        lock.readLock().lock();
+        try {
+            Node cur = n;
+            while (cur.parent != null) cur = cur.parent;
+            return cur == root;
+        } finally { lock.readLock().unlock(); }
+    }
+}</code></pre>
+      <p><b>Shell.java</b> - one session with its own cwd (shown above in APIs).</p>
+      <p><b>Commands.java</b> - the tiny command line (see <a href="#extensibility">Extensibility</a>).</p>
+<pre><code class="language-java">import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/** Command pattern (light): one small handler per command word. */
+interface Command {
+    String run(Shell sh, List&lt;String&gt; args);
+}
+
+/** A tiny command line: split the line, look up the first word, run its handler. A new command = one new entry. */
+final class CommandLine {
+    private final Map&lt;String, Command&gt; commands = new HashMap&lt;&gt;();
+
+    CommandLine() {
+        commands.put("pwd", (sh, a) -&gt; sh.pwd());
+        commands.put("cd", (sh, a) -&gt; { sh.cd(arg(a, 0)); return ""; });
+        commands.put("ls", (sh, a) -&gt; String.join(" ", sh.ls(a.isEmpty() ? "." : a.get(0))));
+        commands.put("mkdir", (sh, a) -&gt; {
+            if (arg(a, 0).equals("-p")) sh.mkdirP(arg(a, 1)); else sh.mkdir(arg(a, 0));
+            return "";
+        });
+        commands.put("rm", (sh, a) -&gt; {
+            if (arg(a, 0).equals("-r")) sh.rmR(arg(a, 1)); else sh.rm(arg(a, 0));
+            return "";
+        });
+    }
+
+    private static String arg(List&lt;String&gt; args, int i) {
+        if (i &gt;= args.size()) throw new FsException("missing operand");
+        return args.get(i);
+    }
+
+    String exec(Shell sh, String line) {
+        List&lt;String&gt; parts = Arrays.asList(line.trim().split("\\s+"));   // split on spaces
+        Command c = commands.get(parts.get(0));
+        if (c == null) return "unknown command: " + parts.get(0);
+        try {
+            return c.run(sh, parts.subList(1, parts.size()));
+        } catch (FsException e) {
+            return "error: " + e.getMessage();
+        }
+    }
+}</code></pre>
+      <p><b>Main.java</b> - the demo with 26 checks, including 8 threads appending at once.</p>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+
+/** The demo driver: builds a small tree, runs every command and checks each answer. */
+public class Main {
+    static int passed = 0;
+
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError("FAILED: " + what);
+        passed++;
+    }
+
+    static void expectError(Runnable r, String contains) {
+        try {
+            r.run();
+            throw new AssertionError("expected error containing: " + contains);
+        } catch (FsException e) {
+            check(e.getMessage().contains(contains), "error text " + e.getMessage());
+            System.out.println("  error ok: " + e.getMessage());
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        FileSystem fs = new FileSystem();
+        Shell sh = new Shell(fs);
+
+        System.out.println("== 1. mkdir / cd / pwd / ls ==");
+        sh.mkdirP("/home/asha/projects");
+        sh.mkdirP("/home/ravi");
+        sh.mkdir("/var");
+        sh.mkdirP("/var/log/nginx");
+        sh.cd("/home/asha");
+        System.out.println("  pwd -&gt; " + sh.pwd());
+        check(sh.pwd().equals("/home/asha"), "pwd after cd");
+        sh.cd("../ravi");
+        check(sh.pwd().equals("/home/ravi"), "relative cd with ..");
+        System.out.println("  ls / -&gt; " + sh.ls("/"));
+        check(sh.ls("/").equals(List.of("home", "var")), "ls root sorted");
+
+        System.out.println("== 2. files: write / append / cat / du ==");
+        sh.write("/var/log/app.log", "boot ok\n");
+        sh.append("/var/log/app.log", "disk ok\n");
+        sh.write("/var/log/nginx/access.log", "GET / 200\n");
+        sh.write("/var/log/nginx/error.txt", "none");
+        sh.write("/home/asha/projects/notes.md", "# todo");
+        System.out.println("  cat app.log -&gt; " + sh.cat("/var/log/app.log").replace("\n", "|"));
+        check(sh.cat("/var/log/app.log").equals("boot ok\ndisk ok\n"), "append keeps old text");
+        check(sh.ls("/var/log/app.log").equals(List.of("app.log")), "ls on a file lists the file");
+        System.out.println("  du /var -&gt; " + sh.du("/var") + " bytes");
+        check(sh.du("/var") == 16 + 10 + 4, "du sums the subtree (Composite)");
+
+        System.out.println("== 3. wildcards ==");
+        System.out.println("  ls /var/log/*.log -&gt; " + sh.ls("/var/log/*.log"));
+        check(sh.ls("/var/log/*.log").equals(List.of("app.log")), "glob in last segment");
+        sh.cd("/home/asha");
+        sh.cd("*/projects");                        // '*' tries '.', '..' and each child
+        System.out.println("  cd */projects from /home/asha -&gt; " + sh.pwd());
+        check(sh.pwd().equals("/home/asha/projects"), "star matched '.'");
+        sh.cd("/");
+        sh.cd("/*/r*");
+        System.out.println("  cd /*/r* -&gt; " + sh.pwd());
+        check(sh.pwd().equals("/home/ravi"), "glob segment picks matching child");
+        List&lt;String&gt; all = new ArrayList&lt;&gt;();
+        for (Directory d : fs.resolveDirs(fs.root(), "/*/*")) all.add(d.path());
+        System.out.println("  every match of /*/* -&gt; " + all);
+        check(all.size() == 6, "/*/* has six distinct matches");
+
+        System.out.println("== 4. find with Specification ==");
+        List&lt;String&gt; logs = sh.find("/", Specs.extension("log"));
+        System.out.println("  find / -name '*.log' -&gt; " + logs);
+        check(logs.equals(List.of("/var/log/app.log", "/var/log/nginx/access.log")), "find by extension");
+        List&lt;String&gt; big = sh.find("/var", Specs.isFile().and(Specs.minSize(10)).and(Specs.name("*.txt").not()));
+        System.out.println("  find /var -type f -size +10 ! -name '*.txt' -&gt; " + big);
+        check(big.size() == 2, "combined spec");
+        check(sh.find("/home", Specs.isDir()).size() == 4, "dirs under /home");
+
+        System.out.println("== 5. errors ==");
+        expectError(() -&gt; sh.mkdir("/var"), "already exists");
+        expectError(() -&gt; sh.cd("/nope"), "no such");
+        expectError(() -&gt; sh.cd("/var/log/app.log"), "not a directory");
+        expectError(() -&gt; sh.cat("/var"), "is a directory");
+        expectError(() -&gt; sh.rm("/var"), "not empty");
+        expectError(() -&gt; sh.mkdir("/tmp/x"), "no such directory");
+        expectError(() -&gt; sh.rm("/"), "cannot remove");
+
+        System.out.println("== 6. rm -r removes a subtree; a shell inside it falls back to / ==");
+        Shell other = new Shell(fs);
+        other.cd("/var/log/nginx");
+        sh.rmR("/var/log");
+        System.out.println("  other shell pwd -&gt; " + other.pwd());
+        check(other.pwd().equals("/"), "detached cwd resets");
+        check(sh.ls("/var").isEmpty(), "subtree gone");
+
+        System.out.println("== 7. 8 threads x 200 appends under the read-write lock ==");
+        List&lt;Thread&gt; threads = new ArrayList&lt;&gt;();
+        for (int t = 0; t &lt; 8; t++) {
+            final int id = t;
+            Thread th = new Thread(() -&gt; {          // each thread is one more user with its own Shell
+                Shell s = new Shell(fs);
+                s.mkdirP("/load/t" + id);
+                for (int i = 0; i &lt; 200; i++) s.append("/load/t" + id + "/data", "x");
+                for (int i = 0; i &lt; 200; i++) s.append("/load/shared", "y");
+            });
+            threads.add(th);
+            th.start();
+        }
+        for (Thread th : threads) th.join();        // wait for all 8 to finish
+        System.out.println("  du /load -&gt; " + sh.du("/load"));
+        check(sh.du("/load") == 8 * 200 * 2, "no lost appends");
+
+        System.out.println("== 8. a tiny command line (Command pattern) ==");
+        CommandLine cli = new CommandLine();
+        String[] lines = {"mkdir -p /tmp/a/b", "cd /tmp/a", "pwd", "ls /tmp", "rm /tmp", "cd", "jump /"};
+        for (String line : lines) {
+            String out = cli.exec(sh, line);
+            System.out.println("  $ " + line + " -&gt; " + (out.isEmpty() ? "ok" : out));
+        }
+        check(sh.pwd().equals("/tmp/a"), "cd through the command line");
+        check(cli.exec(sh, "rm /tmp").equals("error: directory not empty: /tmp"), "errors become text");
+        check(cli.exec(sh, "jump /").startsWith("unknown command"), "unknown word");
+
+        System.out.println("ALL " + passed + " CHECKS PASSED");
+    }
+}</code></pre>
+<pre class="terminal"><code>$ javac -d out *.java &amp;&amp; java -cp out Main
+== 1. mkdir / cd / pwd / ls ==
+  pwd -&gt; /home/asha
+  ls / -&gt; [home, var]
+== 2. files: write / append / cat / du ==
+  cat app.log -&gt; boot ok|disk ok|
+  du /var -&gt; 30 bytes
+== 3. wildcards ==
+  ls /var/log/*.log -&gt; [app.log]
+  cd */projects from /home/asha -&gt; /home/asha/projects
+  cd /*/r* -&gt; /home/ravi
+  every match of /*/* -&gt; [/, /home, /home/asha, /home/ravi, /var, /var/log]
+== 4. find with Specification ==
+  find / -name '*.log' -&gt; [/var/log/app.log, /var/log/nginx/access.log]
+  find /var -type f -size +10 ! -name '*.txt' -&gt; [/var/log/app.log, /var/log/nginx/access.log]
+== 5. errors ==
+  error ok: already exists: /var
+  error ok: no such file or directory: /nope
+  error ok: not a directory: /var/log/app.log
+  error ok: is a directory: /var
+  error ok: directory not empty: /var
+  error ok: no such directory: tmp
+  error ok: cannot remove /
+== 6. rm -r removes a subtree; a shell inside it falls back to / ==
+  other shell pwd -&gt; /
+== 7. 8 threads x 200 appends under the read-write lock ==
+  du /load -&gt; 3200
+== 8. a tiny command line (Command pattern) ==
+  $ mkdir -p /tmp/a/b -&gt; ok
+  $ cd /tmp/a -&gt; ok
+  $ pwd -&gt; /tmp/a
+  $ ls /tmp -&gt; a
+  $ rm /tmp -&gt; error: directory not empty: /tmp
+  $ cd -&gt; error: missing operand
+  $ jump / -&gt; unknown command: jump
+ALL 26 CHECKS PASSED</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p><b>filesystem.go</b> - the shared tree. Each method takes <code>fs.mu</code> (a <code>sync.RWMutex</code>) and releases it with <code>defer</code>.</p>
+<pre><code class="language-go">package main
+
+import (
+	"sort"
+	"strings"
+	"sync"
+)
+
+// FileSystem is the shared tree (a Facade: one front door for every command).
+// Thread-safe with one read-write lock: many readers (ls, cat, find, du) at once, or one writer alone.
+// It never stores a current directory: that belongs to each Shell (one user's session).
+type FileSystem struct {
+	root *Directory
+	mu   sync.RWMutex
+}
+
+func NewFileSystem() *FileSystem { return &amp;FileSystem{root: NewDirectory("", nil)} }
+
+func (fs *FileSystem) Root() *Directory { return fs.root }
+
+// ---------- path parsing (the caller holds the lock) ----------
+
+// Segments splits a path on '/' and drops empty parts, so "/a//b/" gives [a b].
+func Segments(path string) []string {
+	var out []string
+	for _, s := range strings.Split(path, "/") {
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (fs *FileSystem) start(cwd *Directory, path string) (*Directory, error) {
+	if path == "" {
+		return nil, fsErr("empty path")
+	}
+	if strings.HasPrefix(path, "/") {
+		return fs.root, nil
+	}
+	return cwd, nil
+}
+
+// walk follows a plain path (no wildcards), one name at a time. Returns nil if a name is missing.
+func walk(from *Directory, segs []string) (Node, error) {
+	var cur Node = from
+	for _, s := range segs {
+		d, ok := cur.(*Directory)
+		if !ok {
+			return nil, fsErr("not a directory: " + cur.Path())
+		}
+		switch s {
+		case ".":
+			continue
+		case "..":
+			cur = d.Up()
+		default:
+			cur = d.Child(s)
+			if cur == nil {
+				return nil, nil
+			}
+		}
+	}
+	return cur, nil
+}
+
+func (fs *FileSystem) mustExist(cwd *Directory, path string) (Node, error) {
+	from, err := fs.start(cwd, path)
+	if err != nil {
+		return nil, err
+	}
+	n, err := walk(from, Segments(path))
+	if err != nil {
+		return nil, err
+	}
+	if n == nil {
+		return nil, fsErr("no such file or directory: " + path)
+	}
+	return n, nil
+}
+
+// parentOf returns the directory that holds the last name of the path.
+func (fs *FileSystem) parentOf(cwd *Directory, path string, segs []string) (*Directory, error) {
+	from, err := fs.start(cwd, path)
+	if err != nil {
+		return nil, err
+	}
+	p, err := walk(from, segs[:len(segs)-1])
+	if err != nil {
+		return nil, err
+	}
+	if p == nil {
+		return nil, fsErr("no such directory: " + path)
+	}
+	d, ok := p.(*Directory)
+	if !ok {
+		return nil, fsErr("not a directory: " + p.Path())
+	}
+	return d, nil
+}
+
+func checkName(name string) error {
+	if name == "." || name == ".." || HasWildcard(name) {
+		return fsErr("invalid name: " + name)
+	}
+	return nil
+}
+
+// ---------- commands ----------
+
+func (fs *FileSystem) ResolveDir(cwd *Directory, path string) (*Directory, error) {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock() // defer runs when the function ends, so we always unlock
+	n, err := fs.mustExist(cwd, path)
+	if err != nil {
+		return nil, err
+	}
+	d, ok := n.(*Directory)
+	if !ok {
+		return nil, fsErr("not a directory: " + path)
+	}
+	return d, nil
+}
+
+// ResolveDirs finds every directory a wildcard path can reach. A bare "*" matches ".", ".."
+// or any child directory (the Uber rule); a part like "a*" matches child directories by name.
+// Returns each match once, sorted by full path.
+func (fs *FileSystem) ResolveDirs(cwd *Directory, pattern string) ([]*Directory, error) {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	first, err := fs.start(cwd, pattern)
+	if err != nil {
+		return nil, err
+	}
+	frontier := []*Directory{first} // the set of directories we stand in
+	for _, seg := range Segments(pattern) {
+		seen := map[*Directory]bool{} // pointer keys: each directory once
+		var next []*Directory
+		for _, d := range frontier {
+			var cands []*Directory
+			if seg == "." {
+				cands = append(cands, d)
+			} else if seg == ".." {
+				cands = append(cands, d.Up())
+			} else if seg == "*" {
+				cands = append(cands, d, d.Up())
+				cands = append(cands, d.ChildDirs()...)
+			} else if HasWildcard(seg) {
+				for _, c := range d.ChildDirs() {
+					if GlobMatch(seg, c.Name()) {
+						cands = append(cands, c)
+					}
+				}
+			} else if c, ok := d.Child(seg).(*Directory); ok {
+				cands = append(cands, c)
+			}
+			for _, c := range cands {
+				if !seen[c] {
+					seen[c] = true
+					next = append(next, c)
+				}
+			}
+		}
+		frontier = next
+		if len(frontier) == 0 {
+			break
+		}
+	}
+	sort.Slice(frontier, func(i, j int) bool { return frontier[i].Path() &lt; frontier[j].Path() })
+	return frontier, nil
+}
+
+func (fs *FileSystem) Mkdir(cwd *Directory, path string, parents bool) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	segs := Segments(path)
+	if len(segs) == 0 {
+		return fsErr("mkdir: missing name")
+	}
+	cur, err := fs.start(cwd, path)
+	if err != nil {
+		return err
+	}
+	for i, s := range segs {
+		last := i == len(segs)-1
+		if s == "." {
+			continue
+		}
+		if s == ".." {
+			cur = cur.Up()
+			continue
+		}
+		c := cur.Child(s)
+		if c == nil {
+			if !last &amp;&amp; !parents {
+				return fsErr("no such directory: " + s)
+			}
+			if err := checkName(s); err != nil {
+				return err
+			}
+			d := NewDirectory(s, cur)
+			cur.Add(d)
+			cur = d
+		} else if !c.IsDir() {
+			return fsErr("not a directory: " + c.Path())
+		} else if last &amp;&amp; !parents {
+			return fsErr("already exists: " + c.Path())
+		} else {
+			cur = c.(*Directory)
+		}
+	}
+	return nil
+}
+
+// Ls: a file lists itself; a directory lists its children; a wildcard in the last part filters names.
+func (fs *FileSystem) Ls(cwd *Directory, path string) ([]string, error) {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	segs := Segments(path)
+	out := []string{}
+	if len(segs) &gt; 0 &amp;&amp; HasWildcard(segs[len(segs)-1]) {
+		glob := segs[len(segs)-1]
+		dir, err := fs.parentOf(cwd, path, segs)
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range dir.Children() {
+			if GlobMatch(glob, n.Name()) {
+				out = append(out, n.Name())
+			}
+		}
+		return out, nil
+	}
+	n, err := fs.mustExist(cwd, path)
+	if err != nil {
+		return nil, err
+	}
+	d, ok := n.(*Directory)
+	if !ok {
+		return []string{n.Name()}, nil
+	}
+	for _, c := range d.Children() {
+		out = append(out, c.Name())
+	}
+	return out, nil
+}
+
+func (fs *FileSystem) WriteFile(cwd *Directory, path, text string, appendText bool) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	segs := Segments(path)
+	if len(segs) == 0 {
+		return fsErr("not a file: " + path)
+	}
+	dir, err := fs.parentOf(cwd, path, segs)
+	if err != nil {
+		return err
+	}
+	name := segs[len(segs)-1]
+	n := dir.Child(name)
+	if n == nil {
+		if err := checkName(name); err != nil {
+			return err
+		}
+		n = NewFileNode(name, dir)
+		dir.Add(n)
+	} else if n.IsDir() {
+		return fsErr("is a directory: " + n.Path())
+	}
+	n.(*FileNode).Write(text, appendText)
+	return nil
+}
+
+func (fs *FileSystem) ReadFile(cwd *Directory, path string) (string, error) {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	n, err := fs.mustExist(cwd, path)
+	if err != nil {
+		return "", err
+	}
+	f, ok := n.(*FileNode)
+	if !ok {
+		return "", fsErr("is a directory: " + path)
+	}
+	return f.Read(), nil
+}
+
+func (fs *FileSystem) Remove(cwd *Directory, path string, recursive bool) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	n, err := fs.mustExist(cwd, path)
+	if err != nil {
+		return err
+	}
+	if n == Node(fs.root) {
+		return fsErr("cannot remove /")
+	}
+	if d, ok := n.(*Directory); ok &amp;&amp; !recursive &amp;&amp; !d.IsEmpty() {
+		return fsErr("directory not empty: " + n.Path())
+	}
+	n.Parent().Remove(n.Name())
+	return nil
+}
+
+func (fs *FileSystem) Du(cwd *Directory, path string) (int64, error) {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	n, err := fs.mustExist(cwd, path)
+	if err != nil {
+		return 0, err
+	}
+	return n.Size(), nil
+}
+
+// Find is Unix find: visit every node below path with our own stack (no recursion),
+// keep the ones the Spec accepts.
+func (fs *FileSystem) Find(cwd *Directory, path string, spec Spec) ([]string, error) {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	top, err := fs.mustExist(cwd, path)
+	if err != nil {
+		return nil, err
+	}
+	out := []string{}
+	stack := []Node{top}
+	for len(stack) &gt; 0 {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if spec(n) {
+			out = append(out, n.Path())
+		}
+		if d, ok := n.(*Directory); ok {
+			kids := d.Children()
+			for i := len(kids) - 1; i &gt;= 0; i-- { // push in reverse to keep name order
+				stack = append(stack, kids[i])
+			}
+		}
+	}
+	return out, nil
+}
+
+// IsAttached reports whether d can still be reached from the root (nobody removed it).
+func (fs *FileSystem) IsAttached(d *Directory) bool {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	cur := d
+	for cur.Parent() != nil {
+		cur = cur.Parent()
+	}
+	return cur == fs.root
+}</code></pre>
+      <p><b>shell.go</b> - one session with its own cwd (shown above in APIs). <b>commands.go</b> - the tiny command line.</p>
+<pre><code class="language-go">package main
+
+import "strings"
+
+// Command pattern (light): one small handler per command word.
+type Command func(sh *Shell, args []string) (string, error)
+
+// CommandLine is a tiny command line: split the line, look up the first word, run its handler.
+// A new command = one new entry in the map.
+type CommandLine struct {
+	commands map[string]Command
+}
+
+func arg(args []string, i int) (string, error) {
+	if i &gt;= len(args) {
+		return "", fsErr("missing operand")
+	}
+	return args[i], nil
+}
+
+func NewCommandLine() *CommandLine {
+	return &amp;CommandLine{commands: map[string]Command{
+		"pwd": func(sh *Shell, a []string) (string, error) { return sh.Pwd(), nil },
+		"cd": func(sh *Shell, a []string) (string, error) {
+			p, err := arg(a, 0)
+			if err != nil {
+				return "", err
+			}
+			return "", sh.Cd(p)
+		},
+		"ls": func(sh *Shell, a []string) (string, error) {
+			p := "."
+			if len(a) &gt; 0 {
+				p = a[0]
+			}
+			names, err := sh.Ls(p)
+			return strings.Join(names, " "), err
+		},
+		"mkdir": func(sh *Shell, a []string) (string, error) {
+			p, err := arg(a, 0)
+			if err != nil {
+				return "", err
+			}
+			if p == "-p" {
+				if p, err = arg(a, 1); err != nil {
+					return "", err
+				}
+				return "", sh.MkdirP(p)
+			}
+			return "", sh.Mkdir(p)
+		},
+		"rm": func(sh *Shell, a []string) (string, error) {
+			p, err := arg(a, 0)
+			if err != nil {
+				return "", err
+			}
+			if p == "-r" {
+				if p, err = arg(a, 1); err != nil {
+					return "", err
+				}
+				return "", sh.RmR(p)
+			}
+			return "", sh.Rm(p)
+		},
+	}}
+}
+
+func (cl *CommandLine) Exec(sh *Shell, line string) string {
+	parts := strings.Fields(line) // split on spaces
+	c, ok := cl.commands[parts[0]]
+	if !ok {
+		return "unknown command: " + parts[0]
+	}
+	out, err := c(sh, parts[1:])
+	if err != nil {
+		return "error: " + err.Error()
+	}
+	return out
+}</code></pre>
+      <p><b>main.go</b> - the demo. Eight goroutines play eight users in step 7.</p>
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+)
+
+// The demo driver: builds a small tree, runs every command and checks each answer.
+
+var passed = 0
+
+func check(ok bool, what string) {
+	if !ok {
+		panic("FAILED: " + what)
+	}
+	passed++
+}
+
+// must stops the demo if a step that should work returns an error.
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func expectError(err error, contains string) {
+	if err == nil {
+		panic("expected error containing: " + contains)
+	}
+	check(strings.Contains(err.Error(), contains), "error text "+err.Error())
+	fmt.Println("  error ok: " + err.Error())
+}
+
+// show prints a list the way Java prints one: [a, b].
+func show(v []string) string { return "[" + strings.Join(v, ", ") + "]" }
+
+func same(a, b []string) bool { return show(a) == show(b) }
+
+// The small "get a value or stop" helpers keep the demo short.
+func ls(sh *Shell, p string) []string {
+	v, err := sh.Ls(p)
+	must(err)
+	return v
+}
+
+func cat(sh *Shell, p string) string {
+	v, err := sh.Cat(p)
+	must(err)
+	return v
+}
+
+func du(sh *Shell, p string) int64 {
+	v, err := sh.Du(p)
+	must(err)
+	return v
+}
+
+func find(sh *Shell, p string, s Spec) []string {
+	v, err := sh.Find(p, s)
+	must(err)
+	return v
+}
+
+func main() {
+	fs := NewFileSystem()
+	sh := NewShell(fs)
+
+	fmt.Println("== 1. mkdir / cd / pwd / ls ==")
+	must(sh.MkdirP("/home/asha/projects"))
+	must(sh.MkdirP("/home/ravi"))
+	must(sh.Mkdir("/var"))
+	must(sh.MkdirP("/var/log/nginx"))
+	must(sh.Cd("/home/asha"))
+	fmt.Println("  pwd -&gt; " + sh.Pwd())
+	check(sh.Pwd() == "/home/asha", "pwd after cd")
+	must(sh.Cd("../ravi"))
+	check(sh.Pwd() == "/home/ravi", "relative cd with ..")
+	fmt.Println("  ls / -&gt; " + show(ls(sh, "/")))
+	check(same(ls(sh, "/"), []string{"home", "var"}), "ls root sorted")
+
+	fmt.Println("== 2. files: write / append / cat / du ==")
+	must(sh.Write("/var/log/app.log", "boot ok\n"))
+	must(sh.Append("/var/log/app.log", "disk ok\n"))
+	must(sh.Write("/var/log/nginx/access.log", "GET / 200\n"))
+	must(sh.Write("/var/log/nginx/error.txt", "none"))
+	must(sh.Write("/home/asha/projects/notes.md", "# todo"))
+	fmt.Println("  cat app.log -&gt; " + strings.ReplaceAll(cat(sh, "/var/log/app.log"), "\n", "|"))
+	check(cat(sh, "/var/log/app.log") == "boot ok\ndisk ok\n", "append keeps old text")
+	check(same(ls(sh, "/var/log/app.log"), []string{"app.log"}), "ls on a file lists the file")
+	fmt.Printf("  du /var -&gt; %d bytes\n", du(sh, "/var"))
+	check(du(sh, "/var") == 16+10+4, "du sums the subtree (Composite)")
+
+	fmt.Println("== 3. wildcards ==")
+	fmt.Println("  ls /var/log/*.log -&gt; " + show(ls(sh, "/var/log/*.log")))
+	check(same(ls(sh, "/var/log/*.log"), []string{"app.log"}), "glob in last segment")
+	must(sh.Cd("/home/asha"))
+	must(sh.Cd("*/projects")) // '*' tries '.', '..' and each child
+	fmt.Println("  cd */projects from /home/asha -&gt; " + sh.Pwd())
+	check(sh.Pwd() == "/home/asha/projects", "star matched '.'")
+	must(sh.Cd("/"))
+	must(sh.Cd("/*/r*"))
+	fmt.Println("  cd /*/r* -&gt; " + sh.Pwd())
+	check(sh.Pwd() == "/home/ravi", "glob segment picks matching child")
+	dirs, err := fs.ResolveDirs(fs.Root(), "/*/*")
+	must(err)
+	var all []string
+	for _, d := range dirs {
+		all = append(all, d.Path())
+	}
+	fmt.Println("  every match of /*/* -&gt; " + show(all))
+	check(len(all) == 6, "/*/* has six distinct matches")
+
+	fmt.Println("== 4. find with Specification ==")
+	logs := find(sh, "/", ExtensionSpec("log"))
+	fmt.Println("  find / -name '*.log' -&gt; " + show(logs))
+	check(same(logs, []string{"/var/log/app.log", "/var/log/nginx/access.log"}), "find by extension")
+	big := find(sh, "/var", IsFile().And(MinSize(10)).And(NameSpec("*.txt").Not()))
+	fmt.Println("  find /var -type f -size +10 ! -name '*.txt' -&gt; " + show(big))
+	check(len(big) == 2, "combined spec")
+	check(len(find(sh, "/home", IsDir())) == 4, "dirs under /home")
+
+	fmt.Println("== 5. errors ==")
+	expectError(sh.Mkdir("/var"), "already exists")
+	expectError(sh.Cd("/nope"), "no such")
+	expectError(sh.Cd("/var/log/app.log"), "not a directory")
+	_, err = sh.Cat("/var")
+	expectError(err, "is a directory")
+	expectError(sh.Rm("/var"), "not empty")
+	expectError(sh.Mkdir("/tmp/x"), "no such directory")
+	expectError(sh.Rm("/"), "cannot remove")
+
+	fmt.Println("== 6. rm -r removes a subtree; a shell inside it falls back to / ==")
+	other := NewShell(fs)
+	must(other.Cd("/var/log/nginx"))
+	must(sh.RmR("/var/log"))
+	fmt.Println("  other shell pwd -&gt; " + other.Pwd())
+	check(other.Pwd() == "/", "detached cwd resets")
+	check(len(ls(sh, "/var")) == 0, "subtree gone")
+
+	fmt.Println("== 7. 8 threads x 200 appends under the read-write lock ==")
+	var wg sync.WaitGroup // counts running goroutines; Wait blocks until all are done
+	for t := 0; t &lt; 8; t++ {
+		wg.Add(1)
+		go func(id int) { // a goroutine is a very light thread; each one is a user with its own Shell
+			defer wg.Done()
+			s := NewShell(fs)
+			dir := fmt.Sprintf("/load/t%d", id)
+			must(s.MkdirP(dir))
+			for i := 0; i &lt; 200; i++ {
+				must(s.Append(dir+"/data", "x"))
+			}
+			for i := 0; i &lt; 200; i++ {
+				must(s.Append("/load/shared", "y"))
+			}
+		}(t)
+	}
+	wg.Wait()
+	fmt.Printf("  du /load -&gt; %d\n", du(sh, "/load"))
+	check(du(sh, "/load") == 8*200*2, "no lost appends")
+
+	fmt.Println("== 8. a tiny command line (Command pattern) ==")
+	cli := NewCommandLine()
+	lines := []string{"mkdir -p /tmp/a/b", "cd /tmp/a", "pwd", "ls /tmp", "rm /tmp", "cd", "jump /"}
+	for _, line := range lines {
+		out := cli.Exec(sh, line)
+		if out == "" {
+			out = "ok"
+		}
+		fmt.Println("  $ " + line + " -&gt; " + out)
+	}
+	check(sh.Pwd() == "/tmp/a", "cd through the command line")
+	check(cli.Exec(sh, "rm /tmp") == "error: directory not empty: /tmp", "errors become text")
+	check(strings.HasPrefix(cli.Exec(sh, "jump /"), "unknown command"), "unknown word")
+
+	fmt.Printf("ALL %d CHECKS PASSED\n", passed)
+}</code></pre>
+<pre class="terminal"><code>$ go run .
+== 1. mkdir / cd / pwd / ls ==
+  pwd -&gt; /home/asha
+  ls / -&gt; [home, var]
+== 2. files: write / append / cat / du ==
+  cat app.log -&gt; boot ok|disk ok|
+  du /var -&gt; 30 bytes
+== 3. wildcards ==
+  ls /var/log/*.log -&gt; [app.log]
+  cd */projects from /home/asha -&gt; /home/asha/projects
+  cd /*/r* -&gt; /home/ravi
+  every match of /*/* -&gt; [/, /home, /home/asha, /home/ravi, /var, /var/log]
+== 4. find with Specification ==
+  find / -name '*.log' -&gt; [/var/log/app.log, /var/log/nginx/access.log]
+  find /var -type f -size +10 ! -name '*.txt' -&gt; [/var/log/app.log, /var/log/nginx/access.log]
+== 5. errors ==
+  error ok: already exists: /var
+  error ok: no such file or directory: /nope
+  error ok: not a directory: /var/log/app.log
+  error ok: is a directory: /var
+  error ok: directory not empty: /var
+  error ok: no such directory: tmp
+  error ok: cannot remove /
+== 6. rm -r removes a subtree; a shell inside it falls back to / ==
+  other shell pwd -&gt; /
+== 7. 8 threads x 200 appends under the read-write lock ==
+  du /load -&gt; 3200
+== 8. a tiny command line (Command pattern) ==
+  $ mkdir -p /tmp/a/b -&gt; ok
+  $ cd /tmp/a -&gt; ok
+  $ pwd -&gt; /tmp/a
+  $ ls /tmp -&gt; a
+  $ rm /tmp -&gt; error: directory not empty: /tmp
+  $ cd -&gt; error: missing operand
+  $ jump / -&gt; unknown command: jump
+ALL 26 CHECKS PASSED</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p><b>filesystem.h</b> - the shared tree and the <code>Shell</code> session.</p>
+<pre><code class="language-cpp">// filesystem.h - the shared tree (FileSystem) and one user's session (Shell).
+#pragma once
+#include &lt;algorithm&gt;
+#include &lt;set&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+#include "model.h"
+#include "specs.h"
+
+// Splits a path on '/' and drops empty parts, so "/a//b/" gives [a, b].
+inline std::vector&lt;std::string&gt; segments(const std::string&amp; path) {
+    std::vector&lt;std::string&gt; out;
+    std::string cur;
+    for (char c : path) {
+        if (c == '/') { if (!cur.empty()) out.push_back(cur); cur.clear(); }
+        else cur += c;
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+// The shared tree (a Facade: one front door for every command).
+// Thread-safe with one read-write lock: many readers (ls, cat, find, du) at once, or one writer alone.
+// It never stores a current directory: that belongs to each Shell (one user's session).
+class FileSystem {
+public:
+    DirPtr root = std::make_shared&lt;Directory&gt;("");
+
+    DirPtr resolveDir(const DirPtr&amp; cwd, const std::string&amp; path) {
+        ReadGuard g(rw_);
+        NodePtr n = mustExist(cwd, path);
+        if (!n-&gt;isDir()) throw FsError("not a directory: " + path);
+        return std::static_pointer_cast&lt;Directory&gt;(n);
+    }
+
+    // Find every directory a wildcard path can reach. A bare "*" matches ".", ".." or any child
+    // directory (the Uber rule); a part like "a*" matches child directories by name.
+    // Returns each match once, sorted by full path.
+    std::vector&lt;DirPtr&gt; resolveDirs(const DirPtr&amp; cwd, const std::string&amp; pattern) {
+        ReadGuard g(rw_);
+        std::vector&lt;DirPtr&gt; frontier{start(cwd, pattern)};   // the set of directories we stand in
+        for (const std::string&amp; seg : segments(pattern)) {
+            std::set&lt;Directory*&gt; seen;                        // raw pointers: each directory once
+            std::vector&lt;DirPtr&gt; next;
+            for (const DirPtr&amp; d : frontier) {
+                std::vector&lt;DirPtr&gt; cands;
+                if (seg == ".") cands.push_back(d);
+                else if (seg == "..") cands.push_back(d-&gt;up());
+                else if (seg == "*") {
+                    cands.push_back(d);
+                    cands.push_back(d-&gt;up());
+                    for (auto&amp; c : d-&gt;childDirs()) cands.push_back(c);
+                } else if (hasWildcard(seg)) {
+                    for (auto&amp; c : d-&gt;childDirs()) if (globMatch(seg, c-&gt;name)) cands.push_back(c);
+                } else {
+                    NodePtr c = d-&gt;child(seg);
+                    if (c &amp;&amp; c-&gt;isDir()) cands.push_back(std::static_pointer_cast&lt;Directory&gt;(c));
+                }
+                for (auto&amp; c : cands) if (seen.insert(c.get()).second) next.push_back(c);
+            }
+            frontier = next;
+            if (frontier.empty()) break;
+        }
+        std::sort(frontier.begin(), frontier.end(),
+                  [](const DirPtr&amp; a, const DirPtr&amp; b) { return a-&gt;path() &lt; b-&gt;path(); });
+        return frontier;
+    }
+
+    void mkdir(const DirPtr&amp; cwd, const std::string&amp; path, bool parents) {
+        WriteGuard g(rw_);
+        std::vector&lt;std::string&gt; segs = segments(path);
+        if (segs.empty()) throw FsError("mkdir: missing name");
+        DirPtr cur = start(cwd, path);
+        for (size_t i = 0; i &lt; segs.size(); ++i) {
+            const std::string&amp; s = segs[i];
+            bool last = i + 1 == segs.size();
+            if (s == ".") continue;
+            if (s == "..") { cur = cur-&gt;up(); continue; }
+            NodePtr c = cur-&gt;child(s);
+            if (!c) {
+                if (!last &amp;&amp; !parents) throw FsError("no such directory: " + s);
+                checkName(s);
+                auto d = std::make_shared&lt;Directory&gt;(s);
+                d-&gt;parent = cur;
+                cur-&gt;children[s] = d;
+                cur = d;
+            } else if (!c-&gt;isDir()) {
+                throw FsError("not a directory: " + c-&gt;path());
+            } else if (last &amp;&amp; !parents) {
+                throw FsError("already exists: " + c-&gt;path());
+            } else {
+                cur = std::static_pointer_cast&lt;Directory&gt;(c);
+            }
+        }
+    }
+
+    // ls: a file lists itself; a directory lists its children; a wildcard in the last part filters names.
+    std::vector&lt;std::string&gt; ls(const DirPtr&amp; cwd, const std::string&amp; path) {
+        ReadGuard g(rw_);
+        std::vector&lt;std::string&gt; segs = segments(path), out;
+        if (!segs.empty() &amp;&amp; hasWildcard(segs.back())) {
+            for (auto&amp; kv : parentOf(cwd, path, segs)-&gt;children)
+                if (globMatch(segs.back(), kv.first)) out.push_back(kv.first);
+            return out;
+        }
+        NodePtr n = mustExist(cwd, path);
+        if (!n-&gt;isDir()) return {n-&gt;name};
+        for (auto&amp; kv : std::static_pointer_cast&lt;Directory&gt;(n)-&gt;children) out.push_back(kv.first);
+        return out;
+    }
+
+    void writeFile(const DirPtr&amp; cwd, const std::string&amp; path, const std::string&amp; text, bool append) {
+        WriteGuard g(rw_);
+        std::vector&lt;std::string&gt; segs = segments(path);
+        if (segs.empty()) throw FsError("not a file: " + path);
+        DirPtr dir = parentOf(cwd, path, segs);
+        const std::string&amp; name = segs.back();
+        NodePtr n = dir-&gt;child(name);
+        if (!n) {
+            checkName(name);
+            n = std::make_shared&lt;FileNode&gt;(name);
+            n-&gt;parent = dir;
+            dir-&gt;children[name] = n;
+        } else if (n-&gt;isDir()) {
+            throw FsError("is a directory: " + n-&gt;path());
+        }
+        std::static_pointer_cast&lt;FileNode&gt;(n)-&gt;write(text, append);
+    }
+
+    std::string readFile(const DirPtr&amp; cwd, const std::string&amp; path) {
+        ReadGuard g(rw_);
+        NodePtr n = mustExist(cwd, path);
+        if (n-&gt;isDir()) throw FsError("is a directory: " + path);
+        return std::static_pointer_cast&lt;FileNode&gt;(n)-&gt;content;
+    }
+
+    void remove(const DirPtr&amp; cwd, const std::string&amp; path, bool recursive) {
+        WriteGuard g(rw_);
+        NodePtr n = mustExist(cwd, path);
+        if (n == root) throw FsError("cannot remove /");
+        if (n-&gt;isDir() &amp;&amp; !recursive &amp;&amp; !std::static_pointer_cast&lt;Directory&gt;(n)-&gt;children.empty())
+            throw FsError("directory not empty: " + n-&gt;path());
+        DirPtr p = n-&gt;parent.lock();
+        n-&gt;parent.reset();                 // cut it loose, so old references can tell it is gone
+        p-&gt;children.erase(n-&gt;name);
+    }
+
+    long du(const DirPtr&amp; cwd, const std::string&amp; path) {
+        ReadGuard g(rw_);
+        return mustExist(cwd, path)-&gt;size();
+    }
+
+    // Unix find: visit every node below path with our own stack (no recursion), keep the ones the Spec accepts.
+    std::vector&lt;std::string&gt; find(const DirPtr&amp; cwd, const std::string&amp; path, const Spec&amp; spec) {
+        ReadGuard g(rw_);
+        std::vector&lt;std::string&gt; out;
+        std::vector&lt;NodePtr&gt; stack{mustExist(cwd, path)};
+        while (!stack.empty()) {
+            NodePtr n = stack.back();
+            stack.pop_back();
+            if (spec.test(*n)) out.push_back(n-&gt;path());
+            if (n-&gt;isDir()) {
+                auto&amp; kids = std::static_pointer_cast&lt;Directory&gt;(n)-&gt;children;
+                for (auto it = kids.rbegin(); it != kids.rend(); ++it) stack.push_back(it-&gt;second);  // reverse keeps name order
+            }
+        }
+        return out;
+    }
+
+    // Can d still be reached from the root (nobody removed it)?
+    bool isAttached(const DirPtr&amp; d) {
+        ReadGuard g(rw_);
+        DirPtr cur = d;
+        while (auto p = cur-&gt;parent.lock()) cur = p;
+        return cur == root;
+    }
+
+private:
+    RwLock rw_;   // guards the whole tree; the private helpers below expect the caller to hold it
+
+    DirPtr start(const DirPtr&amp; cwd, const std::string&amp; path) {
+        if (path.empty()) throw FsError("empty path");
+        return path[0] == '/' ? root : cwd;
+    }
+    // Walk a plain path (no wildcards), one name at a time. Returns nullptr if a name is missing.
+    NodePtr walk(const DirPtr&amp; from, const std::vector&lt;std::string&gt;&amp; segs, size_t count) {
+        NodePtr cur = from;
+        for (size_t i = 0; i &lt; count; ++i) {
+            const std::string&amp; s = segs[i];
+            if (!cur-&gt;isDir()) throw FsError("not a directory: " + cur-&gt;path());
+            DirPtr d = std::static_pointer_cast&lt;Directory&gt;(cur);
+            if (s == ".") continue;
+            if (s == "..") { cur = d-&gt;up(); continue; }
+            cur = d-&gt;child(s);
+            if (!cur) return nullptr;
+        }
+        return cur;
+    }
+    NodePtr mustExist(const DirPtr&amp; cwd, const std::string&amp; path) {
+        std::vector&lt;std::string&gt; segs = segments(path);
+        NodePtr n = walk(start(cwd, path), segs, segs.size());
+        if (!n) throw FsError("no such file or directory: " + path);
+        return n;
+    }
+    // The directory that holds the last name of the path.
+    DirPtr parentOf(const DirPtr&amp; cwd, const std::string&amp; path, const std::vector&lt;std::string&gt;&amp; segs) {
+        NodePtr p = walk(start(cwd, path), segs, segs.size() - 1);
+        if (!p) throw FsError("no such directory: " + path);
+        if (!p-&gt;isDir()) throw FsError("not a directory: " + p-&gt;path());
+        return std::static_pointer_cast&lt;Directory&gt;(p);
+    }
+    static void checkName(const std::string&amp; s) {
+        if (s == "." || s == ".." || hasWildcard(s)) throw FsError("invalid name: " + s);
+    }
+};
+
+// One user's session: owns the current directory and passes every command to the shared FileSystem.
+class Shell {
+    FileSystem&amp; fs;
+    DirPtr cwd;
+    DirPtr here() {
+        if (!fs.isAttached(cwd)) cwd = fs.root;   // someone removed our directory: go back to /
+        return cwd;
+    }
+
+public:
+    explicit Shell(FileSystem&amp; f) : fs(f), cwd(f.root) {}
+    std::string pwd() { return here()-&gt;path(); }
+    // cd. With wildcards, several directories may match: take the first by full path (the agreed rule).
+    void cd(const std::string&amp; path) {
+        if (!hasWildcard(path)) { cwd = fs.resolveDir(here(), path); return; }
+        std::vector&lt;DirPtr&gt; matches = fs.resolveDirs(here(), path);
+        if (matches.empty()) throw FsError("no such directory: " + path);
+        cwd = matches.front();
+    }
+    void mkdir(const std::string&amp; p) { fs.mkdir(here(), p, false); }
+    void mkdirP(const std::string&amp; p) { fs.mkdir(here(), p, true); }
+    std::vector&lt;std::string&gt; ls(const std::string&amp; p) { return fs.ls(here(), p); }
+    void write(const std::string&amp; p, const std::string&amp; t) { fs.writeFile(here(), p, t, false); }
+    void append(const std::string&amp; p, const std::string&amp; t) { fs.writeFile(here(), p, t, true); }
+    std::string cat(const std::string&amp; p) { return fs.readFile(here(), p); }
+    void rm(const std::string&amp; p) { fs.remove(here(), p, false); }
+    void rmR(const std::string&amp; p) { fs.remove(here(), p, true); }
+    long du(const std::string&amp; p) { return fs.du(here(), p); }
+    std::vector&lt;std::string&gt; find(const std::string&amp; p, const Spec&amp; s) { return fs.find(here(), p, s); }
+};</code></pre>
+      <p><b>commands.h</b> - the tiny command line.</p>
+<pre><code class="language-cpp">// commands.h - a tiny command line built with the Command pattern (light).
+#pragma once
+#include &lt;functional&gt;
+#include &lt;map&gt;
+#include &lt;sstream&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+#include "filesystem.h"
+
+// One small handler per command word.
+typedef std::function&lt;std::string(Shell&amp;, const std::vector&lt;std::string&gt;&amp;)&gt; Command;
+
+// Split the line, look up the first word, run its handler. A new command = one new entry.
+class CommandLine {
+    std::map&lt;std::string, Command&gt; commands;
+
+    static std::string arg(const std::vector&lt;std::string&gt;&amp; args, size_t i) {
+        if (i &gt;= args.size()) throw FsError("missing operand");
+        return args[i];
+    }
+
+public:
+    CommandLine() {
+        commands["pwd"] = [](Shell&amp; sh, const std::vector&lt;std::string&gt;&amp;) { return sh.pwd(); };
+        commands["cd"] = [](Shell&amp; sh, const std::vector&lt;std::string&gt;&amp; a) { sh.cd(arg(a, 0)); return std::string(); };
+        commands["ls"] = [](Shell&amp; sh, const std::vector&lt;std::string&gt;&amp; a) {
+            std::string out;
+            for (const std::string&amp; n : sh.ls(a.empty() ? "." : a[0])) out += (out.empty() ? "" : " ") + n;
+            return out;
+        };
+        commands["mkdir"] = [](Shell&amp; sh, const std::vector&lt;std::string&gt;&amp; a) {
+            if (arg(a, 0) == "-p") sh.mkdirP(arg(a, 1)); else sh.mkdir(arg(a, 0));
+            return std::string();
+        };
+        commands["rm"] = [](Shell&amp; sh, const std::vector&lt;std::string&gt;&amp; a) {
+            if (arg(a, 0) == "-r") sh.rmR(arg(a, 1)); else sh.rm(arg(a, 0));
+            return std::string();
+        };
+    }
+
+    std::string exec(Shell&amp; sh, const std::string&amp; line) {
+        std::istringstream in(line);             // split on spaces
+        std::vector&lt;std::string&gt; parts;
+        std::string word;
+        while (in &gt;&gt; word) parts.push_back(word);
+        auto it = commands.find(parts[0]);
+        if (it == commands.end()) return "unknown command: " + parts[0];
+        try {
+            return it-&gt;second(sh, std::vector&lt;std::string&gt;(parts.begin() + 1, parts.end()));
+        } catch (const FsError&amp; e) {
+            return std::string("error: ") + e.what();
+        }
+    }
+};</code></pre>
+      <p><b>main.cpp</b> - the demo. The Windows compiler used here (MinGW g++ 6.3) has no <code>std::thread</code>, so there the lock does nothing and step 7 runs its 8 workers one after another (same output). On Linux, build with <code>-pthread -DHAVE_STD_MUTEX</code> to get real locks and 8 real threads, as below.</p>
+<pre><code class="language-cpp">// In-memory file system, C++14. The demo driver: builds a small tree, runs every command and checks each answer.
+// Windows (MinGW g++ 6.3): g++ -std=c++14 -Wall -Wextra main.cpp -o fs
+// Linux (real lock + threads): g++ -std=c++14 -Wall -Wextra -pthread -DHAVE_STD_MUTEX main.cpp -o fs
+// MinGW g++ 6.3 has no std::thread, so there step 7 runs its 8 workers one after another.
+#include &lt;functional&gt;
+#include &lt;iostream&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+#include "commands.h"
+#include "filesystem.h"
+#ifdef HAVE_STD_MUTEX
+#include &lt;thread&gt;
+#endif
+
+using namespace std;
+
+int passed = 0;
+
+void check(bool ok, const string&amp; what) {
+    if (!ok) throw runtime_error("FAILED: " + what);
+    passed++;
+}
+
+void expectError(const function&lt;void()&gt;&amp; action, const string&amp; contains) {
+    try {
+        action();
+    } catch (const FsError&amp; e) {
+        check(string(e.what()).find(contains) != string::npos, string("error text ") + e.what());
+        cout &lt;&lt; "  error ok: " &lt;&lt; e.what() &lt;&lt; "\n";
+        return;
+    }
+    throw runtime_error("expected error containing: " + contains);
+}
+
+// show prints a list the way Java prints one: [a, b].
+string show(const vector&lt;string&gt;&amp; v) {
+    string s = "[";
+    for (size_t i = 0; i &lt; v.size(); ++i) s += (i ? ", " : "") + v[i];
+    return s + "]";
+}
+
+int main() {
+    FileSystem fs;
+    Shell sh(fs);
+
+    cout &lt;&lt; "== 1. mkdir / cd / pwd / ls ==\n";
+    sh.mkdirP("/home/asha/projects");
+    sh.mkdirP("/home/ravi");
+    sh.mkdir("/var");
+    sh.mkdirP("/var/log/nginx");
+    sh.cd("/home/asha");
+    cout &lt;&lt; "  pwd -&gt; " &lt;&lt; sh.pwd() &lt;&lt; "\n";
+    check(sh.pwd() == "/home/asha", "pwd after cd");
+    sh.cd("../ravi");
+    check(sh.pwd() == "/home/ravi", "relative cd with ..");
+    cout &lt;&lt; "  ls / -&gt; " &lt;&lt; show(sh.ls("/")) &lt;&lt; "\n";
+    check(sh.ls("/") == vector&lt;string&gt;{"home", "var"}, "ls root sorted");
+
+    cout &lt;&lt; "== 2. files: write / append / cat / du ==\n";
+    sh.write("/var/log/app.log", "boot ok\n");
+    sh.append("/var/log/app.log", "disk ok\n");
+    sh.write("/var/log/nginx/access.log", "GET / 200\n");
+    sh.write("/var/log/nginx/error.txt", "none");
+    sh.write("/home/asha/projects/notes.md", "# todo");
+    string text = sh.cat("/var/log/app.log");
+    for (char&amp; c : text) if (c == '\n') c = '|';
+    cout &lt;&lt; "  cat app.log -&gt; " &lt;&lt; text &lt;&lt; "\n";
+    check(sh.cat("/var/log/app.log") == "boot ok\ndisk ok\n", "append keeps old text");
+    check(sh.ls("/var/log/app.log") == vector&lt;string&gt;{"app.log"}, "ls on a file lists the file");
+    cout &lt;&lt; "  du /var -&gt; " &lt;&lt; sh.du("/var") &lt;&lt; " bytes\n";
+    check(sh.du("/var") == 16 + 10 + 4, "du sums the subtree (Composite)");
+
+    cout &lt;&lt; "== 3. wildcards ==\n";
+    cout &lt;&lt; "  ls /var/log/*.log -&gt; " &lt;&lt; show(sh.ls("/var/log/*.log")) &lt;&lt; "\n";
+    check(sh.ls("/var/log/*.log") == vector&lt;string&gt;{"app.log"}, "glob in last segment");
+    sh.cd("/home/asha");
+    sh.cd("*/projects");                        // '*' tries '.', '..' and each child
+    cout &lt;&lt; "  cd */projects from /home/asha -&gt; " &lt;&lt; sh.pwd() &lt;&lt; "\n";
+    check(sh.pwd() == "/home/asha/projects", "star matched '.'");
+    sh.cd("/");
+    sh.cd("/*/r*");
+    cout &lt;&lt; "  cd /*/r* -&gt; " &lt;&lt; sh.pwd() &lt;&lt; "\n";
+    check(sh.pwd() == "/home/ravi", "glob segment picks matching child");
+    vector&lt;string&gt; all;
+    for (const DirPtr&amp; d : fs.resolveDirs(fs.root, "/*/*")) all.push_back(d-&gt;path());
+    cout &lt;&lt; "  every match of /*/* -&gt; " &lt;&lt; show(all) &lt;&lt; "\n";
+    check(all.size() == 6, "/*/* has six distinct matches");
+
+    cout &lt;&lt; "== 4. find with Specification ==\n";
+    vector&lt;string&gt; logs = sh.find("/", extensionSpec("log"));
+    cout &lt;&lt; "  find / -name '*.log' -&gt; " &lt;&lt; show(logs) &lt;&lt; "\n";
+    check(logs == vector&lt;string&gt;{"/var/log/app.log", "/var/log/nginx/access.log"}, "find by extension");
+    vector&lt;string&gt; big = sh.find("/var", isFile().And(minSize(10)).And(nameSpec("*.txt").Not()));
+    cout &lt;&lt; "  find /var -type f -size +10 ! -name '*.txt' -&gt; " &lt;&lt; show(big) &lt;&lt; "\n";
+    check(big.size() == 2, "combined spec");
+    check(sh.find("/home", isDir()).size() == 4, "dirs under /home");
+
+    cout &lt;&lt; "== 5. errors ==\n";
+    expectError([&amp;] { sh.mkdir("/var"); }, "already exists");
+    expectError([&amp;] { sh.cd("/nope"); }, "no such");
+    expectError([&amp;] { sh.cd("/var/log/app.log"); }, "not a directory");
+    expectError([&amp;] { sh.cat("/var"); }, "is a directory");
+    expectError([&amp;] { sh.rm("/var"); }, "not empty");
+    expectError([&amp;] { sh.mkdir("/tmp/x"); }, "no such directory");
+    expectError([&amp;] { sh.rm("/"); }, "cannot remove");
+
+    cout &lt;&lt; "== 6. rm -r removes a subtree; a shell inside it falls back to / ==\n";
+    Shell other(fs);
+    other.cd("/var/log/nginx");
+    sh.rmR("/var/log");
+    cout &lt;&lt; "  other shell pwd -&gt; " &lt;&lt; other.pwd() &lt;&lt; "\n";
+    check(other.pwd() == "/", "detached cwd resets");
+    check(sh.ls("/var").empty(), "subtree gone");
+
+    cout &lt;&lt; "== 7. 8 threads x 200 appends under the read-write lock ==\n";
+    auto worker = [&amp;fs](int id) {               // each worker is one more user with its own Shell
+        Shell s(fs);
+        string dir = "/load/t" + to_string(id);
+        s.mkdirP(dir);
+        for (int i = 0; i &lt; 200; i++) s.append(dir + "/data", "x");
+        for (int i = 0; i &lt; 200; i++) s.append("/load/shared", "y");
+    };
+#ifdef HAVE_STD_MUTEX
+    vector&lt;thread&gt; threads;
+    for (int t = 0; t &lt; 8; t++) threads.emplace_back(worker, t);
+    for (auto&amp; th : threads) th.join();         // wait for all 8 to finish
+#else
+    for (int t = 0; t &lt; 8; t++) worker(t);      // no std::thread on MinGW g++ 6.3: one by one
+#endif
+    cout &lt;&lt; "  du /load -&gt; " &lt;&lt; sh.du("/load") &lt;&lt; "\n";
+    check(sh.du("/load") == 8 * 200 * 2, "no lost appends");
+
+    cout &lt;&lt; "== 8. a tiny command line (Command pattern) ==\n";
+    CommandLine cli;
+    vector&lt;string&gt; lines = {"mkdir -p /tmp/a/b", "cd /tmp/a", "pwd", "ls /tmp", "rm /tmp", "cd", "jump /"};
+    for (const string&amp; line : lines) {
+        string out = cli.exec(sh, line);
+        cout &lt;&lt; "  $ " &lt;&lt; line &lt;&lt; " -&gt; " &lt;&lt; (out.empty() ? "ok" : out) &lt;&lt; "\n";
+    }
+    check(sh.pwd() == "/tmp/a", "cd through the command line");
+    check(cli.exec(sh, "rm /tmp") == "error: directory not empty: /tmp", "errors become text");
+    check(cli.exec(sh, "jump /").find("unknown command") == 0, "unknown word");
+
+    cout &lt;&lt; "ALL " &lt;&lt; passed &lt;&lt; " CHECKS PASSED\n";
+    return 0;
+}</code></pre>
+<pre class="terminal"><code>$ g++ -std=c++14 -Wall -Wextra -pthread -DHAVE_STD_MUTEX main.cpp -o fs &amp;&amp; ./fs    # Linux, g++ 13.3: real locks and 8 threads
+== 1. mkdir / cd / pwd / ls ==
+  pwd -&gt; /home/asha
+  ls / -&gt; [home, var]
+== 2. files: write / append / cat / du ==
+  cat app.log -&gt; boot ok|disk ok|
+  du /var -&gt; 30 bytes
+== 3. wildcards ==
+  ls /var/log/*.log -&gt; [app.log]
+  cd */projects from /home/asha -&gt; /home/asha/projects
+  cd /*/r* -&gt; /home/ravi
+  every match of /*/* -&gt; [/, /home, /home/asha, /home/ravi, /var, /var/log]
+== 4. find with Specification ==
+  find / -name '*.log' -&gt; [/var/log/app.log, /var/log/nginx/access.log]
+  find /var -type f -size +10 ! -name '*.txt' -&gt; [/var/log/app.log, /var/log/nginx/access.log]
+== 5. errors ==
+  error ok: already exists: /var
+  error ok: no such file or directory: /nope
+  error ok: not a directory: /var/log/app.log
+  error ok: is a directory: /var
+  error ok: directory not empty: /var
+  error ok: no such directory: tmp
+  error ok: cannot remove /
+== 6. rm -r removes a subtree; a shell inside it falls back to / ==
+  other shell pwd -&gt; /
+== 7. 8 threads x 200 appends under the read-write lock ==
+  du /load -&gt; 3200
+== 8. a tiny command line (Command pattern) ==
+  $ mkdir -p /tmp/a/b -&gt; ok
+  $ cd /tmp/a -&gt; ok
+  $ pwd -&gt; /tmp/a
+  $ ls /tmp -&gt; a
+  $ rm /tmp -&gt; error: directory not empty: /tmp
+  $ cd -&gt; error: missing operand
+  $ jump / -&gt; unknown command: jump
+ALL 26 CHECKS PASSED</code></pre>
+    </div>
+  </div>
+  

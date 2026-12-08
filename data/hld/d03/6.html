@@ -1,0 +1,266 @@
+
+        <h2>Deep dives: the hard parts</h2>
+        <div class="callout note"><p><b>Stop here for SDE-1?</b> (SDE-1 and SDE-2: software engineer level 1, roughly a new graduate, and level 2, a few years of experience.) For SDE-1, the architecture above plus priority topics, retries with a DLQ and a dedupe key is a solid answer. For SDE-2, be ready for all five deep dives.</p></div>
+
+        <h3>Deep dive 1: OTPs must never wait behind campaigns (must know)</h3>
+        <p>Everyday example: one checkout line in a shop. A man with 300 items is in front of you. You have one bottle of milk. You wait a long time. Now the numbers: if all messages share one queue, a 100,000,000-message campaign sits in front of the next OTP. At 30,000 sends a second: 100,000,000 ÷ 30,000 = about 3,300 seconds. 3,300 ÷ 60 = about <b>55 minutes</b> of waiting for a code that expires in 5. The fixes, in layers:</p>
+        <ul>
+          <li><b>Separate topics per priority</b> (<code>push.high</code>, <code>push.low</code>) with <b>separate worker pools</b>. Urgent workers are always running and never shared with campaigns.</li>
+          <li><b>Slow campaigns down on purpose.</b> This is called <b>throttling</b> (<a href="{{BASE}}interview/glossary#throttling">glossary</a>). The campaign sender releases messages at a fixed speed, for example spread over 2 hours. That leaves provider capacity for urgent traffic.</li>
+          <li><b>Separate provider accounts</b> where possible: one sender for OTP texts, and a different pool of email server addresses for marketing. Then people marking adverts as spam do not hurt order emails.</li>
+          <li><b>Time to live (TTL):</b> an OTP is useless after a few minutes. Carry <code>ttl_seconds</code> and throw away expired messages instead of sending them late. The AWS Builders' Library post on <a href="https://aws.amazon.com/builders-library/avoiding-insurmountable-queue-backlogs/" target="_blank" rel="noopener">queue backlogs</a> explains why. After an outage, working through a stale <b>backlog</b> (pile of waiting work) oldest-first delays fresh requests. Dropping expired work, or serving newest first, recovers faster.</li>
+        </ul>
+
+        <h3>Deep dive 2: "exactly once" is a myth; dedupe is the real answer (must know)</h3>
+        <p>Everyday example: you post a letter, then you are not sure it went, so you post a copy. The friend gets two letters. If they keep a list of letter numbers they already read, they throw the copy away. That list is our <b>sent log</b>.</p>
+        <p>Kafka workers are <b>at-least-once</b> by default. Picture this: a worker sends the push, then crashes before it commits its offset. Kafka thinks the message was never finished, so the next worker gets the same message again. Without protection, user 42 gets two pushes. The fix is an <b>idempotent consumer</b> (a worker that is safe to run twice on the same message). It keeps a sent log keyed by <code>(event_id, channel)</code>. The <b>event ID</b> is a name for the real-world event, such as <code>ord-981:shipped</code>.</p>
+        <p>The program below has three steps: <b>claim, send, mark</b>. It is the same in all three languages and prints the same output.</p>
+        <div class="tabs" data-tabs="lang">
+          <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.HashMap;
+import java.util.Map;
+
+// Dedupe.java - claim, send, mark: a "sent log" with a unique key stops duplicates
+public class Dedupe {
+    static class Row {
+        String status;   // "SENDING" or "SENT"
+        long claimedAt;  // when a worker claimed it (seconds)
+        Row(String status, long claimedAt) { this.status = status; this.claimedAt = claimedAt; }
+    }
+
+    // The sent log: key = "eventId/channel". In real life: Redis or a table with a unique key.
+    static Map&lt;String, Row&gt; sentLog = new HashMap&lt;&gt;();
+    static final long STUCK_AFTER = 30; // a SENDING row older than 30 s means the worker died mid-send
+
+    static void providerSend(String tag, int userId, String text, boolean crash) {
+        if (crash) throw new RuntimeException("worker crashed before the provider answered");
+        System.out.println("SEND  " + tag + " -&gt; user " + userId + ": " + text); // call APNs / FCM / SMS here
+    }
+
+    static void sendOnce(String eventId, String channel, int userId, String text, long now, boolean crash) {
+        String key = eventId + "/" + channel;
+        Row row = sentLog.get(key);
+        // 1. CLAIM: new key -&gt; SENDING; old SENDING row (stuck) -&gt; take it over; else skip
+        if (row == null) {
+            sentLog.put(key, new Row("SENDING", now));
+        } else if (row.status.equals("SENDING") &amp;&amp; row.claimedAt &lt; now - STUCK_AFTER) {
+            row.claimedAt = now;
+            System.out.println("retry " + key + ": stuck in SENDING, taking it over");
+        } else {
+            System.out.println("skip  " + key + ": already sent (or being sent)");
+            return;
+        }
+        // 2. SEND
+        try {
+            providerSend(key, userId, text, crash);
+        } catch (RuntimeException e) {
+            System.out.println("CRASH " + key + ": " + e.getMessage() + "; row stays SENDING");
+            return;
+        }
+        // 3. MARK
+        sentLog.get(key).status = "SENT";
+    }
+
+    public static void main(String[] args) {
+        long t = 0; // seconds since start
+        sendOnce("ord-981:shipped", "push", 42, "Your order has shipped", t, false);
+        sendOnce("ord-981:shipped", "sms", 42, "Your order has shipped", t, false);
+        sendOnce("ord-981:shipped", "push", 42, "Your order has shipped", t + 1, false);  // delivered again
+        sendOnce("otp-5521", "sms", 77, "Your OTP is 482913", t, true);                  // dies mid-send
+        sendOnce("otp-5521", "sms", 77, "Your OTP is 482913", t + 5, false);             // too soon: skip
+        sendOnce("otp-5521", "sms", 77, "Your OTP is 482913", t + 60, false);            // stuck: retry
+        sendOnce("otp-5521", "sms", 77, "Your OTP is 482913", t + 61, false);            // now SENT: skip
+    }
+}</code></pre>
+          </div>
+          <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// main.go - claim, send, mark: a "sent log" with a unique key stops duplicates
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+type Row struct {
+	Status    string // "SENDING" or "SENT"
+	ClaimedAt int64  // when a worker claimed it (seconds)
+}
+
+// The sent log: key = "eventId/channel". In real life: Redis or a table with a unique key.
+var sentLog = map[string]*Row{}
+
+const stuckAfter = 30 // a SENDING row older than 30 s means the worker died mid-send
+
+func providerSend(tag string, userID int, text string, crash bool) error {
+	if crash {
+		return errors.New("worker crashed before the provider answered")
+	}
+	fmt.Printf("SEND  %s -&gt; user %d: %s\n", tag, userID, text) // call APNs / FCM / SMS here
+	return nil
+}
+
+func sendOnce(eventID, channel string, userID int, text string, now int64, crash bool) {
+	key := eventID + "/" + channel
+	row, found := sentLog[key]
+	// 1. CLAIM: new key -&gt; SENDING; old SENDING row (stuck) -&gt; take it over; else skip
+	if !found {
+		sentLog[key] = &amp;Row{Status: "SENDING", ClaimedAt: now}
+	} else if row.Status == "SENDING" &amp;&amp; row.ClaimedAt &lt; now-stuckAfter {
+		row.ClaimedAt = now
+		fmt.Printf("retry %s: stuck in SENDING, taking it over\n", key)
+	} else {
+		fmt.Printf("skip  %s: already sent (or being sent)\n", key)
+		return
+	}
+	// 2. SEND
+	if err := providerSend(key, userID, text, crash); err != nil {
+		fmt.Printf("CRASH %s: %v; row stays SENDING\n", key, err)
+		return
+	}
+	// 3. MARK
+	sentLog[key].Status = "SENT"
+}
+
+func main() {
+	var t int64 = 0 // seconds since start
+	sendOnce("ord-981:shipped", "push", 42, "Your order has shipped", t, false)
+	sendOnce("ord-981:shipped", "sms", 42, "Your order has shipped", t, false)
+	sendOnce("ord-981:shipped", "push", 42, "Your order has shipped", t+1, false) // delivered again
+	sendOnce("otp-5521", "sms", 77, "Your OTP is 482913", t, true)                // dies mid-send
+	sendOnce("otp-5521", "sms", 77, "Your OTP is 482913", t+5, false)             // too soon: skip
+	sendOnce("otp-5521", "sms", 77, "Your OTP is 482913", t+60, false)            // stuck: retry
+	sendOnce("otp-5521", "sms", 77, "Your OTP is 482913", t+61, false)            // now SENT: skip
+}</code></pre>
+          </div>
+          <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// dedupe.cpp - claim, send, mark: a "sent log" with a unique key stops duplicates
+#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+using namespace std;
+
+struct Row {
+    string status;  // "SENDING" or "SENT"
+    long claimedAt; // when a worker claimed it (seconds)
+};
+
+// The sent log: key = "eventId/channel". In real life: Redis or a table with a unique key.
+map&lt;string, Row&gt; sentLog;
+const long STUCK_AFTER = 30; // a SENDING row older than 30 s means the worker died mid-send
+
+void providerSend(const string&amp; tag, int userId, const string&amp; text, bool crash) {
+    if (crash) throw runtime_error("worker crashed before the provider answered");
+    cout &lt;&lt; "SEND  " &lt;&lt; tag &lt;&lt; " -&gt; user " &lt;&lt; userId &lt;&lt; ": " &lt;&lt; text &lt;&lt; "\n"; // call APNs / FCM / SMS here
+}
+
+void sendOnce(const string&amp; eventId, const string&amp; channel, int userId, const string&amp; text,
+              long now, bool crash) {
+    string key = eventId + "/" + channel;
+    auto it = sentLog.find(key);
+    // 1. CLAIM: new key -&gt; SENDING; old SENDING row (stuck) -&gt; take it over; else skip
+    if (it == sentLog.end()) {
+        sentLog[key] = Row{"SENDING", now};
+    } else if (it-&gt;second.status == "SENDING" &amp;&amp; it-&gt;second.claimedAt &lt; now - STUCK_AFTER) {
+        it-&gt;second.claimedAt = now;
+        cout &lt;&lt; "retry " &lt;&lt; key &lt;&lt; ": stuck in SENDING, taking it over\n";
+    } else {
+        cout &lt;&lt; "skip  " &lt;&lt; key &lt;&lt; ": already sent (or being sent)\n";
+        return;
+    }
+    // 2. SEND
+    try {
+        providerSend(key, userId, text, crash);
+    } catch (const runtime_error&amp; e) {
+        cout &lt;&lt; "CRASH " &lt;&lt; key &lt;&lt; ": " &lt;&lt; e.what() &lt;&lt; "; row stays SENDING\n";
+        return;
+    }
+    // 3. MARK
+    sentLog[key].status = "SENT";
+}
+
+int main() {
+    long t = 0; // seconds since start
+    sendOnce("ord-981:shipped", "push", 42, "Your order has shipped", t, false);
+    sendOnce("ord-981:shipped", "sms", 42, "Your order has shipped", t, false);
+    sendOnce("ord-981:shipped", "push", 42, "Your order has shipped", t + 1, false); // delivered again
+    sendOnce("otp-5521", "sms", 77, "Your OTP is 482913", t, true);                 // dies mid-send
+    sendOnce("otp-5521", "sms", 77, "Your OTP is 482913", t + 5, false);            // too soon: skip
+    sendOnce("otp-5521", "sms", 77, "Your OTP is 482913", t + 60, false);           // stuck: retry
+    sendOnce("otp-5521", "sms", 77, "Your OTP is 482913", t + 61, false);           // now SENT: skip
+    return 0;
+}</code></pre>
+          </div>
+        </div>
+<pre class="terminal"><code>$ javac Dedupe.java &amp;&amp; java Dedupe      (same output: go run main.go, or g++ -std=c++14 dedupe.cpp &amp;&amp; ./a.out)
+SEND  ord-981:shipped/push -&gt; user 42: Your order has shipped
+SEND  ord-981:shipped/sms -&gt; user 42: Your order has shipped
+skip  ord-981:shipped/push: already sent (or being sent)
+CRASH otp-5521/sms: worker crashed before the provider answered; row stays SENDING
+skip  otp-5521/sms: already sent (or being sent)
+retry otp-5521/sms: stuck in SENDING, taking it over
+SEND  otp-5521/sms -&gt; user 77: Your OTP is 482913
+skip  otp-5521/sms: already sent (or being sent)</code></pre>
+        <ul>
+          <li><b>Claim:</b> a new key gets a row with status <code>SENDING</code>. A key that already exists is skipped. That is how the repeated "order shipped" push is stopped.</li>
+          <li><b>Stuck rows:</b> a <code>SENDING</code> row older than 30 seconds means its worker died mid-send. The next worker takes it over. That is how the OTP survives the crash.</li>
+          <li><b>Send, then mark:</b> only after the provider answers do we set <code>SENT</code>.</li>
+          <li>Here the sent log is a map in one program. In a real system many workers share it, so it lives in Redis (<code>SET sent:{event}:{channel} 1 NX EX 259200</code>, kept 3 days) or a table with a unique key. Both make "add only if missing" one safe step, so two workers can never both claim the same key.</li>
+        </ul>
+        <p>Interviewers probe the <b>order</b> of these steps. If you mark "sent" <i>before</i> calling the provider and then crash, the message is lost. If you mark <i>after</i>, a crash in between causes a duplicate. The usual answer is the one above: claim <code>SENDING</code>, call the provider, set <code>SENT</code>, and retry a <code>SENDING</code> row that is too old. You accept a rare duplicate instead of a rare loss. For OTPs, two codes are better than none. Push providers also offer <b>collapse keys</b> (FCM <code>collapse_key</code>, APNs <code>apns-collapse-id</code>): the phone shows only the newest of several similar alerts.</p>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>A pizza shop gets an order by phone, and then the same order again by app because the customer was not sure the call worked. The shop keeps a board of order numbers. The cook writes "cooking #981" on the board before starting, and "sent #981" when the driver leaves. The second copy of #981 is ignored. If a cook goes home sick with "cooking #981" on the board for an hour, another cook takes it over. The board must be on the wall where every cook sees it, not in one cook's head. That is why the sent log lives in Redis or a database, shared by every worker. See <a href="{{BASE}}devops/kafka-04">consumer groups and offset commits</a> for why Kafka sends a message again.</p>
+        </div>
+
+        <h3>Deep dive 3: retries, backoff, DLQ and switching providers (must know)</h3>
+        <p>Everyday example: you call a friend and the line is busy. You do not call again every second. You wait 1 minute, then 10 minutes. If they still do not answer after many tries, you write a note and ask someone else to deal with it.</p>
+        <ul>
+          <li><b>Sort errors into two kinds.</b> Short-lived (timeout, HTTP 5xx, 429): retry. Permanent (bad device token, wrong phone number, user unsubscribed): do not retry; fix the data instead.</li>
+          <li><b>Do not block the partition.</b> If a worker sleeps 10 minutes before retrying, every message behind it in that partition also waits. This is called <b>head-of-line blocking</b>. Instead, put the failed message on a <b>retry topic</b> (<code>push.retry.1m</code>, <code>push.retry.10m</code>; <a href="{{BASE}}interview/glossary#retry-topic">glossary</a>). That topic's worker waits until the message's due time, then sends again. After a few tries, the message goes to <code>push.dlq</code> and an alert fires.</li>
+          <li><b>Exponential backoff with jitter</b> (<a href="{{BASE}}interview/glossary#backoff">glossary</a>). <b>Backoff</b>: wait longer after each failure (1 s, 2 s, 4 s, 8 s...). <b>Jitter</b>: add a small random amount, so thousands of workers do not all retry in the same second while the provider is recovering.</li>
+        </ul>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 250" role="img" aria-label="Retry ladder: main topic, retry after 1 minute, retry after 10 minutes, dead-letter queue">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <text class="label title" x="400" y="22">The retry ladder (the main topic never stops)</text>
+            <rect class="box kafka solid" x="20" y="60" width="150" height="50"/><text class="label white" x="95" y="85">push.high</text>
+            <rect class="box k8s" x="220" y="60" width="140" height="50"/><text class="label" x="290" y="80">worker</text><text class="label small" x="290" y="98">send to FCM</text>
+            <rect class="box ghost" x="620" y="60" width="160" height="50"/><text class="label" x="700" y="85">FCM (Google)</text>
+            <rect class="box queue" x="220" y="160" width="140" height="50"/><text class="label" x="290" y="180">retry.1m</text><text class="label small" x="290" y="198">try 2</text>
+            <rect class="box queue" x="420" y="160" width="140" height="50"/><text class="label" x="490" y="180">retry.10m</text><text class="label small" x="490" y="198">try 3</text>
+            <rect class="box fail" x="620" y="160" width="160" height="50"/><text class="label bad" x="700" y="180">push.dlq</text><text class="label small" x="700" y="198">a person checks it</text>
+            <path class="arrow" d="M170 85 L214 85"/>
+            <path class="arrow ok" d="M360 85 L614 85"/><text class="label ok" x="490" y="72">200 OK → mark SENT</text>
+            <path class="arrow bad" d="M290 110 L290 154"/><text class="label small" x="200" y="136">timeout / 5xx</text>
+            <path class="arrow bad" d="M360 185 L414 185"/>
+            <path class="arrow bad" d="M560 185 L614 185"/>
+            <path class="arrow dashed" d="M250 160 Q190 135 250 112"/>
+            <circle class="packet bad" r="6"><animateMotion dur="5s" repeatCount="indefinite" path="M170 85 L220 85 L290 110 L290 160 L360 185 L420 185 L560 185 L620 185"/></circle>
+            <circle class="packet ok" r="6"><animateMotion dur="2s" repeatCount="indefinite" path="M170 85 L360 85 L620 85"/></circle>
+          </svg>
+          <figcaption>Good messages (green) go straight to FCM, while a failing one (red) steps down from a 1-minute retry to a 10-minute retry and then to the DLQ.</figcaption>
+        </figure>
+        <ul>
+          <li><b>Switching providers:</b> wrap each SMS company in a <b>circuit breaker</b> (<a href="{{BASE}}interview/glossary#circuit-breaker">glossary</a>). Like the fuse in a house, it "trips" when too many calls fail. Then OTPs go to company B for a while, and we test company A again later. Keep two companies for SMS and two for email. Push has only Apple and Google, so there you can only retry and wait.</li>
+          <li><b>Kafka 4.x option:</b> <b>share groups</b> ("queues for Kafka", proposal <b>KIP-932</b>; a KIP is a Kafka Improvement Proposal; <a href="{{BASE}}interview/glossary#share-group">glossary</a>) became production-ready in Kafka 4.2. Kafka 4.4 added a built-in DLQ for them. They let many workers read one partition and confirm each message on its own, which suits "send and confirm each notification" work. Classic consumer groups plus retry topics are still the common, well-understood answer in interviews.</li>
+        </ul>
+
+        <h3>Deep dive 4: campaigns to 100 million users (SDE-2)</h3>
+        <p>Everyday example: a school sending report cards to 2,000 homes does not print them all at 9 AM and jam the post office. It sends one class per hour.</p>
+        <ul>
+          <li><b>Do not</b> make one API call per user from the marketing tool. Send one <code>POST /v1/campaigns</code> with a segment ID.</li>
+          <li>A <b>campaign planner</b> reads the segment page by page (ranges of user IDs) and puts batches onto <code>notif.requests</code> at a fixed speed. It saves its progress ("done up to user ID 4,500,000"). After a crash it carries on from there. Starting again from the top would send everyone a second copy.</li>
+          <li><b>Time zones and quiet hours:</b> group users by time zone and release each group at its own local time. A message that falls into quiet hours waits until they end (through the scheduled or retry path), or is dropped if its TTL runs out.</li>
+          <li><b>Frequency caps:</b> "at most 3 adverts per user per day" is a counter per user. It is the <a href="{{BASE}}hld/d02">rate limiter</a> again, with a one-day window, checked by the router.</li>
+          <li><b>Provider limits:</b> email and SMS companies cap how fast each account may send. Each channel worker paces itself with a <b>token bucket</b> per provider: a bucket that refills with N tokens a second; each send spends one token, and an empty bucket means wait (<a href="{{BASE}}interview/glossary#token-bucket">glossary</a>).</li>
+        </ul>
+
+        <h3>Deep dive 5: device tokens and the in-app inbox (good to know)</h3>
+        <ul>
+          <li><b>Device token:</b> the "address" of one app on one phone, given by Apple or Google. The app sends it to us when it starts (<code>PUT /v1/devices</code>). Tokens change after the app is reinstalled or the phone is restored. When APNs answers <b>410</b> (reason <code>Unregistered</code>) or FCM returns <code>UNREGISTERED</code>, delete that token. Otherwise you keep paying to send to dead phones.</li>
+          <li><b>Many devices:</b> a user with a phone and a tablet gets the push on both. The router sends one message per live token.</li>
+          <li><b>In-app inbox:</b> just a read of the log partition <code>(user_id, day)</code>, newest first, plus an unread counter in Redis. To update the bell badge live, push the change over the app's open connection if there is one: a <b>WebSocket</b> (a connection that stays open so the server can send any time; <a href="{{BASE}}interview/glossary#websocket">glossary</a>) or <b>SSE</b> (server-sent events: a one-way stream from server to browser; <a href="{{BASE}}interview/glossary#sse">glossary</a>). <a href="{{BASE}}hld/d04">The chat design</a> covers these connection servers.</li>
+        </ul>
+      

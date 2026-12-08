@@ -1,0 +1,101 @@
+
+        <h2>Data model</h2>
+        <p><b>Everyday example first.</b> A doctor's clinic keeps two books. The <b>appointment book</b> says "Mr Rao, every Monday 10:00, blood pressure check". The <b>visit log</b> has one line for each actual visit: "Mon 2 Dec, 10:05, seen by Dr Mehta, done". We keep the same two tables: the <b>job</b> (what and when) and the <b>run</b> (one attempt at one scheduled time).</p>
+<pre><code class="language-sql">CREATE TABLE jobs (
+  job_id        TEXT PRIMARY KEY,
+  tenant_id     TEXT NOT NULL,
+  schedule      JSONB NOT NULL,          -- cron / once / delay + tz
+  target        JSONB NOT NULL,
+  retry_policy  JSONB NOT NULL,
+  priority      SMALLINT NOT NULL,
+  state         TEXT NOT NULL,           -- ACTIVE | PAUSED | DELETED
+  next_run_at   TIMESTAMPTZ,             -- the one column the scheduler cares about
+  shard_id      SMALLINT NOT NULL,       -- hash(job_id) % 64
+  version       BIGINT NOT NULL          -- optimistic locking
+);
+CREATE INDEX jobs_due ON jobs (shard_id, next_run_at) WHERE state = 'ACTIVE';
+
+CREATE TABLE job_runs (
+  run_id           TEXT PRIMARY KEY,     -- = job_id || ':' || scheduled_at  (natural idempotency key)
+  job_id           TEXT NOT NULL,
+  scheduled_at     TIMESTAMPTZ NOT NULL,
+  attempt          INT NOT NULL,
+  status           TEXT NOT NULL,        -- PENDING|QUEUED|RUNNING|SUCCEEDED|FAILED|DEAD
+  worker_id        TEXT,
+  fencing_token    BIGINT,
+  lease_expires_at TIMESTAMPTZ,
+  started_at TIMESTAMPTZ, finished_at TIMESTAMPTZ, error TEXT
+);</code></pre>
+        <ul>
+          <li><b>Primary key</b>: the column whose value must be unique in the table. The database refuses a second row with the same value.</li>
+          <li><code>JSONB</code> is a PostgreSQL column that stores JSON. <code>TIMESTAMPTZ</code> is a date and time with a time zone.</li>
+          <li><code>shard_id = hash(job_id) % 64</code>: turn the job id into a number, then take the remainder after dividing by 64. Every job lands in one of 64 groups (<b>shards</b>).</li>
+          <li><code>version</code> is for <b><a href="{{BASE}}interview/glossary#optimistic-locking">optimistic locking</a></b>: an update says "only if the version is still 7". If someone else changed the row first, the update does nothing and we try again.</li>
+          <li>The index <code>jobs_due</code> keeps active jobs sorted by shard and then by time. "What is due in shard 7?" becomes a short read from the front of a sorted list.</li>
+          <li><code>run_id</code> is the job id plus the scheduled time, for example <code>job_9f2:2026-12-01T03:30Z</code>. Two attempts to create the same occurrence clash on the primary key, so only one row exists.</li>
+        </ul>
+        <p>Each run moves through a <b><a href="{{BASE}}interview/glossary#state-diagram">state machine</a></b>: a fixed set of states and the allowed moves between them.</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 260" role="img" aria-label="Run states: pending, queued, running, succeeded, failed and retry, dead">
+            <rect class="box plain" x="20" y="100" width="110" height="50"/>
+            <text class="label" x="75" y="130">PENDING</text>
+            <rect class="box queue" x="170" y="100" width="110" height="50"/>
+            <text class="label" x="225" y="130">QUEUED</text>
+            <rect class="box svc" x="320" y="100" width="120" height="50"/>
+            <text class="label" x="380" y="130">RUNNING</text>
+            <rect class="box db" x="500" y="30" width="140" height="50"/>
+            <text class="label ok" x="570" y="60">SUCCEEDED</text>
+            <rect class="box cache" x="500" y="170" width="140" height="50"/>
+            <text class="label" x="570" y="200">FAILED (retry)</text>
+            <rect class="box fail" x="670" y="100" width="110" height="50"/>
+            <text class="label bad" x="725" y="130">DEAD (DLQ)</text>
+            <path class="arrow" d="M130 125 L162 125"/>
+            <path class="arrow" d="M280 125 L312 125"/>
+            <path class="arrow ok" d="M440 115 L492 60"/>
+            <path class="arrow" d="M440 135 L492 190"/>
+            <path class="arrow dashed" d="M520 220 Q 300 260 225 158"/>
+            <path class="arrow bad" d="M640 190 L700 152"/>
+            <path class="arrow dashed" d="M360 100 Q 300 50 240 98"/>
+            <text class="label small" x="75" y="90">due time reached</text>
+            <text class="label small" x="300" y="60">worker vanished</text>
+            <text class="label small" x="330" y="248">wait, try again</text>
+            <text class="label small" x="720" y="186">too many tries</text>
+            <path class="arrow dashed" d="M60 150 Q 120 205 205 152"/>
+            <text class="label small left" x="10" y="206">stuck waiting</text>
+            <text class="label small left" x="10" y="224">over 60 s late:</text>
+            <text class="label small left" x="10" y="242">send it again</text>
+          </svg>
+          <figcaption>Every run moves through these states, and the three dashed arrows (worker vanished, retry, stuck run sent again) can put the same run in the queue twice.</figcaption>
+        </figure>
+        <ul>
+          <li><b>Worker vanished</b>: its lease ran out, so the run goes back to the queue.</li>
+          <li><b>Wait, try again</b>: a failed run waits (back-off), then tries again with <code>attempt + 1</code>.</li>
+          <li><b>Stuck waiting</b>: the scheduler saved the run as PENDING but crashed before putting it on the queue. A cleaner process called the <b>reaper</b> sends it again.</li>
+          <li>All three can make a run go out twice. That is why runs must be idempotent.</li>
+        </ul>
+        <h3>SQL or NoSQL?</h3>
+        <p><b>SQL</b> databases (PostgreSQL, MySQL) store rows in tables and support <a href="{{BASE}}interview/glossary#transaction">transactions</a> (a group of changes that all happen or none happen). <b><a href="{{BASE}}interview/glossary#nosql">NoSQL</a></b> databases (Cassandra, DynamoDB) spread data over many machines by a <b>partition key</b> and scale writes easily, but are weaker at "give me all rows between two times".</p>
+        <p><b>"I would pick sharded PostgreSQL (or MySQL), because the scheduler needs a range query on <code>next_run_at</code> and safe, all-or-nothing changes to a run. The cost is that we shard by hand. If writes outgrow it, I would move run history to Cassandra or DynamoDB, with a time bucket in the partition key."</b></p>
+        <ul>
+          <li>SQL gives us <code>SELECT ... FOR UPDATE SKIP LOCKED</code>. <code>FOR UPDATE</code> locks the rows we read. <code>SKIP LOCKED</code> says "skip rows someone else already locked". So many scheduler threads grab <em>different</em> due rows without waiting for each other.</li>
+          <li>In NoSQL you cannot scan the whole table by time. The trick: use <code>(time_bucket_minute, shard)</code> as the partition key. "All jobs due in minute 09:00, shard 7" is then one partition. The scheduler reads the current minute's partitions. Run history (written once, read by key) is a perfect NoSQL fit.</li>
+        </ul>
+<pre><code class="language-sql">-- one scheduler thread, shard 7: grab up to 500 due jobs that nobody else holds
+BEGIN;
+SELECT job_id, schedule, next_run_at
+FROM   jobs
+WHERE  shard_id = 7 AND state = 'ACTIVE' AND next_run_at &lt;= now()
+ORDER  BY next_run_at
+LIMIT  500
+FOR UPDATE SKIP LOCKED;
+-- for each row: INSERT job_runs (... ON CONFLICT (run_id) DO NOTHING),
+--               UPDATE jobs SET next_run_at = &lt;next cron time&gt;, version = version + 1
+COMMIT;</code></pre>
+        <ul>
+          <li><code>BEGIN ... COMMIT</code> wraps everything in one transaction.</li>
+          <li><code>next_run_at &lt;= now()</code> finds jobs whose time has come. <code>LIMIT 500</code> takes a small batch.</li>
+          <li><code>ON CONFLICT (run_id) DO NOTHING</code>: if this run already exists, quietly skip it.</li>
+          <li>Then we move <code>next_run_at</code> forward to the next cron time (for a daily job, tomorrow).</li>
+        </ul>
+        <div class="callout warn"><p><b>Careful:</b> creating the run and moving <code>next_run_at</code> forward must happen in <b>one transaction</b>. If you move <code>next_run_at</code> but crash before creating the run, that day's run is lost forever. If you create the run but do not move <code>next_run_at</code>, the next check creates it again, and <code>ON CONFLICT DO NOTHING</code> on <code>run_id</code> saves you.</p></div>
+      

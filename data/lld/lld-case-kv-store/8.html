@@ -1,0 +1,1497 @@
+
+  <h2>Full code (runs as is)</h2>
+  <h3 id="build-steps">The three key methods first</h3>
+  <p>Before the full listing, here are the three methods that carry the design. Each is cut straight from the files below.</p>
+  <p><b>1. The sweep.</b> Pop heap items whose time has come. Remove the key only if its version still matches.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">    private void purgeLocked(int max, List&lt;Expired&gt; gone) {
+        long now = clock.millis();
+        while (max &gt; 0 &amp;&amp; !expiries.isEmpty() &amp;&amp; expiries.peek().expiresAt() &lt;= now) {
+            max--;
+            ExpiryRef ref = expiries.poll();
+            Entry cur = data.get(ref.key());
+            if (cur != null &amp;&amp; cur.version() == ref.version()) {   // same write as the heap item: really expired
+                data.remove(ref.key());
+                gone.add(new Expired(ref.key(), cur.value()));
+            }                                                       // else: old (stale) heap item, skip it
+        }
+    }</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">func (s *InMemoryStore) purgeLocked(max int) []Expired {
+	var gone []Expired
+	now := s.clock.Millis()
+	for max &gt; 0 &amp;&amp; len(s.expiries) &gt; 0 &amp;&amp; s.expiries[0].ExpiresAt &lt;= now {
+		max--
+		ref := heap.Pop(&amp;s.expiries).(ExpiryRef)
+		if cur, ok := s.data[ref.Key]; ok &amp;&amp; cur.Version == ref.Version { // same write: really expired
+			delete(s.data, ref.Key)
+			gone = append(gone, Expired{ref.Key, cur.Value})
+		} // else: old (stale) heap item, skip it
+	}
+	return gone
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">    void purgeLocked(int max, vector&lt;Expired&gt;&amp; gone) {
+        int64_t now = clock_.millis();
+        while (max &gt; 0 &amp;&amp; !expiries_.empty() &amp;&amp; expiries_.top().expiresAt &lt;= now) {
+            max--;
+            ExpiryRef ref = expiries_.top();
+            expiries_.pop();
+            auto it = data_.find(ref.key);
+            if (it != data_.end() &amp;&amp; it-&gt;second.version == ref.version) {   // same write: really expired
+                gone.push_back(Expired{ref.key, it-&gt;second.value});
+                data_.erase(it);
+            }                                                               // else: old (stale) heap item, skip it
+        }
+    }</code></pre>
+    </div>
+  </div>
+  <ul>
+    <li>The loop stops at <code>max</code> items, so one call never runs for long.</li>
+    <li>It stops as soon as the top item's time is still in the future. The heap is sorted, so nothing below is due either.</li>
+    <li>A version mismatch means the key was written again later: the item is old, so skip it.</li>
+    <li>Removed keys go into <code>gone</code>. The listeners hear about them after the lock is released.</li>
+  </ul>
+  <p><b>2. Reading inside a transaction.</b> Look at your own layers first, then at the store, and remember the version you saw.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">    private Entry visible(String key) {
+        long now = store.now();
+        for (Map&lt;String, Entry&gt; layer : layers) {                         // goes from top to bottom
+            Entry e = layer.get(key);
+            if (e != null) return e.liveAt(now) ? e : null;
+        }
+        Entry e = store.read(key);
+        if (!layers.isEmpty()) readVersions.putIfAbsent(key, e == null ? 0L : e.version());
+        return e;
+    }</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">func (t *Session) visible(key string) (Entry, bool) {
+	now := t.store.now()
+	for i := len(t.layers) - 1; i &gt;= 0; i-- { // from top to bottom
+		if e, ok := t.layers[i][key]; ok {
+			if e.LiveAt(now) {
+				return e, true
+			}
+			return Entry{}, false
+		}
+	}
+	e, ok := t.store.read(key)
+	if len(t.layers) &gt; 0 {
+		if _, seen := t.readVersions[key]; !seen {
+			t.readVersions[key] = e.Version // 0 when missing
+		}
+	}
+	return e, ok
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">    bool visible(const string&amp; key, Entry&amp; out) {
+        int64_t now = store_.now();
+        for (auto it = layers_.rbegin(); it != layers_.rend(); ++it) {   // from top to bottom
+            auto f = it-&gt;find(key);
+            if (f != it-&gt;end()) {
+                if (!f-&gt;second.liveAt(now)) return false;
+                out = f-&gt;second;
+                return true;
+            }
+        }
+        Entry e;
+        bool ok = store_.read(key, e);
+        if (!layers_.empty() &amp;&amp; !readVersions_.count(key)) readVersions_[key] = ok ? e.version : 0;
+        if (ok) out = e;
+        return ok;
+    }</code></pre>
+    </div>
+  </div>
+  <ul>
+    <li>The loop goes from the top layer down. The first layer that has the key decides. A tombstone is "not live", so the key reads as missing.</li>
+    <li>Only if no layer has the key do we read the store.</li>
+    <li>The first version seen from the store is saved in <code>readVersions</code> (0 when the key was missing). The commit checks these.</li>
+  </ul>
+  <p><b>3. The outer commit.</b> Check every version that was read; if all match, write every change, all under one write lock.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">    void commit(Map&lt;String, Long&gt; readVersions, Map&lt;String, Entry&gt; writes) {
+        List&lt;Expired&gt; gone = new ArrayList&lt;&gt;();
+        rw.writeLock().lock();
+        try {
+            long now = clock.millis();
+            for (Map.Entry&lt;String, Long&gt; r : readVersions.entrySet()) {
+                Entry cur = data.get(r.getKey());
+                long curVersion = cur != null &amp;&amp; cur.liveAt(now) ? cur.version() : 0;
+                if (curVersion != r.getValue()) throw new ConflictException(r.getKey());
+            }
+            for (Map.Entry&lt;String, Entry&gt; w : writes.entrySet()) {
+                if (w.getValue().value() == null) data.remove(w.getKey());           // tombstone = delete
+                else put(w.getKey(), w.getValue().value(), w.getValue().expiresAt());
+            }
+            purgeLocked(PURGE_PER_WRITE, gone);
+        } finally {
+            rw.writeLock().unlock();
+        }
+        tellListeners(gone);
+    }</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">func (s *InMemoryStore) commit(readVersions map[string]int64, writes map[string]Entry) error {
+	s.mu.Lock()
+	now := s.clock.Millis()
+	for k, seen := range readVersions {
+		var cur int64
+		if e, ok := s.data[k]; ok &amp;&amp; e.LiveAt(now) {
+			cur = e.Version
+		}
+		if cur != seen {
+			s.mu.Unlock()
+			return &amp;ConflictError{Key: k}
+		}
+	}
+	for k, w := range writes {
+		if w.Tombstone {
+			delete(s.data, k) // tombstone = delete
+		} else {
+			s.put(k, w.Value, w.ExpiresAt)
+		}
+	}
+	gone := s.purgeLocked(purgePerWrite)
+	s.mu.Unlock()
+	s.tellListeners(gone)
+	return nil
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">    void commit(const map&lt;string, int64_t&gt;&amp; readVersions, const map&lt;string, Entry&gt;&amp; writes) {
+        vector&lt;Expired&gt; gone;
+        {
+            WriteGuard g(rw_);
+            int64_t now = clock_.millis();
+            for (auto&amp; r : readVersions) {
+                auto it = data_.find(r.first);
+                int64_t cur = it != data_.end() &amp;&amp; it-&gt;second.liveAt(now) ? it-&gt;second.version : 0;
+                if (cur != r.second) throw ConflictError(r.first);   // the guard unlocks on the way out
+            }
+            for (auto&amp; w : writes) {
+                if (w.second.tombstone) data_.erase(w.first);         // tombstone = delete
+                else put(w.first, w.second.value, w.second.expiresAt);
+            }
+            purgeLocked(PURGE_PER_WRITE, gone);
+        }
+        tellListeners(gone);
+    }</code></pre>
+    </div>
+  </div>
+  <ul>
+    <li>The check and the writes happen under the same lock. Nobody can slip a write in between.</li>
+    <li>If any version changed, nothing is written and the caller gets a conflict. It can read again and retry.</li>
+    <li>A tombstone in the change set becomes a real delete.</li>
+  </ul>
+  <h3>The whole program</h3>
+  <p>The same files are in <code>lld-code/lld-case-kv-store/</code>. The demo runs nine scenes with 32 checks: CRUD, TTL at the exact end time, old heap items, nested rollback and commit, TTL inside a transaction, a conflict and its retry, snapshot and restore, 8 threads doing 4,000 increments through transactions, and TTL writers, readers and a sweeper running together. An invariant check (a rule that must always be true) runs after the busy scenes.</p>
+  <details class="callout note">
+    <summary><b>Words in the code you may not know</b>: open it if a line looks strange</summary>
+    <div class="table-wrap"><table class="table">
+      <thead><tr><th>Java</th><th>Go</th><th>C++</th><th>Plain meaning</th></tr></thead>
+      <tbody>
+        <tr><td><code>Optional&lt;String&gt;</code></td><td><code>(string, bool)</code></td><td><code>bool get(key, out)</code></td><td>"Maybe a value." The caller must check whether a value is there.</td></tr>
+        <tr><td><code>record Entry(...)</code></td><td><code>type Entry struct</code></td><td><code>struct Entry</code></td><td>A small bundle of fields. A Java record cannot be changed after it is made.</td></tr>
+        <tr><td><code>(a, b) -&gt; ...</code> (lambda)</td><td><code>func(k, v string) {...}</code></td><td><code>[&amp;](...) {...}</code></td><td>A small function written in place, often passed to another method (here: the listener).</td></tr>
+        <tr><td><code>PriorityQueue</code></td><td><code>container/heap</code></td><td><code>priority_queue</code> with <code>greater</code></td><td>The min-heap: always gives the smallest end time first.</td></tr>
+        <tr><td><code>ReentrantReadWriteLock</code></td><td><code>sync.RWMutex</code></td><td><code>shared_timed_mutex</code></td><td>The read-write lock: many readers or one writer.</td></tr>
+        <tr><td><code>try { ... } finally { unlock(); }</code></td><td><code>defer mu.Unlock()</code> or an explicit <code>Unlock()</code></td><td><code>WriteGuard g(rw_);</code></td><td>"Always unlock, even if an error leaves the block early."</td></tr>
+        <tr><td><code>AtomicLong</code>, <code>AtomicInteger</code></td><td><code>atomic.Int64</code></td><td><code>atomic&lt;int64_t&gt;</code></td><td>A number that many threads can change safely without a lock.</td></tr>
+        <tr><td><code>throw new ConflictException(k)</code></td><td><code>return &amp;ConflictError{Key: k}</code></td><td><code>throw ConflictError(k)</code></td><td>"Refuse and say why." Go returns an error value instead of throwing.</td></tr>
+      </tbody>
+    </table></div>
+  </details>
+  <ul>
+    <li><b>Java</b> (two files): <code>KvStore.java</code> holds the interface, the entries, the store and the session; <code>Main.java</code> is the demo. Several small classes share one file, so compile them together: <code>javac -d out *.java</code>.</li>
+    <li><b>Go</b> (one file): <code>main.go</code>. Go has no classes: <code>InMemoryStore</code> and <code>Session</code> are structs with methods, and both satisfy the <code>KeyValueStore</code> interface without saying so. Threads are <b>goroutines</b> (light threads started with <code>go</code>), and <code>sync.WaitGroup</code> waits for them to finish.</li>
+    <li><b>C++</b> (one file): <code>main.cpp</code>. <code>ReadGuard</code> and <code>WriteGuard</code> lock in their constructor and unlock in their destructor, so an exception can never leave the lock held.</li>
+  </ul>
+  <p>The code is long, so it comes in two parts. Each part has all three languages.</p>
+  <h3 id="code-part-1">Part 1: the store and the session</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p><code>KvStore.java</code></p>
+<pre><code class="language-java">import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.PriorityQueue;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+
+/** What every caller sees. The store itself and a transaction session both implement it. */
+interface KeyValueStore {
+    Optional&lt;String&gt; get(String key);                   // empty when the key is missing or expired
+    void set(String key, String value);                 // no TTL; also clears an old TTL (like Redis SET)
+    void set(String key, String value, Duration ttl);
+    boolean delete(String key);                         // true if the key was there
+    boolean expire(String key, Duration ttl);           // false if the key does not exist
+    long ttlMillis(String key);                         // -2 = no such key, -1 = no TTL, else ms left
+}
+
+/** Time comes from outside, so a test can move it forward by hand. */
+interface Clock { long millis(); }
+
+final class ManualClock implements Clock {
+    private final AtomicLong now;                       // AtomicLong: safe to read and change from many threads
+    ManualClock(long start) { now = new AtomicLong(start); }
+    public long millis() { return now.get(); }
+    void advance(Duration d) { now.addAndGet(d.toMillis()); }
+}
+
+/** Observer: told about keys removed because their TTL ran out. */
+interface ExpiryListener { void onExpired(String key, String value); }
+
+class NoTransactionException extends IllegalStateException {
+    NoTransactionException() { super("no open transaction"); }
+}
+
+class ConflictException extends RuntimeException {
+    ConflictException(String key) { super("conflict on key " + key); }
+}
+
+/** One stored value. Immutable. value == null means "deleted" inside a transaction layer (a tombstone). */
+record Entry(String value, long expiresAt, long version) {
+    static final long NEVER = Long.MAX_VALUE;
+    boolean liveAt(long now) { return value != null &amp;&amp; now &lt; expiresAt; }
+}
+
+/** One item in the expiry heap: "this key may expire at this time, if it is still at this version". */
+record ExpiryRef(long expiresAt, String key, long version) {}
+
+/** A key that the sweep removed, kept so we can tell the listeners after unlocking. */
+record Expired(String key, String value) {}
+
+final class InMemoryStore implements KeyValueStore {
+    private static final int PURGE_PER_WRITE = 16;      // each write also removes up to 16 expired keys
+
+    private final Clock clock;
+    private final Map&lt;String, Entry&gt; data = new HashMap&lt;&gt;();
+    private final PriorityQueue&lt;ExpiryRef&gt; expiries =   // min-heap: the earliest expiry is always on top
+            new PriorityQueue&lt;&gt;((a, b) -&gt; Long.compare(a.expiresAt(), b.expiresAt()));
+    private final ReentrantReadWriteLock rw = new ReentrantReadWriteLock();
+    private final List&lt;ExpiryListener&gt; listeners = new ArrayList&lt;&gt;();
+    private long versionSeq = 0;                        // changed only under the write lock
+
+    InMemoryStore(Clock clock) { this.clock = clock; }
+
+    void addListener(ExpiryListener l) {
+        rw.writeLock().lock();
+        try {
+            listeners.add(l);
+        } finally {
+            rw.writeLock().unlock();
+        }
+    }
+
+    Session session() { return new Session(this); }
+
+    // ---------- reads: shared read lock; an expired key counts as missing (lazy expiry) ----------
+
+    public Optional&lt;String&gt; get(String key) {
+        Entry e = read(key);
+        return e == null ? Optional.empty() : Optional.of(e.value());
+    }
+
+    public long ttlMillis(String key) {
+        Entry e = read(key);
+        if (e == null) return -2;
+        return e.expiresAt() == Entry.NEVER ? -1 : e.expiresAt() - clock.millis();
+    }
+
+    /** The live entry, or null. Session uses it too. */
+    Entry read(String key) {
+        rw.readLock().lock();
+        try {
+            Entry e = data.get(key);
+            return e != null &amp;&amp; e.liveAt(clock.millis()) ? e : null;
+        } finally {
+            rw.readLock().unlock();
+        }
+    }
+
+    /** Number of live keys. Removes every expired key first, so the count is exact. */
+    int size() {
+        purgeExpired(Integer.MAX_VALUE);
+        rw.readLock().lock();
+        try {
+            return data.size();
+        } finally {
+            rw.readLock().unlock();
+        }
+    }
+
+    // ---------- writes: exclusive write lock ----------
+
+    public void set(String key, String value) { set(key, value, null); }
+
+    public void set(String key, String value, Duration ttl) {
+        checkKeyValue(key, value);
+        long exp = expiryFor(ttl);
+        List&lt;Expired&gt; gone = new ArrayList&lt;&gt;();
+        rw.writeLock().lock();
+        try {
+            put(key, value, exp);
+            purgeLocked(PURGE_PER_WRITE, gone);
+        } finally {
+            rw.writeLock().unlock();
+        }
+        tellListeners(gone);                            // listeners run with no lock held
+    }
+
+    public boolean delete(String key) {
+        boolean found;
+        List&lt;Expired&gt; gone = new ArrayList&lt;&gt;();
+        rw.writeLock().lock();
+        try {
+            Entry e = data.remove(key);                 // an expired leftover is removed too...
+            found = e != null &amp;&amp; e.liveAt(clock.millis()); // ...but reported as "was not there"
+            purgeLocked(PURGE_PER_WRITE, gone);
+        } finally {
+            rw.writeLock().unlock();
+        }
+        tellListeners(gone);
+        return found;
+    }
+
+    public boolean expire(String key, Duration ttl) {
+        long exp = expiryFor(ttl);
+        boolean ok = false;
+        List&lt;Expired&gt; gone = new ArrayList&lt;&gt;();
+        rw.writeLock().lock();
+        try {
+            Entry e = data.get(key);
+            if (e != null &amp;&amp; e.liveAt(clock.millis())) {
+                put(key, e.value(), exp);
+                ok = true;
+            }
+            purgeLocked(PURGE_PER_WRITE, gone);
+        } finally {
+            rw.writeLock().unlock();
+        }
+        tellListeners(gone);
+        return ok;
+    }
+
+    /** Active expiry: remove up to max keys whose time has come. Returns how many were removed. */
+    int purgeExpired(int max) {
+        List&lt;Expired&gt; gone = new ArrayList&lt;&gt;();
+        rw.writeLock().lock();
+        try {
+            purgeLocked(max, gone);
+        } finally {
+            rw.writeLock().unlock();
+        }
+        tellListeners(gone);
+        return gone.size();
+    }
+
+    // ---------- Memento ----------
+
+    /** Memento: a saved copy of the data. Its fields are private, so only InMemoryStore can read them. */
+    static final class Snapshot {
+        private final Map&lt;String, Entry&gt; copy;
+        private Snapshot(Map&lt;String, Entry&gt; copy) { this.copy = copy; }
+        int keyCount() { return copy.size(); }
+    }
+
+    Snapshot snapshot() {
+        rw.readLock().lock();
+        try {
+            long now = clock.millis();
+            Map&lt;String, Entry&gt; copy = new HashMap&lt;&gt;();
+            for (Map.Entry&lt;String, Entry&gt; me : data.entrySet())
+                if (me.getValue().liveAt(now)) copy.put(me.getKey(), me.getValue()); // Entry is immutable: share it
+            return new Snapshot(copy);
+        } finally {
+            rw.readLock().unlock();
+        }
+    }
+
+    /** Puts the snapshot's data back. Expiry times are absolute, so a key that expired meanwhile stays gone. */
+    void restore(Snapshot s) {
+        List&lt;Expired&gt; gone = new ArrayList&lt;&gt;();
+        rw.writeLock().lock();
+        try {
+            data.clear();
+            expiries.clear();
+            for (Map.Entry&lt;String, Entry&gt; me : s.copy.entrySet())
+                put(me.getKey(), me.getValue().value(), me.getValue().expiresAt());   // new versions
+            purgeLocked(PURGE_PER_WRITE, gone);
+        } finally {
+            rw.writeLock().unlock();
+        }
+        tellListeners(gone);
+    }
+
+    // ---------- commit of a whole transaction (called by Session) ----------
+
+    /**
+     * Optimistic commit: first check that every key the transaction read still has the version it saw
+     * (0 = it was missing). If one changed, throw and write nothing. Else write all changes in one step.
+     */
+    void commit(Map&lt;String, Long&gt; readVersions, Map&lt;String, Entry&gt; writes) {
+        List&lt;Expired&gt; gone = new ArrayList&lt;&gt;();
+        rw.writeLock().lock();
+        try {
+            long now = clock.millis();
+            for (Map.Entry&lt;String, Long&gt; r : readVersions.entrySet()) {
+                Entry cur = data.get(r.getKey());
+                long curVersion = cur != null &amp;&amp; cur.liveAt(now) ? cur.version() : 0;
+                if (curVersion != r.getValue()) throw new ConflictException(r.getKey());
+            }
+            for (Map.Entry&lt;String, Entry&gt; w : writes.entrySet()) {
+                if (w.getValue().value() == null) data.remove(w.getKey());           // tombstone = delete
+                else put(w.getKey(), w.getValue().value(), w.getValue().expiresAt());
+            }
+            purgeLocked(PURGE_PER_WRITE, gone);
+        } finally {
+            rw.writeLock().unlock();
+        }
+        tellListeners(gone);
+    }
+
+    long now() { return clock.millis(); }
+
+    long expiryFor(Duration ttl) {
+        if (ttl == null) return Entry.NEVER;
+        if (ttl.isNegative() || ttl.isZero()) throw new IllegalArgumentException("ttl must be positive");
+        return clock.millis() + ttl.toMillis();
+    }
+
+    static void checkKeyValue(String key, String value) {
+        if (key == null || key.isEmpty()) throw new IllegalArgumentException("key must not be empty");
+        if (value == null) throw new IllegalArgumentException("value must not be null");
+    }
+
+    // ---------- helpers: the caller already holds the write lock ----------
+
+    private void put(String key, String value, long expiresAt) {
+        Entry e = new Entry(value, expiresAt, ++versionSeq);
+        data.put(key, e);
+        if (expiresAt != Entry.NEVER) expiries.add(new ExpiryRef(expiresAt, key, e.version()));
+    }
+
+    private void purgeLocked(int max, List&lt;Expired&gt; gone) {
+        long now = clock.millis();
+        while (max &gt; 0 &amp;&amp; !expiries.isEmpty() &amp;&amp; expiries.peek().expiresAt() &lt;= now) {
+            max--;
+            ExpiryRef ref = expiries.poll();
+            Entry cur = data.get(ref.key());
+            if (cur != null &amp;&amp; cur.version() == ref.version()) {   // same write as the heap item: really expired
+                data.remove(ref.key());
+                gone.add(new Expired(ref.key(), cur.value()));
+            }                                                       // else: old (stale) heap item, skip it
+        }
+    }
+
+    private void tellListeners(List&lt;Expired&gt; gone) {
+        if (gone.isEmpty()) return;
+        List&lt;ExpiryListener&gt; copy;
+        rw.readLock().lock();
+        try {
+            copy = new ArrayList&lt;&gt;(listeners);
+        } finally {
+            rw.readLock().unlock();
+        }
+        for (Expired x : gone)
+            for (ExpiryListener l : copy) l.onExpired(x.key(), x.value());
+    }
+
+    /** Test helper: every TTL key has a heap item at its version, and no tombstone is in the store. */
+    void checkInvariants() {
+        rw.readLock().lock();
+        try {
+            Map&lt;String, Boolean&gt; inHeap = new HashMap&lt;&gt;();
+            for (ExpiryRef r : expiries) inHeap.put(r.key() + "#" + r.version(), true);
+            for (Map.Entry&lt;String, Entry&gt; me : data.entrySet()) {
+                Entry e = me.getValue();
+                if (e.value() == null) throw new AssertionError("tombstone leaked into the store: " + me.getKey());
+                if (e.expiresAt() != Entry.NEVER &amp;&amp; !inHeap.containsKey(me.getKey() + "#" + e.version()))
+                    throw new AssertionError("TTL key without heap item: " + me.getKey());
+            }
+        } finally {
+            rw.readLock().unlock();
+        }
+    }
+}
+
+/**
+ * One client's view of the store, with nested transactions.
+ * No transaction open: every call goes straight to the store (autocommit).
+ * Transaction open: writes go to the top layer; reads look down the layers, then at the store.
+ */
+final class Session implements KeyValueStore {
+    private final InMemoryStore store;
+    private final Deque&lt;Map&lt;String, Entry&gt;&gt; layers = new ArrayDeque&lt;&gt;();   // top = innermost transaction
+    private final Map&lt;String, Long&gt; readVersions = new HashMap&lt;&gt;();        // first version seen per key, 0 = missing
+
+    Session(InMemoryStore store) { this.store = store; }
+
+    void begin() { layers.push(new LinkedHashMap&lt;&gt;()); }
+
+    int depth() { return layers.size(); }
+
+    /** Inner commit: merge into the layer below. Outermost commit: send everything to the store. */
+    void commit() {
+        if (layers.isEmpty()) throw new NoTransactionException();
+        Map&lt;String, Entry&gt; top = layers.pop();
+        if (!layers.isEmpty()) {
+            layers.peek().putAll(top);
+            return;
+        }
+        try {
+            store.commit(readVersions, top);
+        } finally {
+            readVersions.clear();       // success or conflict: the transaction is over
+        }
+    }
+
+    /** Throws away the innermost transaction only. */
+    void rollback() {
+        if (layers.isEmpty()) throw new NoTransactionException();
+        layers.pop();
+        if (layers.isEmpty()) readVersions.clear();
+    }
+
+    public Optional&lt;String&gt; get(String key) {
+        Entry e = visible(key);
+        return e == null ? Optional.empty() : Optional.of(e.value());
+    }
+
+    public long ttlMillis(String key) {
+        Entry e = visible(key);
+        if (e == null) return -2;
+        return e.expiresAt() == Entry.NEVER ? -1 : e.expiresAt() - store.now();
+    }
+
+    public void set(String key, String value) { set(key, value, null); }
+
+    public void set(String key, String value, Duration ttl) {
+        if (layers.isEmpty()) {
+            store.set(key, value, ttl);
+            return;
+        }
+        InMemoryStore.checkKeyValue(key, value);
+        layers.peek().put(key, new Entry(value, store.expiryFor(ttl), 0));
+    }
+
+    public boolean delete(String key) {
+        if (layers.isEmpty()) return store.delete(key);
+        boolean existed = visible(key) != null;
+        layers.peek().put(key, new Entry(null, Entry.NEVER, 0));       // tombstone hides lower layers and the store
+        return existed;
+    }
+
+    public boolean expire(String key, Duration ttl) {
+        if (layers.isEmpty()) return store.expire(key, ttl);
+        Entry e = visible(key);
+        if (e == null) return false;
+        layers.peek().put(key, new Entry(e.value(), store.expiryFor(ttl), 0));
+        return true;
+    }
+
+    /** Own writes first (innermost wins), then the store. Notes the version of what it read from the store. */
+    private Entry visible(String key) {
+        long now = store.now();
+        for (Map&lt;String, Entry&gt; layer : layers) {                         // goes from top to bottom
+            Entry e = layer.get(key);
+            if (e != null) return e.liveAt(now) ? e : null;
+        }
+        Entry e = store.read(key);
+        if (!layers.isEmpty()) readVersions.putIfAbsent(key, e == null ? 0L : e.version());
+        return e;
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p><code>main.go</code>, first part</p>
+<pre><code class="language-go">// In-memory key-value store in Go: TTL (lazy check on read + expiry heap), nested transactions
+// (a stack of write layers with tombstones), optimistic commit, and a Memento snapshot.
+// Go has no classes: a struct holds the data, methods hang off the struct, and an interface
+// lists the methods a caller may use. Run: go run .
+package main
+
+import (
+	"container/heap"
+	"errors"
+	"fmt"
+	"math"
+	"math/rand"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// KeyValueStore is what every caller sees. The store itself and a transaction session both implement it.
+type KeyValueStore interface {
+	Get(key string) (string, bool) // false when the key is missing or expired
+	Set(key, value string) error   // no TTL; also clears an old TTL (like Redis SET)
+	SetTTL(key, value string, ttl time.Duration) error
+	Delete(key string) bool                             // true if the key was there
+	Expire(key string, ttl time.Duration) (bool, error) // false if the key does not exist
+	TTLMillis(key string) int64                         // -2 = no such key, -1 = no TTL, else ms left
+}
+
+// Clock: time comes from outside, so a test can move it forward by hand.
+type Clock interface{ Millis() int64 }
+
+type ManualClock struct{ now atomic.Int64 } // atomic: safe to read and change from many goroutines
+
+func NewManualClock(start int64) *ManualClock {
+	c := &amp;ManualClock{}
+	c.now.Store(start)
+	return c
+}
+func (c *ManualClock) Millis() int64           { return c.now.Load() }
+func (c *ManualClock) Advance(d time.Duration) { c.now.Add(d.Milliseconds()) }
+
+// ExpiryListener (Observer): told about keys removed because their TTL ran out.
+type ExpiryListener func(key, value string)
+
+var ErrNoTransaction = errors.New("no open transaction")
+
+type ConflictError struct{ Key string }
+
+func (e *ConflictError) Error() string { return "conflict on key " + e.Key }
+
+const Never int64 = math.MaxInt64
+
+// Entry is one stored value. Tombstone = "deleted" inside a transaction layer.
+type Entry struct {
+	Value     string
+	ExpiresAt int64
+	Version   int64
+	Tombstone bool
+}
+
+func (e Entry) LiveAt(now int64) bool { return !e.Tombstone &amp;&amp; now &lt; e.ExpiresAt }
+
+// ExpiryRef is one heap item: "this key may expire at this time, if it is still at this version".
+type ExpiryRef struct {
+	ExpiresAt int64
+	Key       string
+	Version   int64
+}
+
+// expiryHeap is a min-heap for container/heap: the earliest expiry is always at index 0.
+type expiryHeap []ExpiryRef
+
+func (h expiryHeap) Len() int           { return len(h) }
+func (h expiryHeap) Less(i, j int) bool { return h[i].ExpiresAt &lt; h[j].ExpiresAt }
+func (h expiryHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *expiryHeap) Push(x any)        { *h = append(*h, x.(ExpiryRef)) }
+func (h *expiryHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
+}
+
+// Expired is a key the sweep removed, kept so we can tell the listeners after unlocking.
+type Expired struct{ Key, Value string }
+
+const purgePerWrite = 16 // each write also removes up to 16 expired keys
+
+type InMemoryStore struct {
+	clock      Clock
+	mu         sync.RWMutex // many readers at once, or one writer
+	data       map[string]Entry
+	expiries   expiryHeap
+	listeners  []ExpiryListener
+	versionSeq int64 // changed only under the write lock
+}
+
+func NewInMemoryStore(clock Clock) *InMemoryStore {
+	return &amp;InMemoryStore{clock: clock, data: map[string]Entry{}}
+}
+
+func (s *InMemoryStore) AddListener(l ExpiryListener) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.listeners = append(s.listeners, l)
+}
+
+func (s *InMemoryStore) Session() *Session {
+	return &amp;Session{store: s, readVersions: map[string]int64{}}
+}
+
+// ---------- reads: shared read lock; an expired key counts as missing (lazy expiry) ----------
+
+func (s *InMemoryStore) Get(key string) (string, bool) {
+	e, ok := s.read(key)
+	return e.Value, ok
+}
+
+func (s *InMemoryStore) TTLMillis(key string) int64 {
+	e, ok := s.read(key)
+	if !ok {
+		return -2
+	}
+	if e.ExpiresAt == Never {
+		return -1
+	}
+	return e.ExpiresAt - s.clock.Millis()
+}
+
+// read returns the live entry. Session uses it too.
+func (s *InMemoryStore) read(key string) (Entry, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	e, ok := s.data[key]
+	if !ok || !e.LiveAt(s.clock.Millis()) {
+		return Entry{}, false
+	}
+	return e, true
+}
+
+// Size is the number of live keys. It removes every expired key first, so the count is exact.
+func (s *InMemoryStore) Size() int {
+	s.PurgeExpired(math.MaxInt32)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.data)
+}
+
+// ---------- writes: exclusive write lock ----------
+
+func (s *InMemoryStore) Set(key, value string) error { return s.SetTTL(key, value, 0) }
+
+// SetTTL with ttl 0 means "no TTL" (Set uses that).
+func (s *InMemoryStore) SetTTL(key, value string, ttl time.Duration) error {
+	if key == "" {
+		return errors.New("key must not be empty")
+	}
+	exp, err := s.expiryFor(ttl)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.put(key, value, exp)
+	gone := s.purgeLocked(purgePerWrite)
+	s.mu.Unlock()
+	s.tellListeners(gone) // listeners run with no lock held
+	return nil
+}
+
+func (s *InMemoryStore) Delete(key string) bool {
+	s.mu.Lock()
+	e, ok := s.data[key]
+	delete(s.data, key)                       // an expired leftover is removed too...
+	found := ok &amp;&amp; e.LiveAt(s.clock.Millis()) // ...but reported as "was not there"
+	gone := s.purgeLocked(purgePerWrite)
+	s.mu.Unlock()
+	s.tellListeners(gone)
+	return found
+}
+
+func (s *InMemoryStore) Expire(key string, ttl time.Duration) (bool, error) {
+	if ttl &lt;= 0 {
+		return false, errors.New("ttl must be positive")
+	}
+	exp, _ := s.expiryFor(ttl)
+	s.mu.Lock()
+	ok := false
+	if e, found := s.data[key]; found &amp;&amp; e.LiveAt(s.clock.Millis()) {
+		s.put(key, e.Value, exp)
+		ok = true
+	}
+	gone := s.purgeLocked(purgePerWrite)
+	s.mu.Unlock()
+	s.tellListeners(gone)
+	return ok, nil
+}
+
+// PurgeExpired is active expiry: remove up to max keys whose time has come. Returns how many.
+func (s *InMemoryStore) PurgeExpired(max int) int {
+	s.mu.Lock()
+	gone := s.purgeLocked(max)
+	s.mu.Unlock()
+	s.tellListeners(gone)
+	return len(gone)
+}
+
+// ---------- Memento ----------
+
+// Snapshot is a saved copy of the data. Its field is unexported (lower case), so code in other
+// packages cannot read it; only the store package can.
+type Snapshot struct{ copy map[string]Entry }
+
+func (sn *Snapshot) KeyCount() int { return len(sn.copy) }
+
+func (s *InMemoryStore) Snapshot() *Snapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	now := s.clock.Millis()
+	c := map[string]Entry{}
+	for k, e := range s.data {
+		if e.LiveAt(now) {
+			c[k] = e // Entry is a plain value: this is a real copy
+		}
+	}
+	return &amp;Snapshot{copy: c}
+}
+
+// Restore puts the snapshot's data back. Expiry times are absolute, so a key that expired meanwhile stays gone.
+func (s *InMemoryStore) Restore(sn *Snapshot) {
+	s.mu.Lock()
+	s.data = map[string]Entry{}
+	s.expiries = nil
+	for k, e := range sn.copy {
+		s.put(k, e.Value, e.ExpiresAt) // new versions
+	}
+	gone := s.purgeLocked(purgePerWrite)
+	s.mu.Unlock()
+	s.tellListeners(gone)
+}
+
+// ---------- commit of a whole transaction (called by Session) ----------
+
+// commit is optimistic: first check that every key the transaction read still has the version it saw
+// (0 = it was missing). If one changed, return a ConflictError and write nothing. Else write all changes.
+func (s *InMemoryStore) commit(readVersions map[string]int64, writes map[string]Entry) error {
+	s.mu.Lock()
+	now := s.clock.Millis()
+	for k, seen := range readVersions {
+		var cur int64
+		if e, ok := s.data[k]; ok &amp;&amp; e.LiveAt(now) {
+			cur = e.Version
+		}
+		if cur != seen {
+			s.mu.Unlock()
+			return &amp;ConflictError{Key: k}
+		}
+	}
+	for k, w := range writes {
+		if w.Tombstone {
+			delete(s.data, k) // tombstone = delete
+		} else {
+			s.put(k, w.Value, w.ExpiresAt)
+		}
+	}
+	gone := s.purgeLocked(purgePerWrite)
+	s.mu.Unlock()
+	s.tellListeners(gone)
+	return nil
+}
+
+func (s *InMemoryStore) now() int64 { return s.clock.Millis() }
+
+func (s *InMemoryStore) expiryFor(ttl time.Duration) (int64, error) {
+	if ttl == 0 {
+		return Never, nil
+	}
+	if ttl &lt; 0 {
+		return 0, errors.New("ttl must be positive")
+	}
+	return s.clock.Millis() + ttl.Milliseconds(), nil
+}
+
+// ---------- helpers: the caller already holds the write lock ----------
+
+func (s *InMemoryStore) put(key, value string, expiresAt int64) {
+	s.versionSeq++
+	s.data[key] = Entry{Value: value, ExpiresAt: expiresAt, Version: s.versionSeq}
+	if expiresAt != Never {
+		heap.Push(&amp;s.expiries, ExpiryRef{expiresAt, key, s.versionSeq})
+	}
+}
+
+func (s *InMemoryStore) purgeLocked(max int) []Expired {
+	var gone []Expired
+	now := s.clock.Millis()
+	for max &gt; 0 &amp;&amp; len(s.expiries) &gt; 0 &amp;&amp; s.expiries[0].ExpiresAt &lt;= now {
+		max--
+		ref := heap.Pop(&amp;s.expiries).(ExpiryRef)
+		if cur, ok := s.data[ref.Key]; ok &amp;&amp; cur.Version == ref.Version { // same write: really expired
+			delete(s.data, ref.Key)
+			gone = append(gone, Expired{ref.Key, cur.Value})
+		} // else: old (stale) heap item, skip it
+	}
+	return gone
+}
+
+func (s *InMemoryStore) tellListeners(gone []Expired) {
+	if len(gone) == 0 {
+		return
+	}
+	s.mu.RLock()
+	ls := append([]ExpiryListener(nil), s.listeners...)
+	s.mu.RUnlock()
+	for _, x := range gone {
+		for _, l := range ls {
+			l(x.Key, x.Value)
+		}
+	}
+}
+
+// CheckInvariants is a test helper: every TTL key has a heap item at its version, no tombstone in the store.
+func (s *InMemoryStore) CheckInvariants() {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	inHeap := map[string]bool{}
+	for _, r := range s.expiries {
+		inHeap[r.Key+"#"+strconv.FormatInt(r.Version, 10)] = true
+	}
+	for k, e := range s.data {
+		if e.Tombstone {
+			panic("tombstone leaked into the store: " + k)
+		}
+		if e.ExpiresAt != Never &amp;&amp; !inHeap[k+"#"+strconv.FormatInt(e.Version, 10)] {
+			panic("TTL key without heap item: " + k)
+		}
+	}
+}
+
+// Session is one client's view of the store, with nested transactions.
+// No transaction open: every call goes straight to the store (autocommit).
+// Transaction open: writes go to the top layer; reads look down the layers, then at the store.
+type Session struct {
+	store        *InMemoryStore
+	layers       []map[string]Entry // last = innermost transaction
+	readVersions map[string]int64   // first version seen per key, 0 = missing
+}
+
+func (t *Session) Begin()     { t.layers = append(t.layers, map[string]Entry{}) }
+func (t *Session) Depth() int { return len(t.layers) }
+
+// Commit: inner commit merges into the layer below; the outermost commit sends everything to the store.
+func (t *Session) Commit() error {
+	if len(t.layers) == 0 {
+		return ErrNoTransaction
+	}
+	top := t.layers[len(t.layers)-1]
+	t.layers = t.layers[:len(t.layers)-1]
+	if len(t.layers) &gt; 0 {
+		below := t.layers[len(t.layers)-1]
+		for k, e := range top {
+			below[k] = e
+		}
+		return nil
+	}
+	reads := t.readVersions
+	t.readVersions = map[string]int64{} // success or conflict: the transaction is over
+	return t.store.commit(reads, top)
+}
+
+// Rollback throws away the innermost transaction only.
+func (t *Session) Rollback() error {
+	if len(t.layers) == 0 {
+		return ErrNoTransaction
+	}
+	t.layers = t.layers[:len(t.layers)-1]
+	if len(t.layers) == 0 {
+		t.readVersions = map[string]int64{}
+	}
+	return nil
+}
+
+func (t *Session) Get(key string) (string, bool) {
+	e, ok := t.visible(key)
+	return e.Value, ok
+}
+
+func (t *Session) TTLMillis(key string) int64 {
+	e, ok := t.visible(key)
+	if !ok {
+		return -2
+	}
+	if e.ExpiresAt == Never {
+		return -1
+	}
+	return e.ExpiresAt - t.store.now()
+}
+
+func (t *Session) Set(key, value string) error { return t.SetTTL(key, value, 0) }
+
+func (t *Session) SetTTL(key, value string, ttl time.Duration) error {
+	if len(t.layers) == 0 {
+		return t.store.SetTTL(key, value, ttl)
+	}
+	if key == "" {
+		return errors.New("key must not be empty")
+	}
+	exp, err := t.store.expiryFor(ttl)
+	if err != nil {
+		return err
+	}
+	t.layers[len(t.layers)-1][key] = Entry{Value: value, ExpiresAt: exp}
+	return nil
+}
+
+func (t *Session) Delete(key string) bool {
+	if len(t.layers) == 0 {
+		return t.store.Delete(key)
+	}
+	_, existed := t.visible(key)
+	t.layers[len(t.layers)-1][key] = Entry{ExpiresAt: Never, Tombstone: true} // hides lower layers and the store
+	return existed
+}
+
+func (t *Session) Expire(key string, ttl time.Duration) (bool, error) {
+	if len(t.layers) == 0 {
+		return t.store.Expire(key, ttl)
+	}
+	if ttl &lt;= 0 {
+		return false, errors.New("ttl must be positive")
+	}
+	e, ok := t.visible(key)
+	if !ok {
+		return false, nil
+	}
+	exp, _ := t.store.expiryFor(ttl)
+	t.layers[len(t.layers)-1][key] = Entry{Value: e.Value, ExpiresAt: exp}
+	return true, nil
+}
+
+// visible: own writes first (innermost wins), then the store. Notes the version of what it read from the store.
+func (t *Session) visible(key string) (Entry, bool) {
+	now := t.store.now()
+	for i := len(t.layers) - 1; i &gt;= 0; i-- { // from top to bottom
+		if e, ok := t.layers[i][key]; ok {
+			if e.LiveAt(now) {
+				return e, true
+			}
+			return Entry{}, false
+		}
+	}
+	e, ok := t.store.read(key)
+	if len(t.layers) &gt; 0 {
+		if _, seen := t.readVersions[key]; !seen {
+			t.readVersions[key] = e.Version // 0 when missing
+		}
+	}
+	return e, ok
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p><code>main.cpp</code>, first part</p>
+<pre><code class="language-cpp">// In-memory key-value store in C++14: TTL (lazy check on read + expiry heap), nested transactions
+// (a stack of write layers with tombstones), optimistic commit, and a Memento snapshot.
+// Linux (real locks):      g++ -std=c++14 -Wall -Wextra -O2 -pthread -DHAVE_STD_MUTEX main.cpp -o kv
+// Windows (MinGW g++ 6.3): g++ -std=c++14 -Wall -Wextra -O2 main.cpp -o kv
+// MinGW.org g++ 6.3 has no std::shared_timed_mutex or std::thread. Without HAVE_STD_MUTEX, RwLock below
+// is a do-nothing lock with the same methods, so the SAME code builds both ways; the two thread
+// scenes (8 and 9) run only in the Linux build.
+#include &lt;atomic&gt;
+#include &lt;climits&gt;
+#include &lt;cstdint&gt;
+#include &lt;cstdio&gt;
+#include &lt;functional&gt;
+#include &lt;map&gt;
+#include &lt;queue&gt;
+#include &lt;random&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;unordered_map&gt;
+#include &lt;vector&gt;
+#ifdef HAVE_STD_MUTEX
+#include &lt;shared_mutex&gt;
+#include &lt;thread&gt;
+typedef std::shared_timed_mutex RwLock;           // C++14 read-write lock
+#else
+struct RwLock { void lock() {} void unlock() {} void lock_shared() {} void unlock_shared() {} };
+#endif
+using namespace std;
+
+// Small guards: lock in the constructor, unlock in the destructor (also when an exception leaves the block).
+struct ReadGuard  { RwLock&amp; m; explicit ReadGuard(RwLock&amp; m) : m(m) { m.lock_shared(); } ~ReadGuard() { m.unlock_shared(); } };
+struct WriteGuard { RwLock&amp; m; explicit WriteGuard(RwLock&amp; m) : m(m) { m.lock(); } ~WriteGuard() { m.unlock(); } };
+
+// What every caller sees. The store itself and a transaction session both implement it.
+struct KeyValueStore {
+    virtual ~KeyValueStore() {}
+    virtual bool get(const string&amp; key, string&amp; out) = 0;               // false when missing or expired
+    virtual void set(const string&amp; key, const string&amp; value) = 0;       // no TTL; also clears an old TTL
+    virtual void set(const string&amp; key, const string&amp; value, int64_t ttlMs) = 0;
+    virtual bool del(const string&amp; key) = 0;                            // true if the key was there
+    virtual bool expire(const string&amp; key, int64_t ttlMs) = 0;          // false if the key does not exist
+    virtual int64_t ttlMillis(const string&amp; key) = 0;                   // -2 no such key, -1 no TTL, else ms left
+};
+
+// Time comes from outside, so a test can move it forward by hand.
+struct Clock { virtual ~Clock() {} virtual int64_t millis() const = 0; };
+
+struct ManualClock : Clock {
+    atomic&lt;int64_t&gt; now;                          // atomic: safe to read and change from many threads
+    explicit ManualClock(int64_t start) : now(start) {}
+    int64_t millis() const override { return now.load(); }
+    void advance(int64_t ms) { now += ms; }
+};
+
+// Observer: told about keys removed because their TTL ran out.
+typedef function&lt;void(const string&amp; key, const string&amp; value)&gt; ExpiryListener;
+
+struct NoTransactionError : logic_error { NoTransactionError() : logic_error("no open transaction") {} };
+struct ConflictError : runtime_error { explicit ConflictError(const string&amp; k) : runtime_error("conflict on key " + k) {} };
+
+static const int64_t NEVER = INT64_MAX;
+
+// One stored value. tombstone = "deleted" inside a transaction layer.
+struct Entry {
+    string value;
+    int64_t expiresAt = NEVER;
+    int64_t version = 0;
+    bool tombstone = false;
+    bool liveAt(int64_t now) const { return !tombstone &amp;&amp; now &lt; expiresAt; }
+};
+
+// One heap item: "this key may expire at this time, if it is still at this version".
+struct ExpiryRef {
+    int64_t expiresAt; string key; int64_t version;
+    bool operator&gt;(const ExpiryRef&amp; o) const { return expiresAt &gt; o.expiresAt; }
+};
+
+// A key the sweep removed, kept so we can tell the listeners after unlocking.
+struct Expired { string key, value; };
+
+static void checkKey(const string&amp; key) {
+    if (key.empty()) throw invalid_argument("key must not be empty");
+}
+
+class Session;
+
+class InMemoryStore : public KeyValueStore {
+public:
+    // Memento: a saved copy of the data. The copy is private; only InMemoryStore (a friend) can read it.
+    class Snapshot {
+        friend class InMemoryStore;
+        unordered_map&lt;string, Entry&gt; copy_;
+    public:
+        size_t keyCount() const { return copy_.size(); }
+    };
+
+    explicit InMemoryStore(const Clock&amp; clock) : clock_(clock) {}
+
+    void addListener(ExpiryListener l) { WriteGuard g(rw_); listeners_.push_back(l); }
+
+    // ---------- reads: shared read lock; an expired key counts as missing (lazy expiry) ----------
+
+    bool get(const string&amp; key, string&amp; out) override {
+        Entry e;
+        if (!read(key, e)) return false;
+        out = e.value;
+        return true;
+    }
+
+    int64_t ttlMillis(const string&amp; key) override {
+        Entry e;
+        if (!read(key, e)) return -2;
+        return e.expiresAt == NEVER ? -1 : e.expiresAt - clock_.millis();
+    }
+
+    // Copies the live entry into out. Session uses it too.
+    bool read(const string&amp; key, Entry&amp; out) {
+        ReadGuard g(rw_);
+        auto it = data_.find(key);
+        if (it == data_.end() || !it-&gt;second.liveAt(clock_.millis())) return false;
+        out = it-&gt;second;
+        return true;
+    }
+
+    // Number of live keys. Removes every expired key first, so the count is exact.
+    size_t size() {
+        purgeExpired(INT_MAX);
+        ReadGuard g(rw_);
+        return data_.size();
+    }
+
+    // ---------- writes: exclusive write lock ----------
+
+    void set(const string&amp; key, const string&amp; value) override { setAt(key, value, NEVER); }
+
+    void set(const string&amp; key, const string&amp; value, int64_t ttlMs) override { setAt(key, value, expiryFor(ttlMs)); }
+
+    bool del(const string&amp; key) override {
+        bool found = false;
+        vector&lt;Expired&gt; gone;
+        {
+            WriteGuard g(rw_);
+            auto it = data_.find(key);
+            if (it != data_.end()) {
+                found = it-&gt;second.liveAt(clock_.millis());   // an expired leftover counts as "was not there"
+                data_.erase(it);
+            }
+            purgeLocked(PURGE_PER_WRITE, gone);
+        }
+        tellListeners(gone);
+        return found;
+    }
+
+    bool expire(const string&amp; key, int64_t ttlMs) override {
+        int64_t exp = expiryFor(ttlMs);
+        bool ok = false;
+        vector&lt;Expired&gt; gone;
+        {
+            WriteGuard g(rw_);
+            auto it = data_.find(key);
+            if (it != data_.end() &amp;&amp; it-&gt;second.liveAt(clock_.millis())) {
+                put(key, it-&gt;second.value, exp);
+                ok = true;
+            }
+            purgeLocked(PURGE_PER_WRITE, gone);
+        }
+        tellListeners(gone);
+        return ok;
+    }
+
+    // Active expiry: remove up to max keys whose time has come. Returns how many were removed.
+    int purgeExpired(int max) {
+        vector&lt;Expired&gt; gone;
+        {
+            WriteGuard g(rw_);
+            purgeLocked(max, gone);
+        }
+        tellListeners(gone);
+        return (int)gone.size();
+    }
+
+    // ---------- Memento ----------
+
+    Snapshot snapshot() {
+        ReadGuard g(rw_);
+        Snapshot s;
+        int64_t now = clock_.millis();
+        for (auto&amp; kv : data_)
+            if (kv.second.liveAt(now)) s.copy_[kv.first] = kv.second;
+        return s;
+    }
+
+    // Puts the snapshot's data back. Expiry times are absolute, so a key that expired meanwhile stays gone.
+    void restore(const Snapshot&amp; s) {
+        vector&lt;Expired&gt; gone;
+        {
+            WriteGuard g(rw_);
+            data_.clear();
+            expiries_ = decltype(expiries_)();
+            for (auto&amp; kv : s.copy_) put(kv.first, kv.second.value, kv.second.expiresAt);   // new versions
+            purgeLocked(PURGE_PER_WRITE, gone);
+        }
+        tellListeners(gone);
+    }
+
+    // ---------- commit of a whole transaction (called by Session) ----------
+
+    // Optimistic commit: first check that every key the transaction read still has the version it saw
+    // (0 = it was missing). If one changed, throw and write nothing. Else write all changes in one step.
+    void commit(const map&lt;string, int64_t&gt;&amp; readVersions, const map&lt;string, Entry&gt;&amp; writes) {
+        vector&lt;Expired&gt; gone;
+        {
+            WriteGuard g(rw_);
+            int64_t now = clock_.millis();
+            for (auto&amp; r : readVersions) {
+                auto it = data_.find(r.first);
+                int64_t cur = it != data_.end() &amp;&amp; it-&gt;second.liveAt(now) ? it-&gt;second.version : 0;
+                if (cur != r.second) throw ConflictError(r.first);   // the guard unlocks on the way out
+            }
+            for (auto&amp; w : writes) {
+                if (w.second.tombstone) data_.erase(w.first);         // tombstone = delete
+                else put(w.first, w.second.value, w.second.expiresAt);
+            }
+            purgeLocked(PURGE_PER_WRITE, gone);
+        }
+        tellListeners(gone);
+    }
+
+    int64_t now() const { return clock_.millis(); }
+
+    int64_t expiryFor(int64_t ttlMs) const {
+        if (ttlMs &lt;= 0) throw invalid_argument("ttl must be positive");
+        return clock_.millis() + ttlMs;
+    }
+
+    Session session();
+
+    // Test helper: every TTL key has a heap item at its version, and no tombstone is in the store.
+    void checkInvariants() {
+        ReadGuard g(rw_);
+        map&lt;string, bool&gt; inHeap;
+        auto copy = expiries_;
+        while (!copy.empty()) { inHeap[copy.top().key + "#" + to_string(copy.top().version)] = true; copy.pop(); }
+        for (auto&amp; kv : data_) {
+            if (kv.second.tombstone) throw logic_error("tombstone leaked into the store: " + kv.first);
+            if (kv.second.expiresAt != NEVER &amp;&amp; !inHeap.count(kv.first + "#" + to_string(kv.second.version)))
+                throw logic_error("TTL key without heap item: " + kv.first);
+        }
+    }
+
+private:
+    static const int PURGE_PER_WRITE = 16;        // each write also removes up to 16 expired keys
+
+    void setAt(const string&amp; key, const string&amp; value, int64_t exp) {
+        checkKey(key);
+        vector&lt;Expired&gt; gone;
+        {
+            WriteGuard g(rw_);
+            put(key, value, exp);
+            purgeLocked(PURGE_PER_WRITE, gone);
+        }
+        tellListeners(gone);                      // listeners run with no lock held
+    }
+
+    // ---------- helpers: the caller already holds the write lock ----------
+
+    void put(const string&amp; key, const string&amp; value, int64_t expiresAt) {
+        Entry e;
+        e.value = value;
+        e.expiresAt = expiresAt;
+        e.version = ++versionSeq_;
+        data_[key] = e;
+        if (expiresAt != NEVER) expiries_.push(ExpiryRef{expiresAt, key, e.version});
+    }
+
+    void purgeLocked(int max, vector&lt;Expired&gt;&amp; gone) {
+        int64_t now = clock_.millis();
+        while (max &gt; 0 &amp;&amp; !expiries_.empty() &amp;&amp; expiries_.top().expiresAt &lt;= now) {
+            max--;
+            ExpiryRef ref = expiries_.top();
+            expiries_.pop();
+            auto it = data_.find(ref.key);
+            if (it != data_.end() &amp;&amp; it-&gt;second.version == ref.version) {   // same write: really expired
+                gone.push_back(Expired{ref.key, it-&gt;second.value});
+                data_.erase(it);
+            }                                                               // else: old (stale) heap item, skip it
+        }
+    }
+
+    void tellListeners(const vector&lt;Expired&gt;&amp; gone) {
+        if (gone.empty()) return;
+        vector&lt;ExpiryListener&gt; copy;
+        { ReadGuard g(rw_); copy = listeners_; }
+        for (auto&amp; x : gone)
+            for (auto&amp; l : copy) l(x.key, x.value);
+    }
+
+    const Clock&amp; clock_;
+    RwLock rw_;
+    unordered_map&lt;string, Entry&gt; data_;
+    priority_queue&lt;ExpiryRef, vector&lt;ExpiryRef&gt;, greater&lt;ExpiryRef&gt;&gt; expiries_;   // min-heap: earliest on top
+    vector&lt;ExpiryListener&gt; listeners_;
+    int64_t versionSeq_ = 0;                      // changed only under the write lock
+};
+
+// One client's view of the store, with nested transactions.
+// No transaction open: every call goes straight to the store (autocommit).
+// Transaction open: writes go to the top layer; reads look down the layers, then at the store.
+class Session : public KeyValueStore {
+public:
+    explicit Session(InMemoryStore&amp; s) : store_(s) {}
+
+    void begin() { layers_.emplace_back(); }
+    size_t depth() const { return layers_.size(); }
+
+    // Inner commit: merge into the layer below. Outermost commit: send everything to the store.
+    void commit() {
+        if (layers_.empty()) throw NoTransactionError();
+        map&lt;string, Entry&gt; top = layers_.back();
+        layers_.pop_back();
+        if (!layers_.empty()) {
+            for (auto&amp; kv : top) layers_.back()[kv.first] = kv.second;
+            return;
+        }
+        map&lt;string, int64_t&gt; reads;
+        reads.swap(readVersions_);                // success or conflict: the transaction is over
+        store_.commit(reads, top);
+    }
+
+    // Throws away the innermost transaction only.
+    void rollback() {
+        if (layers_.empty()) throw NoTransactionError();
+        layers_.pop_back();
+        if (layers_.empty()) readVersions_.clear();
+    }
+
+    bool get(const string&amp; key, string&amp; out) override {
+        Entry e;
+        if (!visible(key, e)) return false;
+        out = e.value;
+        return true;
+    }
+
+    int64_t ttlMillis(const string&amp; key) override {
+        Entry e;
+        if (!visible(key, e)) return -2;
+        return e.expiresAt == NEVER ? -1 : e.expiresAt - store_.now();
+    }
+
+    void set(const string&amp; key, const string&amp; value) override {
+        if (layers_.empty()) { store_.set(key, value); return; }
+        checkKey(key);
+        Entry e;
+        e.value = value;
+        layers_.back()[key] = e;
+    }
+
+    void set(const string&amp; key, const string&amp; value, int64_t ttlMs) override {
+        if (layers_.empty()) { store_.set(key, value, ttlMs); return; }
+        checkKey(key);
+        Entry e;
+        e.value = value;
+        e.expiresAt = store_.expiryFor(ttlMs);
+        layers_.back()[key] = e;
+    }
+
+    bool del(const string&amp; key) override {
+        if (layers_.empty()) return store_.del(key);
+        Entry old;
+        bool existed = visible(key, old);
+        Entry t;
+        t.tombstone = true;                       // hides lower layers and the store
+        layers_.back()[key] = t;
+        return existed;
+    }
+
+    bool expire(const string&amp; key, int64_t ttlMs) override {
+        if (layers_.empty()) return store_.expire(key, ttlMs);
+        int64_t exp = store_.expiryFor(ttlMs);
+        Entry e;
+        if (!visible(key, e)) return false;
+        Entry n;
+        n.value = e.value;
+        n.expiresAt = exp;
+        layers_.back()[key] = n;
+        return true;
+    }
+
+private:
+    // Own writes first (innermost wins), then the store. Notes the version of what it read from the store.
+    bool visible(const string&amp; key, Entry&amp; out) {
+        int64_t now = store_.now();
+        for (auto it = layers_.rbegin(); it != layers_.rend(); ++it) {   // from top to bottom
+            auto f = it-&gt;find(key);
+            if (f != it-&gt;end()) {
+                if (!f-&gt;second.liveAt(now)) return false;
+                out = f-&gt;second;
+                return true;
+            }
+        }
+        Entry e;
+        bool ok = store_.read(key, e);
+        if (!layers_.empty() &amp;&amp; !readVersions_.count(key)) readVersions_[key] = ok ? e.version : 0;
+        if (ok) out = e;
+        return ok;
+    }
+
+    InMemoryStore&amp; store_;
+    vector&lt;map&lt;string, Entry&gt;&gt; layers_;           // back = innermost transaction
+    map&lt;string, int64_t&gt; readVersions_;           // first version seen per key, 0 = missing
+};
+
+Session InMemoryStore::session() { return Session(*this); }</code></pre>
+    </div>
+  </div>
+  

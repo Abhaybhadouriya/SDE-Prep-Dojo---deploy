@@ -1,0 +1,112 @@
+
+        <h2>Data model: what we store and where</h2>
+        <p><b>Small example first.</b> A school library keeps one copy of each book on a shelf (the posts), a card for each student listing the book numbers they want to read next (the feed), and a register of who is in which club (the follow graph). The student's card holds only book numbers, not whole books.</p>
+        <p>Start from the reads. The busy reads are:</p>
+        <ol>
+          <li>"the newest N post ids in <i>my</i> feed",</li>
+          <li>"the full post for these 20 ids",</li>
+          <li>"who follows user X" (needed for push),</li>
+          <li>"who does user Y follow" (needed to pull celebrities).</li>
+        </ol>
+        <p>None of these needs a <b>join</b> (a database step that combines rows from two tables) across machines. So we can use simple <b>key-value</b> stores (give a key, get a value back) and <b>wide-column</b> stores (rows grouped by a key, sorted inside the group, like Cassandra). Each store is keyed by the thing we look up. See <a href="{{BASE}}hld/hld-08">Choosing Storage</a> and <a href="{{BASE}}hld/hld-07">Data Modeling</a>.</p>
+
+        <figure class="diagram">
+          <svg viewBox="0 0 860 340" role="img" aria-label="Four stores: posts table keyed by post id, two follow tables, feed cache sorted sets in Redis, and media in blob storage">
+            <rect class="zone db" x="10" y="10" width="410" height="190"/>
+            <text class="zone-label" x="26" y="32">Kept forever (sharded)</text>
+            <rect class="box db" x="28" y="46" width="180" height="140"/>
+            <text class="label" x="118" y="68">posts</text>
+            <text class="label small" x="118" y="92">key: post_id</text>
+            <text class="label small" x="118" y="112">author_id, text,</text>
+            <text class="label small" x="118" y="132">media_keys,</text>
+            <text class="label small" x="118" y="152">created_at, deleted</text>
+            <rect class="box db" x="222" y="46" width="185" height="64"/>
+            <text class="label small" x="314" y="70">followers_of</text>
+            <text class="label small" x="314" y="92">key: person followed</text>
+            <rect class="box db" x="222" y="122" width="185" height="64"/>
+            <text class="label small" x="314" y="146">following_of</text>
+            <text class="label small" x="314" y="168">key: the follower</text>
+            <rect class="zone" x="440" y="10" width="410" height="190"/>
+            <text class="zone-label" x="456" y="32">In memory (can be rebuilt)</text>
+            <rect class="box cache" x="458" y="46" width="180" height="140"/>
+            <text class="label" x="548" y="68">feed:{user_id}</text>
+            <text class="label small" x="548" y="92">sorted set</text>
+            <text class="label small" x="548" y="112">member = post_id</text>
+            <text class="label small" x="548" y="132">score = time</text>
+            <text class="label small" x="548" y="152">newest 500 only</text>
+            <rect class="box cache" x="652" y="46" width="185" height="64"/>
+            <text class="label small" x="744" y="70">post:{id} cache</text>
+            <text class="label small" x="744" y="92">full posts</text>
+            <rect class="box cache" x="652" y="122" width="185" height="64"/>
+            <text class="label small" x="744" y="146">counters</text>
+            <text class="label small" x="744" y="168">likes, comments</text>
+            <rect class="box queue" x="28" y="236" width="380" height="80"/>
+            <text class="label" x="218" y="266">Blob storage + CDN</text>
+            <text class="label small" x="218" y="292">photos in 3-4 sizes, keyed by media_id</text>
+            <rect class="box plain" x="458" y="236" width="380" height="80"/>
+            <text class="label" x="648" y="266">users (SQL)</text>
+            <text class="label small" x="648" y="292">profile, settings, is_celebrity flag</text>
+          </svg>
+          <figcaption>Each store is keyed by the thing we look up; the feed cache holds only ids, and the post cache holds each full post once for every reader.</figcaption>
+        </figure>
+
+        <div class="tabs" data-tabs>
+          <div class="tab-panel" data-title="Cassandra / CQL">
+<pre><code class="language-sql">-- Posts: one row per post, looked up by id (hydration)
+CREATE TABLE posts (
+  post_id     bigint PRIMARY KEY,        -- Snowflake id: sorts by time
+  author_id   bigint,
+  body        text,
+  media_keys  list&lt;text&gt;,
+  created_at  timestamp,
+  deleted     boolean
+);
+
+-- One author's own posts, newest first (profile page and celebrity pull)
+CREATE TABLE posts_by_author (
+  author_id bigint,
+  post_id   bigint,
+  PRIMARY KEY ((author_id), post_id)
+) WITH CLUSTERING ORDER BY (post_id DESC);
+
+-- The follow graph, stored twice so both directions are one quick read
+CREATE TABLE followers_of (followee bigint, follower bigint, since timestamp,
+  PRIMARY KEY ((followee), follower));
+CREATE TABLE following_of (follower bigint, followee bigint, since timestamp,
+  PRIMARY KEY ((follower), followee));</code></pre>
+          </div>
+          <div class="tab-panel" data-title="Redis feed cache">
+<pre><code class="language-bash"># Push worker: add post 1859300 to Sara's feed, score = time it was created
+ZADD feed:sara 1763920251 1859300
+# keep only the newest 500 entries (drop the oldest)
+ZREMRANGEBYRANK feed:sara 0 -501
+# Feed service: first page, newest first, with scores (for the cursor). Redis 6.2+ form:
+ZRANGE feed:sara +inf -inf BYSCORE REV LIMIT 0 20 WITHSCORES
+# Next page: INCLUDE the cursor score (no "(" in front), ask for one extra item.
+# The service then skips items with score == 1763920000 and id &gt;= 18592999,
+# so posts made in the same second as the cursor item are not lost.
+ZRANGE feed:sara 1763920000 -inf BYSCORE REV LIMIT 0 21 WITHSCORES</code></pre>
+<div class="callout tip"><p><b>Two ways to handle ties (two posts in the same second).</b> (1) As above: include the cursor score and filter on <code>(score, post_id)</code> in the service. (2) Simpler: use the Snowflake <code>post_id</code> itself as the score, because it already sorts by time and is unique. Then an exclusive range such as <code>ZRANGE feed:sara (18592999 -inf BYSCORE REV LIMIT 0 20</code> works directly. Catch: Redis stores scores as a floating-point number that is exact only up to 2<sup>53</sup>, and full Snowflake ids are bigger, so option 2 needs ids shortened to 53 bits. <code>ZREVRANGEBYSCORE</code> still works but has been deprecated since Redis 6.2 in favour of <code>ZRANGE ... BYSCORE REV</code>.</p></div>
+          </div>
+        </div>
+        <ul>
+          <li><b>CQL</b> (Cassandra Query Language) looks like SQL. <code>PRIMARY KEY ((author_id), post_id)</code> means: <code>author_id</code> is the <b>partition key</b> (it decides which machine holds the rows), and <code>post_id</code> is the <b>clustering key</b> (it sorts rows inside that machine). So "one author's newest posts" is one quick read from one machine.</li>
+          <li>A Redis <b>sorted set</b> is a set of unique members, each with a number called a <b>score</b>, kept in score order. <code>ZADD</code> adds a member, <code>ZRANGE</code> reads a range, <code>ZREMRANGEBYRANK</code> removes by position.</li>
+        </ul>
+<pre class="terminal"><code>$ redis-cli ZADD feed:sara 1763920251 1859300 1763920102 1859277 1763919950 1859201
+(integer) 3
+$ redis-cli ZRANGE feed:sara +inf -inf BYSCORE REV LIMIT 0 2 WITHSCORES
+1) "1859300"
+2) "1763920251"
+3) "1859277"
+4) "1763920102"
+$ redis-cli ZCARD feed:sara
+(integer) 3</code></pre>
+        <p class="muted">Real output shape from <code>redis-cli</code>; try it with <code>docker run --rm -p 6379:6379 redis:7</code> (or Valkey, an open-source Redis fork). When two posts share a score, Redis orders them by member, so put the post id in the cursor as a tie-breaker.</p>
+        <ul>
+          <li><b>Why NoSQL for posts and the graph?</b> <b>NoSQL</b> means databases that are not classic SQL tables, built to spread over many machines. We have billions of rows, lookups by key, no joins, and we need to add machines easily. But Facebook keeps its graph in sharded MySQL behind a graph cache called <b>TAO</b>, so "sharded SQL + a big cache" is also a correct answer. Say why, not which brand.</li>
+          <li><b>Why store the graph twice?</b> Push asks "followers of X". Pull asks "who does Y follow". One table can be split across machines only one way. Writing two rows per follow is cheap; searching every machine for the other direction is not.</li>
+          <li><b>Why ids in the feed, not full posts?</b> If a post is edited or deleted, a full copy would need fixing in 200 (or 50 million) places. Store the id; fetch the post from one place.</li>
+          <li><b>Why Snowflake ids?</b> A <b>Snowflake id</b> is a 64-bit number whose first 41 bits are the time in milliseconds. So sorting by id is (almost) sorting by time, with no extra column. See <a href="{{BASE}}hld/d31">Unique ID Generator</a>.</li>
+        </ul>
+      

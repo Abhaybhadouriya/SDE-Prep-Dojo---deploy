@@ -1,0 +1,347 @@
+
+        <h2>Deep dives</h2>
+
+        <h3>1. Exactly one order and one charge per cycle</h3>
+        <p>Everyday example: you press the lift button five times. The lift still comes once. Pressing again is harmless. We want every step of a cycle to be like that button.</p>
+        <p>Things will repeat. The scheduler will run twice (during a deploy, or after a crash after the work but before the save). Workers will retry. The gateway will <b>time out</b> (not answer in time) after it has actually charged. The design must make every repeat harmless:</p>
+        <ul>
+          <li><b>The cycle row is the anchor.</b> <code>PRIMARY KEY (subscription_id, cycle_no)</code>. Creating cycle 5 twice fails on the second insert; the scheduler reads that as "already done".</li>
+          <li><b>Keys for other services are made from it.</b> Order service: <code>sub_881:5</code>. Payment: <code>sub_881:5:attempt</code>. If the worker crashes and retries, the Order service returns the same order and the gateway returns the same charge. Stripe, Razorpay and most gateways accept an idempotency key on create calls for exactly this reason.</li>
+          <li><b>A state machine with guarded steps.</b> A <b>state machine</b> is a fixed list of states and the allowed moves between them. Each move checks the current state: <code>UPDATE cycle SET state='CHARGING' WHERE ... AND state='ORDERED'</code>. If zero rows change, another worker owns this cycle, so stop.</li>
+          <li><b>"Unknown" is a real state.</b> If the charge call times out, the cycle stays <code>CHARGING</code>. A <b>reconciler</b> (a checker process) asks the gateway "what happened to key sub_881:5:1?" before any retry. Never retry a timed-out charge with a new key.</li>
+          <li><b>Outbox</b> for events (<code>cycle.ordered</code>, <code>cycle.paid</code>), so the database change and the message cannot disagree. See <a href="{{BASE}}hld/hld-10">Distributed Transactions &amp; Events</a>.</li>
+        </ul>
+        <div class="callout warn"><p>The classic double charge, step by step: (1) the worker calls the gateway; (2) the gateway charges the card; (3) the reply is lost on the network; (4) the worker retries with a fresh request and a new key; (5) the gateway sees a new request and charges again. Without a stable idempotency key the customer pays twice. Say this failure out loud; interviewers wait for it.</p></div>
+        <p>Here is the same idea as a tiny program. It does two jobs. First, it works out the due dates of a "charge on the 31st" monthly plan, where short months use their last day (2028 is a <b>leap year</b>, so February has 29 days). Second, it shows a cycle table that refuses a second copy of cycle 5, and how the order and charge keys are made from the cycle.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.*;
+
+// A monthly plan "charge on day 31". Short months use their last day.
+// The cycle table refuses a second row for the same (subscription, cycle).
+public class Cycles {
+    static boolean isLeap(int y) {
+        return (y % 4 == 0 &amp;&amp; y % 100 != 0) || y % 400 == 0;
+    }
+
+    static int daysIn(int y, int m) {
+        int[] days = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+        if (m == 2 &amp;&amp; isLeap(y)) return 29;
+        return days[m - 1];
+    }
+
+    // Due date of cycle n (1, 2, 3...) for a plan that starts in startYear/startMonth.
+    static String dueDate(int startYear, int startMonth, int anchorDay, int n) {
+        int months = (startMonth - 1) + (n - 1);   // months after January of startYear
+        int y = startYear + months / 12;
+        int m = months % 12 + 1;
+        int d = Math.min(anchorDay, daysIn(y, m)); // 31 -&gt; 30, 29 or 28 in short months
+        return String.format("%04d-%02d-%02d", y, m, d);
+    }
+
+    // Stands in for PRIMARY KEY (subscription_id, cycle_no) in the database.
+    static Set&lt;String&gt; cycleTable = new HashSet&lt;&gt;();
+
+    // Returns true only the first time this cycle is created.
+    static boolean createCycle(String sub, int cycleNo) {
+        return cycleTable.add(sub + ":" + cycleNo);
+    }
+
+    // The key we send to the payment gateway for one charge attempt.
+    static String chargeKey(String sub, int cycleNo, int attempt) {
+        return sub + ":" + cycleNo + ":" + attempt;
+    }
+
+    public static void main(String[] args) {
+        for (int n = 1; n &lt;= 5; n++) {
+            System.out.println("cycle " + n + " due " + dueDate(2028, 1, 31, n));
+        }
+        // The scheduler runs twice for cycle 5 (for example after a crash).
+        for (int run = 1; run &lt;= 2; run++) {
+            if (createCycle("sub_881", 5)) {
+                System.out.println("run " + run + ": new cycle 5, order key sub_881:5");
+            } else {
+                System.out.println("run " + run + ": cycle 5 already exists, do nothing");
+            }
+        }
+        System.out.println("charge key, attempt 2: " + chargeKey("sub_881", 5, 2));
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import "fmt"
+
+// A monthly plan "charge on day 31". Short months use their last day.
+// The cycle table refuses a second row for the same (subscription, cycle).
+
+func isLeap(y int) bool {
+	return (y%4 == 0 &amp;&amp; y%100 != 0) || y%400 == 0
+}
+
+func daysIn(y, m int) int {
+	days := []int{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+	if m == 2 &amp;&amp; isLeap(y) {
+		return 29
+	}
+	return days[m-1]
+}
+
+// DueDate gives the due date of cycle n (1, 2, 3...) for a plan that starts in startYear/startMonth.
+func DueDate(startYear, startMonth, anchorDay, n int) string {
+	months := (startMonth - 1) + (n - 1) // months after January of startYear
+	y := startYear + months/12
+	m := months%12 + 1
+	d := min(anchorDay, daysIn(y, m)) // 31 -&gt; 30, 29 or 28 in short months
+	return fmt.Sprintf("%04d-%02d-%02d", y, m, d)
+}
+
+// cycleTable stands in for PRIMARY KEY (subscription_id, cycle_no) in the database.
+var cycleTable = map[string]bool{}
+
+// CreateCycle returns true only the first time this cycle is created.
+func CreateCycle(sub string, cycleNo int) bool {
+	key := fmt.Sprintf("%s:%d", sub, cycleNo)
+	if cycleTable[key] {
+		return false
+	}
+	cycleTable[key] = true
+	return true
+}
+
+// ChargeKey is the key we send to the payment gateway for one charge attempt.
+func ChargeKey(sub string, cycleNo, attempt int) string {
+	return fmt.Sprintf("%s:%d:%d", sub, cycleNo, attempt)
+}
+
+func main() {
+	for n := 1; n &lt;= 5; n++ {
+		fmt.Printf("cycle %d due %s\n", n, DueDate(2028, 1, 31, n))
+	}
+	// The scheduler runs twice for cycle 5 (for example after a crash).
+	for run := 1; run &lt;= 2; run++ {
+		if CreateCycle("sub_881", 5) {
+			fmt.Printf("run %d: new cycle 5, order key sub_881:5\n", run)
+		} else {
+			fmt.Printf("run %d: cycle 5 already exists, do nothing\n", run)
+		}
+	}
+	fmt.Println("charge key, attempt 2: " + ChargeKey("sub_881", 5, 2))
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;algorithm&gt;
+#include &lt;cstdio&gt;
+#include &lt;iostream&gt;
+#include &lt;set&gt;
+#include &lt;string&gt;
+using namespace std;
+
+// A monthly plan "charge on day 31". Short months use their last day.
+// The cycle table refuses a second row for the same (subscription, cycle).
+
+bool isLeap(int y) {
+    return (y % 4 == 0 &amp;&amp; y % 100 != 0) || y % 400 == 0;
+}
+
+int daysIn(int y, int m) {
+    int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (m == 2 &amp;&amp; isLeap(y)) return 29;
+    return days[m - 1];
+}
+
+// Due date of cycle n (1, 2, 3...) for a plan that starts in startYear/startMonth.
+string dueDate(int startYear, int startMonth, int anchorDay, int n) {
+    int months = (startMonth - 1) + (n - 1);   // months after January of startYear
+    int y = startYear + months / 12;
+    int m = months % 12 + 1;
+    int d = min(anchorDay, daysIn(y, m));      // 31 -&gt; 30, 29 or 28 in short months
+    char buf[16];
+    snprintf(buf, sizeof buf, "%04d-%02d-%02d", y, m, d);
+    return buf;
+}
+
+// Stands in for PRIMARY KEY (subscription_id, cycle_no) in the database.
+set&lt;string&gt; cycleTable;
+
+// Returns true only the first time this cycle is created.
+bool createCycle(const string&amp; sub, int cycleNo) {
+    return cycleTable.insert(sub + ":" + to_string(cycleNo)).second;
+}
+
+// The key we send to the payment gateway for one charge attempt.
+string chargeKey(const string&amp; sub, int cycleNo, int attempt) {
+    return sub + ":" + to_string(cycleNo) + ":" + to_string(attempt);
+}
+
+int main() {
+    for (int n = 1; n &lt;= 5; n++) {
+        cout &lt;&lt; "cycle " &lt;&lt; n &lt;&lt; " due " &lt;&lt; dueDate(2028, 1, 31, n) &lt;&lt; "\n";
+    }
+    // The scheduler runs twice for cycle 5 (for example after a crash).
+    for (int run = 1; run &lt;= 2; run++) {
+        if (createCycle("sub_881", 5)) {
+            cout &lt;&lt; "run " &lt;&lt; run &lt;&lt; ": new cycle 5, order key sub_881:5\n";
+        } else {
+            cout &lt;&lt; "run " &lt;&lt; run &lt;&lt; ": cycle 5 already exists, do nothing\n";
+        }
+    }
+    cout &lt;&lt; "charge key, attempt 2: " &lt;&lt; chargeKey("sub_881", 5, 2) &lt;&lt; "\n";
+    return 0;
+}</code></pre>
+  </div>
+</div>
+        <p>Output (identical for Java, Go and C++):</p>
+        <pre><code class="language-text">cycle 1 due 2028-01-31
+cycle 2 due 2028-02-29
+cycle 3 due 2028-03-31
+cycle 4 due 2028-04-30
+cycle 5 due 2028-05-31
+run 1: new cycle 5, order key sub_881:5
+run 2: cycle 5 already exists, do nothing
+charge key, attempt 2: sub_881:5:2</code></pre>
+        <p>What the important lines do:</p>
+        <ul>
+          <li><code>months = (startMonth - 1) + (n - 1)</code> counts months from January of the start year, so cycle 13 rolls into the next year by <code>/ 12</code> and <code>% 12</code>.</li>
+          <li><code>min(anchorDay, daysIn(y, m))</code> turns "the 31st" into the 30th, 29th or 28th in short months.</li>
+          <li>The set (Java <code>HashSet</code>, Go <code>map</code>, C++ <code>set</code>) plays the database's primary key: adding <code>sub_881:5</code> a second time returns false.</li>
+          <li>The keys are built from the subscription, cycle and attempt numbers, never from a random value, so a retry always sends the same key.</li>
+        </ul>
+
+        <h3>2. The scheduler: finding due subscriptions</h3>
+        <p>Everyday example: a doctor's receptionist does not phone every patient every day. She opens the appointment book at today's page. The scheduler needs a "today's page" too.</p>
+        <p>Three designs, from simple to scalable. Pick one based on volume and say why. The Amazon candidate noted that job-scheduler designs are the closest reference; see <a href="{{BASE}}hld/d25">Job Scheduler</a>.</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 260" role="img" aria-label="Three scheduler options: A indexed poll, B time-bucketed table, C delayed queue">
+            <rect class="zone" x="10" y="20" width="250" height="220"/>
+            <text class="label" x="135" y="44">A. Indexed poll</text>
+            <rect class="box db" x="35" y="60" width="200" height="50"/>
+            <text class="label small" x="135" y="90">next_cycle_at &lt;= now()</text>
+            <rect class="box k8s" x="35" y="150" width="200" height="50"/>
+            <text class="label small" x="135" y="180">N pollers, SKIP LOCKED</text>
+            <path class="arrow both" d="M135 110 L135 146"/>
+            <text class="label small" x="135" y="225">simple; fine for millions</text>
+            <rect class="zone" x="275" y="20" width="250" height="220"/>
+            <text class="label" x="400" y="44">B. Time buckets</text>
+            <rect class="box db" x="295" y="60" width="65" height="50"/>
+            <text class="label small" x="327" y="90">20:00</text>
+            <rect class="box kafka" x="367" y="60" width="65" height="50"/>
+            <text class="label small" x="399" y="90">20:05</text>
+            <rect class="box db" x="439" y="60" width="65" height="50"/>
+            <text class="label small" x="471" y="90">20:10</text>
+            <rect class="box k8s" x="300" y="150" width="200" height="50"/>
+            <text class="label small" x="400" y="180">one worker per bucket slice</text>
+            <path class="arrow" d="M399 110 L399 146"/>
+            <text class="label small" x="400" y="225">key (bucket, shard, sub_id)</text>
+            <rect class="zone" x="540" y="20" width="250" height="220"/>
+            <text class="label" x="665" y="44">C. Delayed queue</text>
+            <rect class="box queue" x="565" y="60" width="200" height="50"/>
+            <text class="label small" x="665" y="90">message shows up at due time</text>
+            <rect class="box k8s" x="565" y="150" width="200" height="50"/>
+            <text class="label small" x="665" y="180">workers</text>
+            <path class="arrow" d="M665 110 L665 146"/>
+            <text class="label small" x="665" y="225">DB row still decides</text>
+          </svg>
+          <figcaption>Three ways to wake up on time, and in all three the database row, not the trigger, decides whether a cycle runs.</figcaption>
+        </figure>
+        <ul>
+          <li><b>A. Indexed poll.</b> A partial index on <code>next_cycle_at</code> for active subscriptions. <b>Pollers</b> (programs that ask again and again "anything due?") run <code>SELECT ... WHERE next_cycle_at &lt;= now() ORDER BY next_cycle_at LIMIT 500 FOR UPDATE SKIP LOCKED</code>, do the work, and commit. Two pollers never pick the same row. Good up to millions of subscriptions; most teams should start here.</li>
+          <li><b>B. Time-bucketed table.</b> A table <code>due(bucket_start, shard, subscription_id)</code> with 5-minute buckets and, say, 64 shards (slices). A worker owns one <code>(bucket, shard)</code> pair through a <b><a href="{{BASE}}interview/glossary#lease">lease</a></b> (a lock that expires on its own if the worker dies) and reads exactly that slice. It is like a timer wheel: only the slot that is due gets looked at. It spreads the Monday spike and avoids one busy index. When a subscription is moved to a new time, rewrite its entry.</li>
+          <li><b>C. Delayed queue.</b> Put a message on a queue that becomes visible only at the due time. Examples: <b>SQS</b> (Amazon's queue service; its delay is at most 15 minutes, so chain messages or combine with polling), a RabbitMQ delayed exchange, or a <b>Redis sorted set</b> (an in-memory list kept sorted by a score, here the due time). It is fast, but queues can lose or repeat messages. So the worker must check the database row before acting, and a nightly <b>sweeper</b> job catches anything missed.</li>
+          <li><b>Look-ahead.</b> The scheduler does not act at the delivery time. It acts at the <b>action time</b>: the order cut-off for goods (for example 20:00 the day before) and the pre-debit time for Indian charges (26 hours before, following Stripe's documented wait). Store <code>next_cycle_at</code> as that action time.</li>
+          <li><b>Catch-up.</b> If the scheduler was down for an hour, it processes everything with <code>next_cycle_at</code> in the past, oldest first. For goods, it skips cycles whose delivery date has already passed (and tells the customer), instead of delivering Monday's milk on Wednesday.</li>
+        </ul>
+
+        <h3>3. Mandates, card-on-file and the callback flow</h3>
+        <p>Everyday example: you sign a form at your bank once so your electricity bill is paid every month. After that, the bank pays without asking you each time, but it still sends you an SMS first.</p>
+        <p>Recurring payments need standing permission. That permission is created with the customer present, then used without them. In India the rules are specific (summarised in <a href="https://docs.stripe.com/india-recurring-payments" target="_blank" rel="noopener">Stripe's India recurring payments guide</a>):</p>
+        <ul>
+          <li>Register the e-mandate once with AFA (3-D Secure for cards, UPI PIN for UPI).</li>
+          <li>Alert the customer at least 24 hours before each charge, with a way to opt out.</li>
+          <li>Ask for AFA again for any automatic charge above Rs 15,000.</li>
+        </ul>
+        <ol class="steps">
+          <li><strong>Create the request</strong> The Subscription service asks the payment service to set up a mandate with a maximum amount (for example Rs 5,000), a frequency (weekly, or "as presented") and an end date (one year).</li>
+          <li><strong>Redirect</strong> The app opens the gateway's page. The customer types card or UPI details there, never on our servers. We store only the gateway's token and mandate reference. This keeps us out of most of <b>PCI DSS</b> scope (the card industry's strict security rules for anyone who stores card numbers).</li>
+          <li><strong>Bank 2FA</strong> OTP, 3-D Secure, or UPI PIN at the bank or the UPI app.</li>
+          <li><strong>Callback</strong> The browser comes back to our <code>return_url</code> (we show "processing"). Separately, the gateway sends a signed webhook. Trust the webhook (check the signature; ignore repeats by event id), not the browser redirect, which the user can close or fake.</li>
+          <li><strong>First charge</strong> Often taken during setup, while the customer is there (<b>on-session</b>). So cycle 1 is paid with 2FA, and later cycles happen without the customer (<b>off-session</b>).</li>
+          <li><strong>Each cycle</strong> Send the pre-debit notice with the exact amount, wait the required time, then charge. If the amount is above the mandate's maximum or Rs 15,000, the customer must approve that one charge. Model it as a cycle state <code>AWAITING_CUSTOMER_AUTH</code>.</li>
+          <li><strong>Mandate lifecycle</strong> Customers can cancel a mandate from their bank or UPI app. The gateway tells us by webhook. We move the subscription to <code>PAST_DUE</code> and ask for a new payment method before the next cycle.</li>
+        </ol>
+        <div class="callout note"><p>Outside India the flow is lighter. Card networks allow <b>merchant-initiated transactions</b> (charges the shop starts, without the customer) on a saved card after one authenticated payment. But the shape is the same: authorise once with the customer present, charge later with a stable idempotency key, and react to webhooks.</p></div>
+
+        <h3>4. Failed payments: retries and dunning</h3>
+        <p>Everyday example: a gym's monthly fee fails. The gym does not lock you out the same day. It tries again in a few days, sends you a reminder, and only after a couple of weeks freezes your card.</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 250" role="img" aria-label="Subscription states ACTIVE, PAST_DUE, SUSPENDED, CANCELLED and COMPLETED, with a retry loop on PAST_DUE">
+            <rect class="box db" x="20" y="100" width="130" height="56"/>
+            <text class="label" x="85" y="133">ACTIVE</text>
+            <rect class="box kafka" x="250" y="100" width="150" height="56"/>
+            <text class="label" x="325" y="133">PAST_DUE</text>
+            <rect class="box queue" x="500" y="30" width="140" height="56"/>
+            <text class="label" x="570" y="63">SUSPENDED</text>
+            <rect class="box svc" x="500" y="170" width="140" height="56"/>
+            <text class="label" x="570" y="203">CANCELLED</text>
+            <rect class="box cache" x="660" y="100" width="130" height="56"/>
+            <text class="label" x="725" y="133">COMPLETED</text>
+            <path class="arrow" d="M150 120 L246 120"/>
+            <text class="label small" x="198" y="110">charge fails</text>
+            <path class="arrow" d="M250 142 L154 142"/>
+            <text class="label small" x="198" y="166">retry works</text>
+            <path class="arrow dashed" d="M300 100 C 280 40 370 40 350 100"/>
+            <text class="label small" x="325" y="30">retry 1..N (soft declines)</text>
+            <path class="arrow" d="M400 115 L496 65"/>
+            <text class="label small" x="440" y="78">retries used up</text>
+            <path class="arrow" d="M400 145 L496 195"/>
+            <text class="label small" x="430" y="185">hard decline, no new card</text>
+            <path class="arrow dashed" d="M85 156 C 120 245 640 250 725 156"/>
+            <text class="label small" x="400" y="242">last cycle done (max cycles reached)</text>
+          </svg>
+          <figcaption>A failed charge moves a subscription to PAST_DUE, and what happens after the last retry is the merchant's choice.</figcaption>
+        </figure>
+        <ul>
+          <li><b>Soft vs hard declines.</b> A <b>decline</b> is the bank saying no. A <b>soft decline</b> may work later: not enough money, or the bank was briefly unreachable. Retry later. A <b>hard decline</b> will never work: lost or stolen card, permission revoked. Do not retry with the same method; ask for a new one. Stripe lists the hard decline codes it never retries automatically.</li>
+          <li><b>Schedule.</b> Spread retries over days (for example day 1, 3, 5, 7), at times more likely to work (after common salary dates, early morning local time). Stripe's default Smart Retries policy is up to 8 retries within 2 weeks; a custom schedule is up to three retries on chosen days. Note that Stripe does not auto-retry India-issued card payments, because every charge needs its own pre-debit notice. There, a retry is a new, notified attempt.</li>
+          <li><b>Tell the customer.</b> Email and push on each failure, with a link to update the payment method. A "card expiring" reminder a week before expiry prevents many failures.</li>
+          <li><b>Goods are different.</b> For milk, choose a policy: deliver on credit and retry (for good customers), or hold the order until paid (charge before the cut-off). Many grocery subscriptions charge when the order is created; if the charge fails, the order is not sent to the warehouse.</li>
+          <li><b>Every retry is a new <code>payment_attempt</code> row</b> with its own key <code>sub:cycle:attempt</code>. The cycle remembers how many attempts were made.</li>
+        </ul>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>A friend owes you money. If he says "my wallet is at home", you ask again tomorrow: that is a soft decline. If he says "I have closed that bank account", asking again with the same account is pointless; you ask him for another way to pay: that is a hard decline. And you remind him a few times before you give up: that is dunning.</p>
+        </div>
+
+        <h3>5. Pause, skip, cancel, change: races with the scheduler</h3>
+        <p>Everyday example: you tell the milkman "skip tomorrow" just as he is loading his crate. Did he hear you in time? A shop solves it with a rule: "tell us before 8 pm".</p>
+        <p>A customer taps "skip next Monday" at 19:59:58. The scheduler claims the subscription at 20:00:00. Who wins?</p>
+        <ul>
+          <li><b>Cut-off rule</b> (from the requirements): changes at or after the cut-off apply from the next cycle. The app shows it ("changes now apply from 14 December").</li>
+          <li><b>One change at a time per subscription.</b> Both the API and the scheduler update the subscription row with <code>WHERE version = ?</code> (or take a <b>row lock</b>, which makes others wait for that one row). One commits first; the other reads again and acts on the new state.</li>
+          <li><b>Skip</b> writes a <code>schedule_change</code> row for that cycle date; the cycle worker marks the cycle <code>SKIPPED</code> instead of ordering. <b>Pause</b> sets the status to <code>PAUSED</code> with a resume date; the scheduler skips paused subscriptions and resumes them automatically. Paused weeks do not count towards <code>max_cycles</code> (decide this and say it).</li>
+          <li><b>Cancel</b>: immediately (refund the current period or not, by policy) or at the end of the period (<code>cancel_at_period_end</code>). Never delete the row: keep the history for invoices, support and reports. Also cancel the mandate at the gateway if no other subscription uses it.</li>
+          <li><b>Plan change</b>: upgrade now with <b>proration</b> (charge only the difference for the rest of the period), or from the next cycle. Downgrades usually start from the next cycle. Proration is a nice SDE-2 detail; mention it, do not build it.</li>
+          <li><b>Out of stock</b> when the order is created: use a substitute (if the customer allowed it), send part of the order, or skip the cycle and do not charge. The cycle stores what happened.</li>
+        </ul>
+
+        <h3>6. Reuse vs build (the PhonePe question)</h3>
+        <p>Everyday example: to start a tiffin subscription, a restaurant does not build a new kitchen. It uses the same kitchen and delivery boys, and only adds a register of who gets lunch on which days.</p>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Capability</th><th>Reuse or build</th><th>Contract (what we call)</th></tr></thead>
+            <tbody>
+              <tr><td>Catalogue, pricing</td><td>Reuse</td><td>Read the product and its current price; the plan points to a product</td></tr>
+              <tr><td>Cart / checkout screens</td><td>Reuse (for the first payment)</td><td>"Subscribe" is a checkout option with a schedule</td></tr>
+              <tr><td>Order management</td><td>Reuse</td><td><code>POST /orders</code> with <code>source=SUBSCRIPTION</code> and an <code>idempotencyKey</code></td></tr>
+              <tr><td>Inventory, warehouse, delivery slots</td><td>Reuse</td><td>Orders hold stock and a slot as usual; subscriptions add a demand forecast</td></tr>
+              <tr><td>Payments (gateway, tokens)</td><td>Reuse, extend for mandates</td><td>Create mandate, charge mandate, webhooks</td></tr>
+              <tr><td>Notifications</td><td>Reuse</td><td>Message templates for pre-debit notice, failure, receipt</td></tr>
+              <tr><td>Subscription service (plans, subscriptions, cycles, changes)</td><td><b>Build</b></td><td>The APIs above</td></tr>
+              <tr><td>Scheduler and cycle workers</td><td><b>Build</b> (or reuse a company job scheduler)</td><td>Claims due subscriptions, sends <code>cycle.due</code></td></tr>
+              <tr><td>Dunning and reconciliation</td><td><b>Build</b> (or use the gateway's billing product)</td><td>Retry schedule, daily match with the gateway's reports</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p><b><a href="{{BASE}}interview/glossary#reconciliation-loop">Reconciliation</a></b> deserves one sentence: every day, compare our <code>payment_attempt</code> rows with the gateway's <b>settlement report</b> (its list of money actually moved). Mismatches (charged but marked failed, or the reverse) go to a fix-up queue. Payments engineers at Razorpay and PhonePe will look for this.</p>
+      

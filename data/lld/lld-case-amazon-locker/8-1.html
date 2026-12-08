@@ -1,0 +1,1059 @@
+<h3 id="code-part-2">Part 2: the service and the demo</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p><b>LockerService.java</b></p>
+<pre><code class="language-java">import java.util.*;
+import java.util.concurrent.*;
+
+/** Facade: the only class couriers, customers, the expiry job and admins talk to. */
+final class LockerService {
+    private final Map&lt;String, LockerStation&gt; stations = new ConcurrentHashMap&lt;&gt;();
+    private final List&lt;LockerListener&gt; listeners = new CopyOnWriteArrayList&lt;&gt;();
+    private final SlotAllocationStrategy strategy;
+    private final CodeGenerator codes;
+    private final Clock clock;
+    private final long holdMs;
+
+    LockerService(SlotAllocationStrategy strategy, CodeGenerator codes, Clock clock, long holdMs) {
+        this.strategy = strategy; this.codes = codes; this.clock = clock; this.holdMs = holdMs;
+    }
+
+    void addListener(LockerListener l) { listeners.add(l); }
+
+    void addStation(String stationId, int small, int medium, int large) {
+        addStation(stationId, small, medium, large, LockerStation.MAX_BAD_ATTEMPTS);
+    }
+
+    /** maxBadAttempts = 0 disables the keypad lockout. */
+    void addStation(String stationId, int small, int medium, int large, int maxBadAttempts) {
+        EnumMap&lt;Size, Integer&gt; counts = new EnumMap&lt;&gt;(Size.class);
+        counts.put(Size.SMALL, small); counts.put(Size.MEDIUM, medium); counts.put(Size.LARGE, large);
+        if (stations.putIfAbsent(stationId, new LockerStation(stationId, counts, maxBadAttempts)) != null)
+            throw new IllegalArgumentException("station exists: " + stationId);
+    }
+
+    /** Courier flow. Returns the door that opened; the pickup code is sent to the customer by a listener. */
+    DepositReceipt deposit(String stationId, Parcel parcel) {
+        LockerStation st = station(stationId);
+        Delivery d = st.deposit(parcel, strategy, codes, clock.now(), holdMs);
+        for (LockerListener l : listeners) l.onDeposited(stationId, d);          // outside the lock
+        return new DepositReceipt(stationId, d.slot.id, d.slot.size, parcel.id, d.expiresAt);
+    }
+
+    /** Customer flow: type the code on the station keypad. */
+    PickupResult pickup(String stationId, String code) {
+        LockerStation st = station(stationId);
+        Delivery d = st.pickup(code, clock.now());
+        for (LockerListener l : listeners) l.onPickedUp(stationId, d);
+        return new PickupResult(d.slot.id, d.parcel);
+    }
+
+    /** Called by a periodic job (see the task-scheduler case). Returns how many deliveries expired. */
+    int expireOverdue() {
+        long now = clock.now();
+        int n = 0;
+        for (LockerStation st : stations.values()) {
+            List&lt;Delivery&gt; expired = st.expireDue(now);
+            for (Delivery d : expired) for (LockerListener l : listeners) l.onExpired(st.id, d);
+            n += expired.size();
+        }
+        return n;
+    }
+
+    /** Courier return run: take every expired parcel out of this station. */
+    List&lt;Parcel&gt; collectExpired(String stationId) {
+        List&lt;Parcel&gt; out = new ArrayList&lt;&gt;();
+        for (Delivery d : station(stationId).collectExpired()) out.add(d.parcel);
+        return out;
+    }
+
+    void setOutOfService(String stationId, String slotId, boolean broken) { station(stationId).setOutOfService(slotId, broken); }
+
+    EnumMap&lt;Size, Integer&gt; availability(String stationId) { return station(stationId).availability(); }
+
+    Optional&lt;DeliveryState&gt; stateOf(String stationId, String parcelId) { return station(stationId).stateOf(parcelId); }   // Optional = "a value or nothing"
+
+    int occupied(String stationId) { return station(stationId).occupied(); }
+
+    private LockerStation station(String id) {
+        LockerStation st = stations.get(id);
+        if (st == null) throw new LockerException(LockerException.Reason.UNKNOWN_STATION, id);
+        return st;
+    }
+}</code></pre>
+      <p><b>Main.java</b></p>
+<pre><code class="language-java">import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+
+/** Demo driver with simple checks. Run: javac -d out *.java &amp;&amp; java -cp out Main */
+public class Main {
+    static int checks = 0;
+
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError("FAILED: " + what);
+        checks++;
+    }
+
+    static LockerException.Reason failure(Runnable r) {
+        try { r.run(); } catch (LockerException e) { return e.reason; }
+        return null;
+    }
+
+    static final class FakeClock implements Clock {
+        final AtomicLong t = new AtomicLong();
+        public long now() { return t.get(); }
+        void advance(long ms) { t.addAndGet(ms); }
+    }
+
+    /** Plays the SMS service: remembers the code each customer was sent. */
+    static final class Inbox implements LockerListener {
+        final Map&lt;String, String&gt; codeFor = new ConcurrentHashMap&lt;&gt;();
+        final List&lt;String&gt; log = Collections.synchronizedList(new ArrayList&lt;&gt;());
+        public void onDeposited(String st, Delivery d) { codeFor.put(d.parcel.id, d.code); }
+        public void onPickedUp(String st, Delivery d) { log.add("picked " + d.parcel.id); }
+        public void onExpired(String st, Delivery d) { log.add("expired " + d.parcel.id); }
+    }
+
+    static final long DAY = 24L * 3600 * 1000;
+
+    public static void main(String[] args) throws Exception {
+        FakeClock clock = new FakeClock();
+        Inbox inbox = new Inbox();
+        LockerService svc = new LockerService(new BestFitStrategy(), new RandomCodeGenerator(new Random(42), 6), clock, 3 * DAY);
+        svc.addListener(inbox);
+        svc.addStation("BLR-01", 2, 2, 1);
+
+        System.out.println("== 1. best-fit allocation (2 small, 2 medium, 1 large) ==");
+        String[][] arrivals = {{"p1", "SMALL"}, {"p2", "SMALL"}, {"p3", "SMALL"}, {"p4", "MEDIUM"}, {"p5", "MEDIUM"}};
+        List&lt;String&gt; got = new ArrayList&lt;&gt;();
+        for (String[] a : arrivals) {
+            DepositReceipt r = svc.deposit("BLR-01", new Parcel(a[0], "c-" + a[0], Size.valueOf(a[1])));
+            got.add(r.slotId);
+            System.out.printf("  %s %-6s -&gt; slot %s%n", a[0], a[1], r.slotId);
+        }
+        check(got.equals(Arrays.asList("S01", "S02", "M01", "M02", "L01")), "upgrade only when the exact size is full");
+        LockerException.Reason r6 = failure(() -&gt; svc.deposit("BLR-01", new Parcel("p6", "c6", Size.SMALL)));   // () -&gt; ... is a lambda: a small unnamed function
+        System.out.println("  p6 SMALL  -&gt; " + r6);
+        check(r6 == LockerException.Reason.NO_SLOT, "full station rejects");
+        check(failure(() -&gt; svc.deposit("BLR-01", new Parcel("p1", "c1", Size.SMALL))) == LockerException.Reason.DUPLICATE_PARCEL, "duplicate parcel");
+
+        System.out.println("== 2. pickup with a one-time code ==");
+        String code1 = inbox.codeFor.get("p1");
+        check(code1 != null &amp;&amp; code1.length() == 6, "customer got a 6-digit code");
+        String wrong = code1.equals("000000") ? "111111" : "000000";
+        System.out.println("  wrong code -&gt; " + failure(() -&gt; svc.pickup("BLR-01", wrong)));
+        PickupResult pr = svc.pickup("BLR-01", code1);
+        System.out.println("  right code -&gt; door " + pr.slotId + " opens, parcel " + pr.parcel.id);
+        check(pr.slotId.equals("S01") &amp;&amp; pr.parcel.id.equals("p1"), "right door");
+        LockerException.Reason again = failure(() -&gt; svc.pickup("BLR-01", code1));
+        System.out.println("  same code again -&gt; " + again);
+        check(again == LockerException.Reason.INVALID_CODE, "code is single use");
+        DepositReceipt p6 = svc.deposit("BLR-01", new Parcel("p6", "c6", Size.SMALL));
+        System.out.println("  freed S01 is reused: p6 -&gt; " + p6.slotId);
+        check(p6.slotId.equals("S01"), "freed slot reused");
+
+        System.out.println("== 3. keypad lockout after 5 wrong codes ==");
+        for (int i = 0; i &lt; 5; i++) failure(() -&gt; svc.pickup("BLR-01", "999999".equals(inbox.codeFor.get("p2")) ? "888888" : "999999"));
+        String code2 = inbox.codeFor.get("p2");
+        LockerException.Reason locked = failure(() -&gt; svc.pickup("BLR-01", code2));
+        System.out.println("  6th try, even with the right code -&gt; " + locked);
+        check(locked == LockerException.Reason.KEYPAD_LOCKED, "keypad locked");
+        clock.advance(LockerStation.KEYPAD_LOCK_MS);
+        System.out.println("  60 s later -&gt; door " + svc.pickup("BLR-01", code2).slotId);
+
+        System.out.println("== 4. expiry after 3 days, courier collects ==");
+        clock.advance(3 * DAY);
+        int expired = svc.expireOverdue();
+        System.out.println("  expireOverdue() -&gt; " + expired + " deliveries expired");
+        check(expired == 4, "p3 p4 p5 p6 expired");
+        String code3 = inbox.codeFor.get("p3");
+        LockerException.Reason late = failure(() -&gt; svc.pickup("BLR-01", code3));
+        System.out.println("  customer tries p3 -&gt; " + late);
+        check(late == LockerException.Reason.CODE_EXPIRED, "expired code refused");
+        check(svc.availability("BLR-01").get(Size.MEDIUM) == 0, "expired parcels still hold their slots");
+        List&lt;Parcel&gt; back = svc.collectExpired("BLR-01");
+        System.out.println("  courier collects " + back + " ; free now " + svc.availability("BLR-01"));
+        check(back.size() == 4 &amp;&amp; svc.occupied("BLR-01") == 0, "all slots free after collection");
+        check(svc.stateOf("BLR-01", "p3").equals(Optional.empty()), "returned delivery is gone from the station");
+
+        System.out.println("== 5. swapping the strategy ==");
+        EnumMap&lt;Size, Integer&gt; keep = new EnumMap&lt;&gt;(Size.class);
+        keep.put(Size.LARGE, 1);
+        LockerService reserving = new LockerService(new ReservingBestFitStrategy(keep), new RandomCodeGenerator(new Random(7), 6), clock, DAY);
+        reserving.addStation("HYD-02", 1, 0, 2);
+        List&lt;String&gt; res = new ArrayList&lt;&gt;();
+        for (int i = 1; i &lt;= 3; i++) {
+            try { res.add(reserving.deposit("HYD-02", new Parcel("s" + i, "c", Size.SMALL)).slotId); }
+            catch (LockerException e) { res.add(e.reason.name()); }
+        }
+        DepositReceipt big = reserving.deposit("HYD-02", new Parcel("big", "c", Size.LARGE));
+        System.out.println("  reserve 1 large: smalls -&gt; " + res + " ; LARGE -&gt; " + big.slotId);
+        check(res.equals(Arrays.asList("S01", "L01", "NO_SLOT")) &amp;&amp; big.slotId.equals("L02"), "last large slot kept for a large parcel");
+        LockerService exact = new LockerService(new ExactFitStrategy(), new RandomCodeGenerator(new Random(1), 6), clock, DAY);
+        exact.addStation("X", 0, 0, 3);
+        LockerException.Reason ex = failure(() -&gt; exact.deposit("X", new Parcel("e1", "c", Size.SMALL)));
+        System.out.println("  exact fit, small parcel, only large slots -&gt; " + ex);
+        check(ex == LockerException.Reason.NO_SLOT, "exact fit never upgrades");
+
+        System.out.println("== 6. maintenance and sizing ==");
+        svc.setOutOfService("BLR-01", "L01", true);
+        System.out.println("  L01 out of service; free " + svc.availability("BLR-01"));
+        check(svc.availability("BLR-01").get(Size.LARGE) == 0, "broken slot is not offered");
+        DepositReceipt m = svc.deposit("BLR-01", new Parcel("m1", "c", Size.MEDIUM));
+        check(failure(() -&gt; svc.setOutOfService("BLR-01", m.slotId, true)) == LockerException.Reason.SLOT_BUSY, "cannot break an occupied slot");
+        svc.setOutOfService("BLR-01", "L01", false);
+        check(svc.availability("BLR-01").get(Size.LARGE) == 1, "repaired slot is back");
+        System.out.println("  box 25x20x10 -&gt; " + Size.forBox(25, 20, 10) + ", 60x40x40 -&gt; " + Size.forBox(60, 40, 40)
+                + ", 90x10x10 -&gt; " + failure(() -&gt; Size.forBox(90, 10, 10)));
+        check(Size.forBox(25, 20, 10) == Size.SMALL &amp;&amp; Size.forBox(60, 40, 40) == Size.LARGE, "size by longest side");
+        check(failure(() -&gt; svc.deposit("NOPE", new Parcel("z", "c", Size.SMALL))) == LockerException.Reason.UNKNOWN_STATION, "unknown station");
+
+        System.out.println("== 7. stress: 8 couriers x 100 parcels into 600 slots, then 2 racing pickers ==");
+        Inbox sms = new Inbox();
+        LockerService big600 = new LockerService(new BestFitStrategy(), new RandomCodeGenerator(new Random(99), 6), clock, DAY);
+        big600.addListener(sms);
+        big600.addStation("DEL-03", 200, 200, 200, 0);   // 0 = no keypad lockout: this test races an app API
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        Set&lt;String&gt; slotsUsed = ConcurrentHashMap.newKeySet();
+        AtomicInteger ok = new AtomicInteger(), full = new AtomicInteger(), dupSlot = new AtomicInteger();
+        CountDownLatch start = new CountDownLatch(1);
+        List&lt;Future&lt;?&gt;&gt; fs = new ArrayList&lt;&gt;();
+        for (int t = 0; t &lt; 8; t++) {
+            final int courier = t;
+            fs.add(pool.submit(() -&gt; {
+                start.await();
+                for (int i = 0; i &lt; 100; i++) {
+                    try {
+                        DepositReceipt rc = big600.deposit("DEL-03", new Parcel("c" + courier + "-" + i, "cust", Size.SMALL));
+                        if (!slotsUsed.add(rc.slotId)) dupSlot.incrementAndGet();
+                        ok.incrementAndGet();
+                    } catch (LockerException e) { full.incrementAndGet(); }
+                }
+                return null;
+            }));
+        }
+        start.countDown();
+        for (Future&lt;?&gt; f : fs) f.get();
+        System.out.println("  deposited " + ok + ", rejected " + full + ", slot given twice " + dupSlot);
+        check(ok.get() == 600 &amp;&amp; full.get() == 200 &amp;&amp; dupSlot.get() == 0 &amp;&amp; big600.occupied("DEL-03") == 600, "no slot handed out twice");
+        List&lt;String&gt; codes = new ArrayList&lt;&gt;(sms.codeFor.values());
+        check(new HashSet&lt;&gt;(codes).size() == 600, "600 distinct live codes");
+        AtomicInteger opened = new AtomicInteger(), refused = new AtomicInteger();
+        CountDownLatch go = new CountDownLatch(1);
+        List&lt;Future&lt;?&gt;&gt; pickers = new ArrayList&lt;&gt;();
+        for (int t = 0; t &lt; 2; t++) {
+            pickers.add(pool.submit(() -&gt; {
+                go.await();
+                for (String c : codes) {
+                    try { big600.pickup("DEL-03", c); opened.incrementAndGet(); }
+                    catch (LockerException e) { refused.incrementAndGet(); }
+                }
+                return null;
+            }));
+        }
+        go.countDown();
+        for (Future&lt;?&gt; f : pickers) f.get();
+        pool.shutdown();
+        System.out.println("  two pickers typed all 600 codes: opened " + opened + ", refused " + refused);
+        check(opened.get() == 600 &amp;&amp; big600.occupied("DEL-03") == 0, "every code opened exactly one door, once");
+        System.out.println("== all " + checks + " checks passed ==");
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p><b>service.go</b></p>
+<pre><code class="language-go">package main
+
+import "sync"
+
+// LockerService is the Facade: the only type couriers, customers, the expiry job and admins talk to.
+type LockerService struct {
+	mu        sync.RWMutex // guards the stations map and the listener list (many readers, rare writers)
+	stations  map[string]*LockerStation
+	listeners []LockerListener
+	strategy  SlotAllocationStrategy
+	codes     CodeGenerator
+	clock     Clock
+	holdMs    int64
+}
+
+func NewLockerService(strategy SlotAllocationStrategy, codes CodeGenerator, clock Clock, holdMs int64) *LockerService {
+	return &amp;LockerService{stations: map[string]*LockerStation{}, strategy: strategy, codes: codes, clock: clock, holdMs: holdMs}
+}
+
+func (s *LockerService) AddListener(l LockerListener) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.listeners = append(s.listeners, l)
+}
+
+// AddStation adds a station. maxBadAttempts = 0 turns the keypad lockout off.
+func (s *LockerService) AddStation(stationID string, small, medium, large, maxBadAttempts int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.stations[stationID]; exists {
+		panic("station exists: " + stationID)
+	}
+	counts := map[Size]int{Small: small, Medium: medium, Large: large}
+	s.stations[stationID] = NewLockerStation(stationID, counts, maxBadAttempts)
+}
+
+// Deposit is the courier flow. It returns the door that opened; a listener sends the code to the customer.
+func (s *LockerService) Deposit(stationID string, p Parcel) (DepositReceipt, error) {
+	st, err := s.station(stationID)
+	if err != nil {
+		return DepositReceipt{}, err
+	}
+	d, err := st.Deposit(p, s.strategy, s.codes, s.clock.Now(), s.holdMs)
+	if err != nil {
+		return DepositReceipt{}, err
+	}
+	for _, l := range s.listenerList() { // outside the station lock
+		l.OnDeposited(stationID, d)
+	}
+	return DepositReceipt{StationID: stationID, SlotID: d.Slot.ID, SlotSize: d.Slot.Size, ParcelID: p.ID, ExpiresAt: d.ExpiresAt}, nil
+}
+
+// Pickup is the customer flow: type the code on the station keypad.
+func (s *LockerService) Pickup(stationID, code string) (PickupResult, error) {
+	st, err := s.station(stationID)
+	if err != nil {
+		return PickupResult{}, err
+	}
+	d, err := st.Pickup(code, s.clock.Now())
+	if err != nil {
+		return PickupResult{}, err
+	}
+	for _, l := range s.listenerList() {
+		l.OnPickedUp(stationID, d)
+	}
+	return PickupResult{SlotID: d.Slot.ID, Parcel: d.Parcel}, nil
+}
+
+// ExpireOverdue is called by a periodic job. It returns how many deliveries expired.
+func (s *LockerService) ExpireOverdue() int {
+	now := s.clock.Now()
+	s.mu.RLock()
+	all := make([]*LockerStation, 0, len(s.stations))
+	for _, st := range s.stations {
+		all = append(all, st)
+	}
+	s.mu.RUnlock()
+	n := 0
+	for _, st := range all {
+		expired := st.ExpireDue(now)
+		for _, d := range expired {
+			for _, l := range s.listenerList() {
+				l.OnExpired(st.ID, d)
+			}
+		}
+		n += len(expired)
+	}
+	return n
+}
+
+// CollectExpired is the courier return run: take every expired parcel out of this station.
+func (s *LockerService) CollectExpired(stationID string) ([]Parcel, error) {
+	st, err := s.station(stationID)
+	if err != nil {
+		return nil, err
+	}
+	var out []Parcel
+	for _, d := range st.CollectExpired() {
+		out = append(out, d.Parcel)
+	}
+	return out, nil
+}
+
+func (s *LockerService) SetOutOfService(stationID, slotID string, broken bool) error {
+	st, err := s.station(stationID)
+	if err != nil {
+		return err
+	}
+	return st.SetOutOfService(slotID, broken)
+}
+
+func (s *LockerService) Availability(stationID string) map[Size]int {
+	st, err := s.station(stationID)
+	if err != nil {
+		return nil
+	}
+	return st.Availability()
+}
+
+func (s *LockerService) StateOf(stationID, parcelID string) (DeliveryState, bool) {
+	st, err := s.station(stationID)
+	if err != nil {
+		return 0, false
+	}
+	return st.StateOf(parcelID)
+}
+
+func (s *LockerService) Occupied(stationID string) int {
+	st, err := s.station(stationID)
+	if err != nil {
+		return 0
+	}
+	return st.Occupied()
+}
+
+func (s *LockerService) station(id string) (*LockerStation, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	st, ok := s.stations[id]
+	if !ok {
+		return nil, &amp;LockerError{UnknownStation, id}
+	}
+	return st, nil
+}
+
+// listenerList returns a copy, so listeners are called with no lock held.
+func (s *LockerService) listenerList() []LockerListener {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]LockerListener(nil), s.listeners...)
+}</code></pre>
+      <p><b>main.go</b></p>
+<pre><code class="language-go">// Amazon Locker LLD in Go. Run: go run .
+// Go has no classes: structs + methods + interfaces do the same job.
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+var checks = 0
+
+func check(ok bool, what string) {
+	if !ok {
+		panic("FAILED: " + what)
+	}
+	checks++
+}
+
+// reasonOf returns the Reason inside a LockerError, or "ok" when there was no error.
+func reasonOf(err error) string {
+	var le *LockerError
+	if errors.As(err, &amp;le) {
+		return le.Reason.String()
+	}
+	if err != nil {
+		return err.Error()
+	}
+	return "ok"
+}
+
+type FakeClock struct{ t atomic.Int64 }
+
+func (c *FakeClock) Now() int64       { return c.t.Load() }
+func (c *FakeClock) Advance(ms int64) { c.t.Add(ms) }
+
+// Inbox plays the SMS service: it remembers the code each customer was sent.
+type Inbox struct {
+	NoopListener
+	mu      sync.Mutex
+	codeFor map[string]string
+}
+
+func NewInbox() *Inbox { return &amp;Inbox{codeFor: map[string]string{}} }
+
+func (in *Inbox) OnDeposited(st string, d Delivery) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.codeFor[d.Parcel.ID] = d.Code
+}
+
+func (in *Inbox) Code(parcelID string) string {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return in.codeFor[parcelID]
+}
+
+const Day = int64(24 * 3600 * 1000)
+
+func list(items []string) string { return "[" + strings.Join(items, ", ") + "]" }
+
+func main() {
+	clock := &amp;FakeClock{}
+	inbox := NewInbox()
+	svc := NewLockerService(BestFit{}, NewRandomCodeGenerator(42, 6), clock, 3*Day)
+	svc.AddListener(inbox)
+	svc.AddStation("BLR-01", 2, 2, 1, MaxBadAttempts)
+
+	fmt.Println("== 1. best-fit allocation (2 small, 2 medium, 1 large) ==")
+	arrivals := []Parcel{{"p1", "c-p1", Small}, {"p2", "c-p2", Small}, {"p3", "c-p3", Small}, {"p4", "c-p4", Medium}, {"p5", "c-p5", Medium}}
+	var got []string
+	for _, p := range arrivals {
+		r, _ := svc.Deposit("BLR-01", p)
+		got = append(got, r.SlotID)
+		fmt.Printf("  %s %-6v -&gt; slot %s\n", p.ID, p.Size, r.SlotID)
+	}
+	check(list(got) == "[S01, S02, M01, M02, L01]", "upgrade only when the exact size is full")
+	_, err := svc.Deposit("BLR-01", Parcel{"p6", "c6", Small})
+	fmt.Println("  p6 SMALL  -&gt; " + reasonOf(err))
+	check(reasonOf(err) == "NO_SLOT", "full station rejects")
+	_, err = svc.Deposit("BLR-01", Parcel{"p1", "c1", Small})
+	check(reasonOf(err) == "DUPLICATE_PARCEL", "duplicate parcel")
+
+	fmt.Println("== 2. pickup with a one-time code ==")
+	code1 := inbox.Code("p1")
+	check(len(code1) == 6, "customer got a 6-digit code")
+	wrong := "000000"
+	if code1 == wrong {
+		wrong = "111111"
+	}
+	_, err = svc.Pickup("BLR-01", wrong)
+	fmt.Println("  wrong code -&gt; " + reasonOf(err))
+	pr, _ := svc.Pickup("BLR-01", code1)
+	fmt.Printf("  right code -&gt; door %s opens, parcel %s\n", pr.SlotID, pr.Parcel.ID)
+	check(pr.SlotID == "S01" &amp;&amp; pr.Parcel.ID == "p1", "right door")
+	_, err = svc.Pickup("BLR-01", code1)
+	fmt.Println("  same code again -&gt; " + reasonOf(err))
+	check(reasonOf(err) == "INVALID_CODE", "code is single use")
+	p6, _ := svc.Deposit("BLR-01", Parcel{"p6", "c6", Small})
+	fmt.Println("  freed S01 is reused: p6 -&gt; " + p6.SlotID)
+	check(p6.SlotID == "S01", "freed slot reused")
+
+	fmt.Println("== 3. keypad lockout after 5 wrong codes ==")
+	code2 := inbox.Code("p2")
+	bad := "999999"
+	if code2 == bad {
+		bad = "888888"
+	}
+	for i := 0; i &lt; 5; i++ {
+		svc.Pickup("BLR-01", bad)
+	}
+	_, err = svc.Pickup("BLR-01", code2)
+	fmt.Println("  6th try, even with the right code -&gt; " + reasonOf(err))
+	check(reasonOf(err) == "KEYPAD_LOCKED", "keypad locked")
+	clock.Advance(KeypadLockMs)
+	pr, _ = svc.Pickup("BLR-01", code2)
+	fmt.Println("  60 s later -&gt; door " + pr.SlotID)
+
+	fmt.Println("== 4. expiry after 3 days, courier collects ==")
+	clock.Advance(3 * Day)
+	expired := svc.ExpireOverdue()
+	fmt.Printf("  expireOverdue() -&gt; %d deliveries expired\n", expired)
+	check(expired == 4, "p3 p4 p5 p6 expired")
+	_, err = svc.Pickup("BLR-01", inbox.Code("p3"))
+	fmt.Println("  customer tries p3 -&gt; " + reasonOf(err))
+	check(reasonOf(err) == "CODE_EXPIRED", "expired code refused")
+	check(svc.Availability("BLR-01")[Medium] == 0, "expired parcels still hold their slots")
+	back, _ := svc.CollectExpired("BLR-01")
+	var backNames []string
+	for _, p := range back {
+		backNames = append(backNames, p.String())
+	}
+	fmt.Printf("  courier collects %s ; free now %s\n", list(backNames), FormatCounts(svc.Availability("BLR-01")))
+	check(len(back) == 4 &amp;&amp; svc.Occupied("BLR-01") == 0, "all slots free after collection")
+	_, here := svc.StateOf("BLR-01", "p3")
+	check(!here, "returned delivery is gone from the station")
+
+	fmt.Println("== 5. swapping the strategy ==")
+	reserving := NewLockerService(ReservingBestFit{Reserve: map[Size]int{Large: 1}}, NewRandomCodeGenerator(7, 6), clock, Day)
+	reserving.AddStation("HYD-02", 1, 0, 2, MaxBadAttempts)
+	var res []string
+	for i := 1; i &lt;= 3; i++ {
+		r, err := reserving.Deposit("HYD-02", Parcel{fmt.Sprintf("s%d", i), "c", Small})
+		if err != nil {
+			res = append(res, reasonOf(err))
+		} else {
+			res = append(res, r.SlotID)
+		}
+	}
+	big, _ := reserving.Deposit("HYD-02", Parcel{"big", "c", Large})
+	fmt.Printf("  reserve 1 large: smalls -&gt; %s ; LARGE -&gt; %s\n", list(res), big.SlotID)
+	check(list(res) == "[S01, L01, NO_SLOT]" &amp;&amp; big.SlotID == "L02", "last large slot kept for a large parcel")
+	exact := NewLockerService(ExactFit{}, NewRandomCodeGenerator(1, 6), clock, Day)
+	exact.AddStation("X", 0, 0, 3, MaxBadAttempts)
+	_, err = exact.Deposit("X", Parcel{"e1", "c", Small})
+	fmt.Println("  exact fit, small parcel, only large slots -&gt; " + reasonOf(err))
+	check(reasonOf(err) == "NO_SLOT", "exact fit never upgrades")
+
+	fmt.Println("== 6. maintenance and sizing ==")
+	svc.SetOutOfService("BLR-01", "L01", true)
+	fmt.Println("  L01 out of service; free " + FormatCounts(svc.Availability("BLR-01")))
+	check(svc.Availability("BLR-01")[Large] == 0, "broken slot is not offered")
+	m, _ := svc.Deposit("BLR-01", Parcel{"m1", "c", Medium})
+	check(reasonOf(svc.SetOutOfService("BLR-01", m.SlotID, true)) == "SLOT_BUSY", "cannot break an occupied slot")
+	svc.SetOutOfService("BLR-01", "L01", false)
+	check(svc.Availability("BLR-01")[Large] == 1, "repaired slot is back")
+	a, _ := SizeForBox(25, 20, 10)
+	b, _ := SizeForBox(60, 40, 40)
+	_, tooBig := SizeForBox(90, 10, 10)
+	fmt.Printf("  box 25x20x10 -&gt; %v, 60x40x40 -&gt; %v, 90x10x10 -&gt; %s\n", a, b, reasonOf(tooBig))
+	check(a == Small &amp;&amp; b == Large, "size by longest side")
+	_, err = svc.Deposit("NOPE", Parcel{"z", "c", Small})
+	check(reasonOf(err) == "UNKNOWN_STATION", "unknown station")
+
+	fmt.Println("== 7. stress: 8 couriers x 100 parcels into 600 slots, then 2 racing pickers ==")
+	sms := NewInbox()
+	big600 := NewLockerService(BestFit{}, NewRandomCodeGenerator(99, 6), clock, Day)
+	big600.AddListener(sms)
+	big600.AddStation("DEL-03", 200, 200, 200, 0) // 0 = no keypad lockout: this test races an app API
+	var slotsUsed sync.Map
+	var ok, full, dupSlot atomic.Int32
+	start := make(chan struct{}) // closing it lets every goroutine start at the same moment
+	var wg sync.WaitGroup
+	for t := 0; t &lt; 8; t++ {
+		wg.Add(1)
+		go func(courier int) {
+			defer wg.Done()
+			&lt;-start
+			for i := 0; i &lt; 100; i++ {
+				rc, err := big600.Deposit("DEL-03", Parcel{fmt.Sprintf("c%d-%d", courier, i), "cust", Small})
+				if err != nil {
+					full.Add(1)
+					continue
+				}
+				if _, loaded := slotsUsed.LoadOrStore(rc.SlotID, true); loaded {
+					dupSlot.Add(1)
+				}
+				ok.Add(1)
+			}
+		}(t)
+	}
+	close(start)
+	wg.Wait()
+	fmt.Printf("  deposited %d, rejected %d, slot given twice %d\n", ok.Load(), full.Load(), dupSlot.Load())
+	check(ok.Load() == 600 &amp;&amp; full.Load() == 200 &amp;&amp; dupSlot.Load() == 0 &amp;&amp; big600.Occupied("DEL-03") == 600, "no slot handed out twice")
+	var codes []string
+	distinct := map[string]bool{}
+	sms.mu.Lock()
+	for _, c := range sms.codeFor {
+		codes = append(codes, c)
+		distinct[c] = true
+	}
+	sms.mu.Unlock()
+	check(len(distinct) == 600, "600 distinct live codes")
+	var opened, refused atomic.Int32
+	goNow := make(chan struct{})
+	for t := 0; t &lt; 2; t++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			&lt;-goNow
+			for _, c := range codes {
+				if _, err := big600.Pickup("DEL-03", c); err != nil {
+					refused.Add(1)
+				} else {
+					opened.Add(1)
+				}
+			}
+		}()
+	}
+	close(goNow)
+	wg.Wait()
+	fmt.Printf("  two pickers typed all 600 codes: opened %d, refused %d\n", opened.Load(), refused.Load())
+	check(opened.Load() == 600 &amp;&amp; big600.Occupied("DEL-03") == 0, "every code opened exactly one door, once")
+	fmt.Printf("== all %d checks passed ==\n", checks)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p><b>service.h</b></p>
+<pre><code class="language-cpp">// service.h: the Facade that couriers, customers, the timed job and admins call.
+#pragma once
+#include "station.h"
+
+class LockerService {
+public:
+    LockerService(std::shared_ptr&lt;SlotAllocationStrategy&gt; strategy, std::shared_ptr&lt;CodeGenerator&gt; codes,
+                  const Clock&amp; clock, long long holdMs)
+        : strategy_(strategy), codes_(codes), clock_(clock), holdMs_(holdMs) {}
+
+    void addListener(LockerListener* l) { Lock g(mu_); listeners_.push_back(l); }
+
+    // maxBadAttempts = 0 turns the keypad lockout off.
+    void addStation(const std::string&amp; id, int small, int medium, int large,
+                    int maxBadAttempts = LockerStation::MAX_BAD_ATTEMPTS) {
+        Lock g(mu_);
+        if (stations_.count(id)) throw std::invalid_argument("station exists: " + id);
+        Counts c = {{small, medium, large}};
+        stations_[id] = std::unique_ptr&lt;LockerStation&gt;(new LockerStation(id, c, maxBadAttempts));
+    }
+
+    // Courier flow: returns the door that opened; a listener sends the code to the customer.
+    DepositReceipt deposit(const std::string&amp; stationId, const Parcel&amp; p) {
+        Delivery d = station(stationId).deposit(p, *strategy_, *codes_, clock_.now(), holdMs_);
+        for (LockerListener* l : listenerList()) l-&gt;onDeposited(stationId, d);   // outside the lock
+        return DepositReceipt{stationId, d.slot-&gt;id, p.id, d.slot-&gt;size, d.expiresAt};
+    }
+
+    // Customer flow: type the code on the station keypad.
+    PickupResult pickup(const std::string&amp; stationId, const std::string&amp; code) {
+        Delivery d = station(stationId).pickup(code, clock_.now());
+        for (LockerListener* l : listenerList()) l-&gt;onPickedUp(stationId, d);
+        return PickupResult{d.slot-&gt;id, d.parcel};
+    }
+
+    // Called by a periodic job. Returns how many deliveries expired.
+    int expireOverdue() {
+        long long now = clock_.now();
+        std::vector&lt;LockerStation*&gt; all;
+        { Lock g(mu_); for (auto&amp; kv : stations_) all.push_back(kv.second.get()); }
+        int n = 0;
+        for (LockerStation* st : all) {
+            std::vector&lt;Delivery&gt; expired = st-&gt;expireDue(now);
+            for (const Delivery&amp; d : expired) for (LockerListener* l : listenerList()) l-&gt;onExpired(st-&gt;id, d);
+            n += (int)expired.size();
+        }
+        return n;
+    }
+
+    std::vector&lt;Parcel&gt; collectExpired(const std::string&amp; stationId) {
+        std::vector&lt;Parcel&gt; out;
+        for (const Delivery&amp; d : station(stationId).collectExpired()) out.push_back(d.parcel);
+        return out;
+    }
+
+    void setOutOfService(const std::string&amp; stationId, const std::string&amp; slotId, bool broken) {
+        station(stationId).setOutOfService(slotId, broken);
+    }
+    Counts availability(const std::string&amp; stationId) { return station(stationId).availability(); }
+    bool stateOf(const std::string&amp; stationId, const std::string&amp; parcelId, DeliveryState&amp; out) {
+        return station(stationId).stateOf(parcelId, out);
+    }
+    int occupied(const std::string&amp; stationId) { return station(stationId).occupied(); }
+
+private:
+    // Stations are never removed, so the reference stays valid after the service lock is released.
+    LockerStation&amp; station(const std::string&amp; id) {
+        Lock g(mu_);
+        auto it = stations_.find(id);
+        if (it == stations_.end()) throw LockerError(Reason::UNKNOWN_STATION, id);
+        return *it-&gt;second;
+    }
+    std::vector&lt;LockerListener*&gt; listenerList() { Lock g(mu_); return listeners_; }   // a copy
+
+    Mutex mu_;                                    // guards stations_ and listeners_
+    std::shared_ptr&lt;SlotAllocationStrategy&gt; strategy_;
+    std::shared_ptr&lt;CodeGenerator&gt; codes_;
+    const Clock&amp; clock_;
+    long long holdMs_;
+    std::map&lt;std::string, std::unique_ptr&lt;LockerStation&gt;&gt; stations_;
+    std::vector&lt;LockerListener*&gt; listeners_;
+};</code></pre>
+      <p><b>main.cpp</b></p>
+<pre><code class="language-cpp">// Amazon Locker LLD in C++14: same classes, rules and checks as the Java and Go versions.
+// main.cpp is the demo; the design is in model.h, allocation.h, station.h and service.h.
+// Windows (MinGW g++ 6.3, no std::thread): g++ -std=c++14 -Wall -Wextra main.cpp -o main &amp;&amp; ./main
+// Linux (real threads and locks):         g++ -std=c++14 -Wall -Wextra -pthread -DHAVE_STD_MUTEX main.cpp -o main &amp;&amp; ./main
+#include &lt;atomic&gt;
+#include &lt;cstdio&gt;
+#include &lt;cstdlib&gt;
+#include &lt;functional&gt;
+#include &lt;set&gt;
+#ifdef HAVE_STD_MUTEX
+#include &lt;thread&gt;
+#endif
+#include "service.h"
+
+static int checks = 0;
+static void check(bool ok, const char* what) {
+    if (!ok) { std::printf("FAILED: %s\n", what); std::exit(1); }
+    checks++;
+}
+
+// Runs f and returns the failure reason, or "ok" when nothing was thrown.
+static std::string failure(const std::function&lt;void()&gt;&amp; f) {
+    try { f(); } catch (const LockerError&amp; e) { return name(e.reason); }
+    return "ok";
+}
+
+struct FakeClock : Clock {
+    std::atomic&lt;long long&gt; t{0};
+    long long now() const override { return t.load(); }
+    void advance(long long ms) { t += ms; }
+};
+
+// Plays the SMS service: remembers the code each customer was sent.
+struct Inbox : LockerListener {
+    Mutex mu;
+    std::map&lt;std::string, std::string&gt; codeFor;
+    void onDeposited(const std::string&amp;, const Delivery&amp; d) override { Lock g(mu); codeFor[d.parcel.id] = d.code; }
+    std::string code(const std::string&amp; parcelId) { Lock g(mu); return codeFor[parcelId]; }
+};
+
+static std::string join(const std::vector&lt;std::string&gt;&amp; v) {
+    std::string s = "[";
+    for (size_t i = 0; i &lt; v.size(); i++) s += (i ? ", " : "") + v[i];
+    return s + "]";
+}
+
+// Runs n jobs at the same time on real threads (Linux build) or one after another (MinGW build).
+static void runAll(int n, const std::function&lt;void(int)&gt;&amp; job) {
+#ifdef HAVE_STD_MUTEX
+    std::vector&lt;std::thread&gt; ts;
+    for (int i = 0; i &lt; n; i++) ts.emplace_back(job, i);
+    for (auto&amp; t : ts) t.join();
+#else
+    for (int i = 0; i &lt; n; i++) job(i);
+#endif
+}
+
+int main() {
+    const long long DAY = 24LL * 3600 * 1000;
+    FakeClock clock;
+    Inbox inbox;
+    LockerService svc(std::make_shared&lt;BestFitStrategy&gt;(), std::make_shared&lt;RandomCodeGenerator&gt;(42, 6), clock, 3 * DAY);
+    svc.addListener(&amp;inbox);
+    svc.addStation("BLR-01", 2, 2, 1);
+
+    std::printf("== 1. best-fit allocation (2 small, 2 medium, 1 large) ==\n");
+    std::vector&lt;Parcel&gt; arrivals = {{"p1", "c-p1", Size::SMALL}, {"p2", "c-p2", Size::SMALL}, {"p3", "c-p3", Size::SMALL},
+                                    {"p4", "c-p4", Size::MEDIUM}, {"p5", "c-p5", Size::MEDIUM}};
+    std::vector&lt;std::string&gt; got;
+    for (const Parcel&amp; p : arrivals) {
+        DepositReceipt r = svc.deposit("BLR-01", p);
+        got.push_back(r.slotId);
+        std::printf("  %s %-6s -&gt; slot %s\n", p.id.c_str(), name(p.size), r.slotId.c_str());
+    }
+    check(join(got) == "[S01, S02, M01, M02, L01]", "upgrade only when the exact size is full");
+    std::string r6 = failure([&amp;] { svc.deposit("BLR-01", Parcel{"p6", "c6", Size::SMALL}); });   // [&amp;]{...} is a lambda
+    std::printf("  p6 SMALL  -&gt; %s\n", r6.c_str());
+    check(r6 == "NO_SLOT", "full station rejects");
+    check(failure([&amp;] { svc.deposit("BLR-01", Parcel{"p1", "c1", Size::SMALL}); }) == "DUPLICATE_PARCEL", "duplicate parcel");
+
+    std::printf("== 2. pickup with a one-time code ==\n");
+    std::string code1 = inbox.code("p1");
+    check(code1.size() == 6, "customer got a 6-digit code");
+    std::string wrong = code1 == "000000" ? "111111" : "000000";
+    std::printf("  wrong code -&gt; %s\n", failure([&amp;] { svc.pickup("BLR-01", wrong); }).c_str());
+    PickupResult pr = svc.pickup("BLR-01", code1);
+    std::printf("  right code -&gt; door %s opens, parcel %s\n", pr.slotId.c_str(), pr.parcel.id.c_str());
+    check(pr.slotId == "S01" &amp;&amp; pr.parcel.id == "p1", "right door");
+    std::string again = failure([&amp;] { svc.pickup("BLR-01", code1); });
+    std::printf("  same code again -&gt; %s\n", again.c_str());
+    check(again == "INVALID_CODE", "code is single use");
+    DepositReceipt p6 = svc.deposit("BLR-01", Parcel{"p6", "c6", Size::SMALL});
+    std::printf("  freed S01 is reused: p6 -&gt; %s\n", p6.slotId.c_str());
+    check(p6.slotId == "S01", "freed slot reused");
+
+    std::printf("== 3. keypad lockout after 5 wrong codes ==\n");
+    std::string code2 = inbox.code("p2");
+    std::string bad = code2 == "999999" ? "888888" : "999999";
+    for (int i = 0; i &lt; 5; i++) failure([&amp;] { svc.pickup("BLR-01", bad); });
+    std::string locked = failure([&amp;] { svc.pickup("BLR-01", code2); });
+    std::printf("  6th try, even with the right code -&gt; %s\n", locked.c_str());
+    check(locked == "KEYPAD_LOCKED", "keypad locked");
+    clock.advance(LockerStation::KEYPAD_LOCK_MS);
+    std::printf("  60 s later -&gt; door %s\n", svc.pickup("BLR-01", code2).slotId.c_str());
+
+    std::printf("== 4. expiry after 3 days, courier collects ==\n");
+    clock.advance(3 * DAY);
+    int expired = svc.expireOverdue();
+    std::printf("  expireOverdue() -&gt; %d deliveries expired\n", expired);
+    check(expired == 4, "p3 p4 p5 p6 expired");
+    std::string code3 = inbox.code("p3");
+    std::string late = failure([&amp;] { svc.pickup("BLR-01", code3); });
+    std::printf("  customer tries p3 -&gt; %s\n", late.c_str());
+    check(late == "CODE_EXPIRED", "expired code refused");
+    check(svc.availability("BLR-01")[(int)Size::MEDIUM] == 0, "expired parcels still hold their slots");
+    std::vector&lt;Parcel&gt; back = svc.collectExpired("BLR-01");
+    std::vector&lt;std::string&gt; backNames;
+    for (const Parcel&amp; p : back) backNames.push_back(p.id + "/" + name(p.size));
+    std::printf("  courier collects %s ; free now %s\n", join(backNames).c_str(), formatCounts(svc.availability("BLR-01")).c_str());
+    check(back.size() == 4 &amp;&amp; svc.occupied("BLR-01") == 0, "all slots free after collection");
+    DeliveryState st;
+    check(!svc.stateOf("BLR-01", "p3", st), "returned delivery is gone from the station");
+
+    std::printf("== 5. swapping the strategy ==\n");
+    Counts keep = {{0, 0, 1}};
+    LockerService reserving(std::make_shared&lt;ReservingBestFitStrategy&gt;(keep), std::make_shared&lt;RandomCodeGenerator&gt;(7, 6), clock, DAY);
+    reserving.addStation("HYD-02", 1, 0, 2);
+    std::vector&lt;std::string&gt; res;
+    for (int i = 1; i &lt;= 3; i++) {
+        try { res.push_back(reserving.deposit("HYD-02", Parcel{"s" + std::to_string(i), "c", Size::SMALL}).slotId); }
+        catch (const LockerError&amp; e) { res.push_back(name(e.reason)); }
+    }
+    DepositReceipt big = reserving.deposit("HYD-02", Parcel{"big", "c", Size::LARGE});
+    std::printf("  reserve 1 large: smalls -&gt; %s ; LARGE -&gt; %s\n", join(res).c_str(), big.slotId.c_str());
+    check(join(res) == "[S01, L01, NO_SLOT]" &amp;&amp; big.slotId == "L02", "last large slot kept for a large parcel");
+    LockerService exact(std::make_shared&lt;ExactFitStrategy&gt;(), std::make_shared&lt;RandomCodeGenerator&gt;(1, 6), clock, DAY);
+    exact.addStation("X", 0, 0, 3);
+    std::string ex = failure([&amp;] { exact.deposit("X", Parcel{"e1", "c", Size::SMALL}); });
+    std::printf("  exact fit, small parcel, only large slots -&gt; %s\n", ex.c_str());
+    check(ex == "NO_SLOT", "exact fit never upgrades");
+
+    std::printf("== 6. maintenance and sizing ==\n");
+    svc.setOutOfService("BLR-01", "L01", true);
+    std::printf("  L01 out of service; free %s\n", formatCounts(svc.availability("BLR-01")).c_str());
+    check(svc.availability("BLR-01")[(int)Size::LARGE] == 0, "broken slot is not offered");
+    DepositReceipt m = svc.deposit("BLR-01", Parcel{"m1", "c", Size::MEDIUM});
+    check(failure([&amp;] { svc.setOutOfService("BLR-01", m.slotId, true); }) == "SLOT_BUSY", "cannot break an occupied slot");
+    svc.setOutOfService("BLR-01", "L01", false);
+    check(svc.availability("BLR-01")[(int)Size::LARGE] == 1, "repaired slot is back");
+    std::printf("  box 25x20x10 -&gt; %s, 60x40x40 -&gt; %s, 90x10x10 -&gt; %s\n", name(sizeForBox(25, 20, 10)),
+                name(sizeForBox(60, 40, 40)), failure([] { sizeForBox(90, 10, 10); }).c_str());
+    check(sizeForBox(25, 20, 10) == Size::SMALL &amp;&amp; sizeForBox(60, 40, 40) == Size::LARGE, "size by longest side");
+    check(failure([&amp;] { svc.deposit("NOPE", Parcel{"z", "c", Size::SMALL}); }) == "UNKNOWN_STATION", "unknown station");
+
+    std::printf("== 7. stress: 8 couriers x 100 parcels into 600 slots, then 2 racing pickers ==\n");
+    Inbox sms;
+    LockerService big600(std::make_shared&lt;BestFitStrategy&gt;(), std::make_shared&lt;RandomCodeGenerator&gt;(99, 6), clock, DAY);
+    big600.addListener(&amp;sms);
+    big600.addStation("DEL-03", 200, 200, 200, 0);   // 0 = no keypad lockout: this test races an app API
+    Mutex usedMu;
+    std::set&lt;std::string&gt; slotsUsed;
+    std::atomic&lt;int&gt; ok{0}, full{0}, dupSlot{0};
+    runAll(8, [&amp;](int courier) {
+        for (int i = 0; i &lt; 100; i++) {
+            try {
+                DepositReceipt rc = big600.deposit("DEL-03", Parcel{"c" + std::to_string(courier) + "-" + std::to_string(i), "cust", Size::SMALL});
+                { Lock g(usedMu); if (!slotsUsed.insert(rc.slotId).second) dupSlot++; }
+                ok++;
+            } catch (const LockerError&amp;) { full++; }
+        }
+    });
+    std::printf("  deposited %d, rejected %d, slot given twice %d\n", ok.load(), full.load(), dupSlot.load());
+    check(ok == 600 &amp;&amp; full == 200 &amp;&amp; dupSlot == 0 &amp;&amp; big600.occupied("DEL-03") == 600, "no slot handed out twice");
+    std::vector&lt;std::string&gt; codes;
+    std::set&lt;std::string&gt; distinct;
+    for (auto&amp; kv : sms.codeFor) { codes.push_back(kv.second); distinct.insert(kv.second); }
+    check(distinct.size() == 600, "600 distinct live codes");
+    std::atomic&lt;int&gt; opened{0}, refused{0};
+    runAll(2, [&amp;](int) {
+        for (const std::string&amp; c : codes) {
+            try { big600.pickup("DEL-03", c); opened++; }
+            catch (const LockerError&amp;) { refused++; }
+        }
+    });
+    std::printf("  two pickers typed all 600 codes: opened %d, refused %d\n", opened.load(), refused.load());
+    check(opened == 600 &amp;&amp; big600.occupied("DEL-03") == 0, "every code opened exactly one door, once");
+    std::printf("== all %d checks passed ==\n", checks);
+    return 0;
+}</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li>The station constructor builds the slots (<code>S01</code>, <code>S02</code>, <code>M01</code>, ...) and puts each one on the free list of its size.</li>
+    <li><code>deposit</code> runs fully under the station lock, in 5 steps:
+      <ol>
+        <li>Refuse a parcel already stored.</li>
+        <li>Ask the size strategy for a size.</li>
+        <li>Make a code that is not already in use.</li>
+        <li>Take the first free slot.</li>
+        <li>Save the delivery in two maps (by code and by parcel).</li>
+      </ol>
+    </li>
+    <li><code>pickup</code> checks the keypad lock, finds the delivery by code, checks expiry itself (<b>lazy expiry</b>: no need to wait for the timed job), then removes the code and frees the slot in the same locked step.</li>
+    <li><code>expireDue</code> only changes the state to EXPIRED. <code>collectExpired</code> is what frees the slots.</li>
+    <li>The service finds the station, calls it, and then calls the listeners <i>after</i> the station lock is released.</li>
+    <li><code>main</code> checks 23 things in 7 sections, ending with 8 couriers putting 800 parcels into 600 slots at the same time.</li>
+  </ul>
+  <h3>How to build and run</h3>
+  <p>C++ note: this machine has g++ 6.3 (MinGW, for Windows), which has no <code>std::mutex</code> or <code>std::thread</code>. So by default the C++ lock does nothing and the "8 couriers" run one after another. On Linux, add <code>-pthread -DHAVE_STD_MUTEX</code>: the same code then uses real threads and a real <code>std::mutex</code>. Both builds were run and print the same lines; the Linux build was also run under ThreadSanitizer (a tool that reports data races) with no reports.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre class="terminal"><code>$ javac -d out *.java &amp;&amp; java -cp out Main
+== 1. best-fit allocation (2 small, 2 medium, 1 large) ==
+  p1 SMALL  -&gt; slot S01
+  p2 SMALL  -&gt; slot S02
+  p3 SMALL  -&gt; slot M01
+  p4 MEDIUM -&gt; slot M02
+  p5 MEDIUM -&gt; slot L01
+  p6 SMALL  -&gt; NO_SLOT
+== 2. pickup with a one-time code ==
+  wrong code -&gt; INVALID_CODE
+  right code -&gt; door S01 opens, parcel p1
+  same code again -&gt; INVALID_CODE
+  freed S01 is reused: p6 -&gt; S01
+== 3. keypad lockout after 5 wrong codes ==
+  6th try, even with the right code -&gt; KEYPAD_LOCKED
+  60 s later -&gt; door S02
+== 4. expiry after 3 days, courier collects ==
+  expireOverdue() -&gt; 4 deliveries expired
+  customer tries p3 -&gt; CODE_EXPIRED
+  courier collects [p3/SMALL, p4/MEDIUM, p5/MEDIUM, p6/SMALL] ; free now {SMALL=2, MEDIUM=2, LARGE=1}
+== 5. swapping the strategy ==
+  reserve 1 large: smalls -&gt; [S01, L01, NO_SLOT] ; LARGE -&gt; L02
+  exact fit, small parcel, only large slots -&gt; NO_SLOT
+== 6. maintenance and sizing ==
+  L01 out of service; free {SMALL=2, MEDIUM=2, LARGE=0}
+  box 25x20x10 -&gt; SMALL, 60x40x40 -&gt; LARGE, 90x10x10 -&gt; TOO_BIG
+== 7. stress: 8 couriers x 100 parcels into 600 slots, then 2 racing pickers ==
+  deposited 600, rejected 200, slot given twice 0
+  two pickers typed all 600 codes: opened 600, refused 600
+== all 23 checks passed ==</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre class="terminal"><code>$ go vet . &amp;&amp; go run .
+== 1. best-fit allocation (2 small, 2 medium, 1 large) ==
+  p1 SMALL  -&gt; slot S01
+  p2 SMALL  -&gt; slot S02
+  p3 SMALL  -&gt; slot M01
+  p4 MEDIUM -&gt; slot M02
+  p5 MEDIUM -&gt; slot L01
+  p6 SMALL  -&gt; NO_SLOT
+== 2. pickup with a one-time code ==
+  wrong code -&gt; INVALID_CODE
+  right code -&gt; door S01 opens, parcel p1
+  same code again -&gt; INVALID_CODE
+  freed S01 is reused: p6 -&gt; S01
+== 3. keypad lockout after 5 wrong codes ==
+  6th try, even with the right code -&gt; KEYPAD_LOCKED
+  60 s later -&gt; door S02
+== 4. expiry after 3 days, courier collects ==
+  expireOverdue() -&gt; 4 deliveries expired
+  customer tries p3 -&gt; CODE_EXPIRED
+  courier collects [p3/SMALL, p4/MEDIUM, p5/MEDIUM, p6/SMALL] ; free now {SMALL=2, MEDIUM=2, LARGE=1}
+== 5. swapping the strategy ==
+  reserve 1 large: smalls -&gt; [S01, L01, NO_SLOT] ; LARGE -&gt; L02
+  exact fit, small parcel, only large slots -&gt; NO_SLOT
+== 6. maintenance and sizing ==
+  L01 out of service; free {SMALL=2, MEDIUM=2, LARGE=0}
+  box 25x20x10 -&gt; SMALL, 60x40x40 -&gt; LARGE, 90x10x10 -&gt; TOO_BIG
+== 7. stress: 8 couriers x 100 parcels into 600 slots, then 2 racing pickers ==
+  deposited 600, rejected 200, slot given twice 0
+  two pickers typed all 600 codes: opened 600, refused 600
+== all 23 checks passed ==</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre class="terminal"><code>$ g++ -std=c++14 -Wall -Wextra main.cpp -o main &amp;&amp; ./main      # Windows, MinGW g++ 6.3: one thread
+== 1. best-fit allocation (2 small, 2 medium, 1 large) ==
+  p1 SMALL  -&gt; slot S01
+  p2 SMALL  -&gt; slot S02
+  p3 SMALL  -&gt; slot M01
+  p4 MEDIUM -&gt; slot M02
+  p5 MEDIUM -&gt; slot L01
+  p6 SMALL  -&gt; NO_SLOT
+== 2. pickup with a one-time code ==
+  wrong code -&gt; INVALID_CODE
+  right code -&gt; door S01 opens, parcel p1
+  same code again -&gt; INVALID_CODE
+  freed S01 is reused: p6 -&gt; S01
+== 3. keypad lockout after 5 wrong codes ==
+  6th try, even with the right code -&gt; KEYPAD_LOCKED
+  60 s later -&gt; door S02
+== 4. expiry after 3 days, courier collects ==
+  expireOverdue() -&gt; 4 deliveries expired
+  customer tries p3 -&gt; CODE_EXPIRED
+  courier collects [p3/SMALL, p4/MEDIUM, p5/MEDIUM, p6/SMALL] ; free now {SMALL=2, MEDIUM=2, LARGE=1}
+== 5. swapping the strategy ==
+  reserve 1 large: smalls -&gt; [S01, L01, NO_SLOT] ; LARGE -&gt; L02
+  exact fit, small parcel, only large slots -&gt; NO_SLOT
+== 6. maintenance and sizing ==
+  L01 out of service; free {SMALL=2, MEDIUM=2, LARGE=0}
+  box 25x20x10 -&gt; SMALL, 60x40x40 -&gt; LARGE, 90x10x10 -&gt; TOO_BIG
+== 7. stress: 8 couriers x 100 parcels into 600 slots, then 2 racing pickers ==
+  deposited 600, rejected 200, slot given twice 0
+  two pickers typed all 600 codes: opened 600, refused 600
+== all 23 checks passed ==
+
+$ g++ -std=c++14 -Wall -Wextra -pthread -DHAVE_STD_MUTEX main.cpp -o main &amp;&amp; ./main      # Linux, g++ 13.3: real threads
+  ... the same 29 lines as above, ending with:
+== all 23 checks passed ==</code></pre>
+    </div>
+  </div>
+  <p>Read the output for three rules:</p>
+  <ul>
+    <li>In section 1, <code>p3</code> lands in <code>M01</code> only because both small slots are taken: <b>move up only when the exact size is full</b>.</li>
+    <li>In section 4, the expired parcels still hold their slots until <code>collectExpired</code>: <b>expiry is a state change, not a free</b>.</li>
+    <li>In section 7, two threads typed every one of the 600 codes and exactly 600 doors opened: <b>remove the code in the same locked step that frees the slot</b>.</li>
+  </ul>

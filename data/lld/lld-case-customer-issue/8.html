@@ -1,0 +1,1263 @@
+
+  <h2>Full code (runs as is)</h2>
+  <p>One file per language, so you can read it top to bottom. In the real round, split Java into folders such as <code>model/</code>, <code>strategy/</code>, <code>service/</code> and <code>Main</code> (see <a href="{{BASE}}lld/lld-int-code-layout">code layout</a>). The same files live in <code>lld-code/lld-case-customer-issue/</code> in this repo. Each was compiled and run, and the output below is the real output.</p>
+  <details class="callout note">
+    <summary><b>Words you will see in the code</b>: open it if a line looks strange</summary>
+    <div class="table-wrap"><table class="table">
+      <thead><tr><th>You will see</th><th>Read it as</th></tr></thead>
+      <tbody>
+        <tr><td><code>Predicate&lt;Issue&gt;</code>, <code>p.and(q)</code> (Java)</td><td>A function that takes an issue and returns true or false. <code>and</code> builds a new one that calls both.</td></tr>
+        <tr><td><code>i -&gt; i.type == t</code> (Java lambda)</td><td>A small function without a name: "given i, return whether its type is t".</td></tr>
+        <tr><td><code>Optional&lt;Agent&gt;</code> (Java)</td><td>A box that holds an agent or is empty. You must check before you use it (<code>isPresent()</code>, <code>get()</code>).</td></tr>
+        <tr><td><code>synchronized</code> (Java)</td><td>Only one thread at a time may run this method on this object. The lock is taken on entry and always released on exit, even after an exception.</td></tr>
+        <tr><td><code>EnumSet</code>, <code>ArrayDeque</code>, <code>LinkedHashMap</code> (Java)</td><td>A fast set of enum values; a line you can add to at the back and take from at the front; a map that remembers insertion order.</td></tr>
+        <tr><td><code>sync.Mutex</code>, <code>defer s.mu.Unlock()</code> (Go)</td><td>A lock. <code>defer</code> runs the unlock when the function returns, on every path.</td></tr>
+        <tr><td><code>(string, error)</code> (Go)</td><td>The function returns a result and an error. If the error is not <code>nil</code>, something went wrong.</td></tr>
+        <tr><td><code>func must[T any](...)</code> (Go)</td><td>A <b>generic</b> function: it works for any type <code>T</code>. Ours stops the demo on an unexpected error.</td></tr>
+        <tr><td><code>std::lock_guard&lt;Mutex&gt; g(mu_);</code> (C++)</td><td>Takes the lock now and releases it when <code>g</code> goes out of scope (the closing <code>}</code>).</td></tr>
+        <tr><td><code>std::unique_ptr&lt;T&gt;</code> (C++)</td><td>A pointer that owns its object and deletes it for you.</td></tr>
+        <tr><td><code>std::function&lt;bool(const Issue&amp;)&gt;</code> (C++)</td><td>Any callable (function or lambda) that takes an issue and returns bool.</td></tr>
+        <tr><td><code>virtual ... = 0;</code> (C++)</td><td>A method with no body that subclasses must write. A struct with only these is C++'s version of an interface.</td></tr>
+      </tbody>
+    </table></div>
+  </details>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// Customer Issue Resolution - Java 21, one file. Build: javac -d out Main.java &amp;&amp; java -cp out Main
+// Assumptions (the statement asks you to write them down):
+//  - when every expert is busy, the issue waits on ONE agent's waitlist (the shortest; ties: first onboarded)
+//  - assignIssue is a separate call, not run inside createIssue
+//  - updateIssue may change notes, or resolve; only the system moves OPEN/WAITING -&gt; IN_PROGRESS
+//  - emails are case-insensitive; the agent's email is its unique id
+//  - thread safety: every public IssueService method is synchronized (one lock for the whole service)
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.Predicate;
+
+// ---------- model ----------
+enum IssueType { PAYMENT, MUTUAL_FUND, GOLD, INSURANCE }
+
+// Issue lifecycle as a small state machine: each status lists where it may go next.
+enum IssueStatus {
+    OPEN, WAITING, IN_PROGRESS, RESOLVED;
+    boolean canMoveTo(IssueStatus next) {
+        switch (this) {
+            case OPEN:        return next == WAITING || next == IN_PROGRESS;
+            case WAITING:     return next == IN_PROGRESS;
+            case IN_PROGRESS: return next == RESOLVED;
+            default:          return false;                 // RESOLVED is terminal
+        }
+    }
+}
+
+class IssueException extends RuntimeException {
+    IssueException(String msg) { super(msg); }
+}
+
+final class Issue {
+    final String id, transactionId, subject, description, customerEmail;
+    final IssueType type;
+    private IssueStatus status = IssueStatus.OPEN;
+    private String agentId;                                  // null until assigned
+    private String resolution = "";
+
+    Issue(String id, String txnId, IssueType type, String subject, String description, String email) {
+        this.id = id; this.transactionId = txnId; this.type = type;
+        this.subject = subject; this.description = description; this.customerEmail = email;
+    }
+    IssueStatus status() { return status; }
+    String agentId() { return agentId; }
+    String resolution() { return resolution; }
+
+    void moveTo(IssueStatus next) {                          // every status change goes through here
+        if (!status.canMoveTo(next))
+            throw new IssueException(id + ": cannot move " + status + " -&gt; " + next);
+        status = next;
+    }
+    void setAgent(String agentId) { this.agentId = agentId; }
+    void setResolution(String r) { this.resolution = r == null ? "" : r; }
+    @Override public String toString() { return id + "[" + type + "," + status + (agentId == null ? "" : "," + agentId) + "]"; }
+}
+
+final class Agent {
+    final String id, name;                                   // id = agent email
+    final Set&lt;IssueType&gt; expertise;
+    private String currentIssue;                             // one issue at a time
+    private final Deque&lt;String&gt; waitlist = new ArrayDeque&lt;&gt;();
+    private final List&lt;String&gt; history = new ArrayList&lt;&gt;();  // resolved issue ids, in order
+
+    Agent(String id, String name, Collection&lt;IssueType&gt; expertise) {
+        this.id = id; this.name = name; this.expertise = EnumSet.copyOf(expertise);
+    }
+    boolean isFree() { return currentIssue == null; }
+    boolean canHandle(IssueType t) { return expertise.contains(t); }
+    int waitlistSize() { return waitlist.size(); }
+    String currentIssue() { return currentIssue; }
+    List&lt;String&gt; history() { return Collections.unmodifiableList(history); }
+
+    void start(String issueId) { currentIssue = issueId; }
+    void enqueue(String issueId) { waitlist.addLast(issueId); }
+    String finishCurrent() {                                 // returns next waiting issue id, or null
+        history.add(currentIssue);
+        currentIssue = waitlist.pollFirst();
+        return currentIssue;
+    }
+}
+
+// ---------- assignment strategies ----------
+interface AssignmentStrategy {
+    /** Pick an agent for the issue from agents that have the expertise; empty if none qualify. */
+    Optional&lt;Agent&gt; pick(Issue issue, List&lt;Agent&gt; experts);
+}
+
+/** Default: any free expert (first onboarded wins); if all are busy, the expert with the shortest waitlist. */
+final class FreeFirstStrategy implements AssignmentStrategy {
+    public Optional&lt;Agent&gt; pick(Issue issue, List&lt;Agent&gt; experts) {
+        for (Agent a : experts) if (a.isFree()) return Optional.of(a);
+        Agent best = null;                                   // everyone is busy: shortest waitlist wins
+        for (Agent a : experts) if (best == null || a.waitlistSize() &lt; best.waitlistSize()) best = a;
+        return Optional.ofNullable(best);
+    }
+}
+
+/** Alternative: rotate through experts per issue type, free or not (spreads load, ignores busyness). */
+final class RoundRobinStrategy implements AssignmentStrategy {
+    private final Map&lt;IssueType, Integer&gt; next = new EnumMap&lt;&gt;(IssueType.class);
+    public Optional&lt;Agent&gt; pick(Issue issue, List&lt;Agent&gt; experts) {
+        if (experts.isEmpty()) return Optional.empty();
+        int i = next.getOrDefault(issue.type, 0);
+        next.put(issue.type, i + 1);
+        return Optional.of(experts.get(i % experts.size()));
+    }
+}
+
+/** Follow-up: least loaded. Load = 1 for the current issue + the waitlist size; ties go to the first onboarded. */
+final class LeastLoadedStrategy implements AssignmentStrategy {
+    public Optional&lt;Agent&gt; pick(Issue issue, List&lt;Agent&gt; experts) {
+        Agent best = null;
+        int bestLoad = Integer.MAX_VALUE;
+        for (Agent a : experts) {
+            int load = (a.isFree() ? 0 : 1) + a.waitlistSize();
+            if (load &lt; bestLoad) { best = a; bestLoad = load; }
+        }
+        return Optional.ofNullable(best);
+    }
+}
+
+// ---------- filters (small Specification) ----------
+final class IssueFilters {
+    static Predicate&lt;Issue&gt; all() { return i -&gt; true; }
+    static Predicate&lt;Issue&gt; byEmail(String e) { return i -&gt; i.customerEmail.equalsIgnoreCase(e); }
+    static Predicate&lt;Issue&gt; byType(IssueType t) { return i -&gt; i.type == t; }
+    static Predicate&lt;Issue&gt; byStatus(IssueStatus s) { return i -&gt; i.status() == s; }
+    static Predicate&lt;Issue&gt; byAgent(String a) { return i -&gt; a.equals(i.agentId()); }
+}
+
+// ---------- service (facade) ----------
+final class IssueService {
+    private final Map&lt;String, Issue&gt; issues = new LinkedHashMap&lt;&gt;();
+    private final Map&lt;String, Agent&gt; agents = new LinkedHashMap&lt;&gt;();
+    private final AssignmentStrategy strategy;
+    private int seq = 0;
+
+    IssueService(AssignmentStrategy strategy) { this.strategy = strategy; }
+
+    synchronized Issue createIssue(String txnId, IssueType type, String subject, String desc, String email) {
+        if (txnId == null || txnId.isBlank() || email == null || !email.contains("@"))
+            throw new IssueException("transactionId and a valid email are required");
+        Issue issue = new Issue("I" + (++seq), txnId, type, subject, desc, email);
+        issues.put(issue.id, issue);
+        return issue;
+    }
+
+    synchronized Agent addAgent(String email, String name, List&lt;IssueType&gt; expertise) {
+        if (agents.containsKey(email)) throw new IssueException("agent exists: " + email);
+        if (expertise == null || expertise.isEmpty()) throw new IssueException("agent needs at least one issue type");
+        Agent a = new Agent(email, name, expertise);
+        agents.put(email, a);
+        return a;
+    }
+
+    /** Returns the chosen agent id, or empty if no agent has the expertise (issue stays OPEN). */
+    synchronized Optional&lt;String&gt; assignIssue(String issueId) {
+        Issue issue = get(issueId);
+        if (issue.status() != IssueStatus.OPEN) throw new IssueException(issueId + " already " + issue.status());
+        List&lt;Agent&gt; experts = new ArrayList&lt;&gt;();
+        for (Agent a : agents.values()) if (a.canHandle(issue.type)) experts.add(a);
+        Optional&lt;Agent&gt; chosen = strategy.pick(issue, experts);
+        if (!chosen.isPresent()) return Optional.empty();
+        Agent a = chosen.get();
+        issue.setAgent(a.id);
+        if (a.isFree()) { issue.moveTo(IssueStatus.IN_PROGRESS); a.start(issue.id); }
+        else            { issue.moveTo(IssueStatus.WAITING);     a.enqueue(issue.id); }
+        return Optional.of(a.id);
+    }
+
+    synchronized List&lt;Issue&gt; getIssues(Predicate&lt;Issue&gt; filter) {
+        List&lt;Issue&gt; out = new ArrayList&lt;&gt;();
+        for (Issue i : issues.values()) if (filter.test(i)) out.add(i);
+        return out;
+    }
+
+    /** RESOLVED delegates to resolveIssue; same status = update the notes. Other moves belong to the system
+     *  (assignment and the waitlist), so a caller cannot push WAITING -&gt; IN_PROGRESS by hand. */
+    synchronized void updateIssue(String issueId, IssueStatus status, String resolution) {
+        if (status == IssueStatus.RESOLVED) { resolveIssue(issueId, resolution); return; }
+        Issue issue = get(issueId);
+        if (status != issue.status())
+            throw new IssueException(issueId + ": only the system moves " + issue.status() + " -&gt; " + status);
+        issue.setResolution(resolution);
+    }
+
+    synchronized void resolveIssue(String issueId, String resolution) {
+        Issue issue = get(issueId);
+        if (issue.status() == IssueStatus.RESOLVED) throw new IssueException(issueId + " is already RESOLVED");
+        Agent a = issue.agentId() == null ? null : agents.get(issue.agentId());
+        if (a == null || !issueId.equals(a.currentIssue()))
+            throw new IssueException(issueId + " is not the issue its agent is working on");
+        issue.moveTo(IssueStatus.RESOLVED);
+        issue.setResolution(resolution);
+        String next = a.finishCurrent();                     // agent pulls the next waiting issue
+        if (next != null) issues.get(next).moveTo(IssueStatus.IN_PROGRESS);
+    }
+
+    synchronized Map&lt;String, List&lt;String&gt;&gt; viewAgentsWorkHistory() {
+        Map&lt;String, List&lt;String&gt;&gt; out = new LinkedHashMap&lt;&gt;();
+        for (Agent a : agents.values()) out.put(a.id, new ArrayList&lt;&gt;(a.history()));
+        return out;
+    }
+
+    synchronized Agent agent(String id) { return agents.get(id); }
+
+    private Issue get(String id) {
+        Issue i = issues.get(id);
+        if (i == null) throw new IssueException("no such issue: " + id);
+        return i;
+    }
+}
+
+// ---------- demo driver with checks ----------
+public class Main {
+    static int passed = 0;
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError("FAILED: " + what);
+        passed++;
+    }
+
+    public static void main(String[] args) throws Exception {
+        IssueService s = new IssueService(new FreeFirstStrategy());
+        Issue i1 = s.createIssue("T1", IssueType.PAYMENT, "Payment failed", "Money debited", "asha@test.com");
+        Issue i2 = s.createIssue("T2", IssueType.GOLD, "Gold not credited", "Bought 1g", "ben@test.com");
+        Issue i3 = s.createIssue("T3", IssueType.PAYMENT, "Pending txn", "Stuck 2 days", "ben@test.com");
+        Issue i4 = s.createIssue("T4", IssueType.INSURANCE, "Policy missing", "No PDF", "chitra@test.com");
+        Issue i5 = s.createIssue("T5", IssueType.GOLD, "Gold sell failed", "Error 500", "asha@test.com");
+        s.addAgent("a1@pp.com", "Agent1", Arrays.asList(IssueType.PAYMENT, IssueType.GOLD));
+        s.addAgent("a2@pp.com", "Agent2", Arrays.asList(IssueType.PAYMENT));
+        System.out.println("created " + s.getIssues(IssueFilters.all()));
+
+        for (Issue i : Arrays.asList(i1, i2, i3, i4, i5)) {
+            Optional&lt;String&gt; a = s.assignIssue(i.id);
+            System.out.println("assign " + i.id + " -&gt; " + (a.isPresent() ? a.get() : "no agent with expertise, stays OPEN"));
+        }
+        check(i1.status() == IssueStatus.IN_PROGRESS &amp;&amp; "a1@pp.com".equals(i1.agentId()), "I1 to free a1");
+        check(i2.status() == IssueStatus.WAITING &amp;&amp; "a1@pp.com".equals(i2.agentId()), "I2 waits on a1 (only gold expert)");
+        check(i3.status() == IssueStatus.IN_PROGRESS &amp;&amp; "a2@pp.com".equals(i3.agentId()), "I3 to free a2");
+        check(i4.status() == IssueStatus.OPEN, "I4 has no expert");
+        check(s.agent("a1@pp.com").waitlistSize() == 2, "a1 waitlist = I2, I5");
+
+        System.out.println("issues of ben@test.com: " + s.getIssues(IssueFilters.byEmail("ben@test.com")));
+        System.out.println("waiting gold issues:    " + s.getIssues(IssueFilters.byType(IssueType.GOLD).and(IssueFilters.byStatus(IssueStatus.WAITING))));
+        check(s.getIssues(IssueFilters.byEmail("BEN@test.com")).size() == 2, "filter by email ignores case");
+
+        s.resolveIssue("I1", "Refund initiated");
+        System.out.println("resolve I1 -&gt; a1 now on " + s.agent("a1@pp.com").currentIssue());
+        check(i2.status() == IssueStatus.IN_PROGRESS, "a1 picks I2 from its waitlist");
+        s.updateIssue("I3", IssueStatus.RESOLVED, "Bank reversed the txn");
+        s.resolveIssue("I2", "Gold credited");
+        s.resolveIssue("I5", "Sell retried");
+        check(s.agent("a1@pp.com").isFree(), "a1 free after waitlist drains");
+
+        try { s.resolveIssue("I1", "again"); check(false, "double resolve must fail"); }
+        catch (IssueException e) { System.out.println("rejected: " + e.getMessage()); passed++; }
+        try { s.updateIssue("I4", IssueStatus.RESOLVED, "x"); check(false, "resolve unassigned must fail"); }
+        catch (IssueException e) { System.out.println("rejected: " + e.getMessage()); passed++; }
+
+        s.updateIssue("I4", IssueStatus.OPEN, "Asked customer for policy number");
+        try { s.updateIssue("I4", IssueStatus.IN_PROGRESS, "x"); check(false, "manual move must fail"); }
+        catch (IssueException e) { System.out.println("rejected: " + e.getMessage()); passed++; }
+
+        s.addAgent("a3@pp.com", "Agent3", Arrays.asList(IssueType.INSURANCE));
+        System.out.println("assign I4 again -&gt; " + s.assignIssue("I4").get());
+        System.out.println("work history " + s.viewAgentsWorkHistory());
+        check(s.viewAgentsWorkHistory().get("a1@pp.com").equals(Arrays.asList("I1", "I2", "I5")), "a1 history in order");
+
+        // strategy swap: round robin spreads payment issues over a1 and a2 even when a1 is free
+        IssueService rr = new IssueService(new RoundRobinStrategy());
+        rr.addAgent("a1@pp.com", "Agent1", Arrays.asList(IssueType.PAYMENT));
+        rr.addAgent("a2@pp.com", "Agent2", Arrays.asList(IssueType.PAYMENT));
+        List&lt;String&gt; got = new ArrayList&lt;&gt;();
+        for (int k = 0; k &lt; 4; k++) got.add(rr.assignIssue(rr.createIssue("R" + k, IssueType.PAYMENT, "s", "d", "x@y.com").id).get());
+        System.out.println("round robin " + got);
+        check(got.equals(Arrays.asList("a1@pp.com", "a2@pp.com", "a1@pp.com", "a2@pp.com")), "round robin order");
+
+        // strategy swap: least loaded fills the agent with the smallest load (current + waitlist)
+        IssueService ll = new IssueService(new LeastLoadedStrategy());
+        ll.addAgent("a1@pp.com", "Agent1", Arrays.asList(IssueType.PAYMENT));
+        ll.addAgent("a2@pp.com", "Agent2", Arrays.asList(IssueType.PAYMENT));
+        List&lt;String&gt; got2 = new ArrayList&lt;&gt;();
+        for (int k = 0; k &lt; 5; k++) got2.add(ll.assignIssue(ll.createIssue("L" + k, IssueType.PAYMENT, "s", "d", "x@y.com").id).get());
+        System.out.println("least loaded " + got2);
+        check(got2.equals(Arrays.asList("a1@pp.com", "a2@pp.com", "a1@pp.com", "a2@pp.com", "a1@pp.com")), "least loaded order");
+
+        // concurrency: 8 threads create+assign 400 issues; each agent works on at most one
+        IssueService c = new IssueService(new FreeFirstStrategy());
+        for (int k = 0; k &lt; 5; k++) c.addAgent("c" + k + "@pp.com", "C" + k, Arrays.asList(IssueType.PAYMENT));
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        List&lt;Future&lt;?&gt;&gt; fs = new ArrayList&lt;&gt;();
+        for (int t = 0; t &lt; 8; t++) fs.add(pool.submit(() -&gt; {
+            for (int k = 0; k &lt; 50; k++) c.assignIssue(c.createIssue("C", IssueType.PAYMENT, "s", "d", "c@y.com").id);
+        }));
+        for (Future&lt;?&gt; f : fs) f.get();
+        pool.shutdown();
+        long inProgress = c.getIssues(IssueFilters.byStatus(IssueStatus.IN_PROGRESS)).size();
+        long waiting = c.getIssues(IssueFilters.byStatus(IssueStatus.WAITING)).size();
+        System.out.println("concurrent: in progress=" + inProgress + " waiting=" + waiting);
+        check(inProgress == 5 &amp;&amp; waiting == 395, "one issue per agent, rest waiting");
+
+        System.out.println("All " + passed + " checks passed");
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// Customer Issue Resolution - Go, one file. Run: go vet . &amp;&amp; go run .
+// Go has no classes: we use structs with methods, and interfaces for the swappable parts.
+// Thread safety: every public IssueService method locks one sync.Mutex (mu) at the top.
+// Go's Mutex cannot be locked twice by the same goroutine, so UpdateIssue calls the
+// private resolveLocked() instead of the public ResolveIssue().
+package main
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+)
+
+// ---------- model ----------
+
+type IssueType int
+
+const (
+	Payment IssueType = iota
+	MutualFund
+	Gold
+	Insurance
+)
+
+func (t IssueType) String() string {
+	return [...]string{"PAYMENT", "MUTUAL_FUND", "GOLD", "INSURANCE"}[t]
+}
+
+// IssueStatus is a small state machine: each status lists where it may go next.
+type IssueStatus int
+
+const (
+	Open IssueStatus = iota
+	Waiting
+	InProgress
+	Resolved
+)
+
+func (s IssueStatus) String() string {
+	return [...]string{"OPEN", "WAITING", "IN_PROGRESS", "RESOLVED"}[s]
+}
+
+func (s IssueStatus) CanMoveTo(next IssueStatus) bool {
+	switch s {
+	case Open:
+		return next == Waiting || next == InProgress
+	case Waiting:
+		return next == InProgress
+	case InProgress:
+		return next == Resolved
+	default:
+		return false // RESOLVED is terminal
+	}
+}
+
+type Issue struct {
+	ID, TransactionID, Subject, Description, CustomerEmail string
+	Type                                                   IssueType
+	status                                                 IssueStatus
+	agentID                                                string // "" until assigned
+	resolution                                             string
+}
+
+func (i *Issue) Status() IssueStatus { return i.status }
+func (i *Issue) AgentID() string     { return i.agentID }
+
+// moveTo: every status change goes through here.
+func (i *Issue) moveTo(next IssueStatus) error {
+	if !i.status.CanMoveTo(next) {
+		return fmt.Errorf("%s: cannot move %s -&gt; %s", i.ID, i.status, next)
+	}
+	i.status = next
+	return nil
+}
+
+func (i *Issue) String() string {
+	s := i.ID + "[" + i.Type.String() + "," + i.status.String()
+	if i.agentID != "" {
+		s += "," + i.agentID
+	}
+	return s + "]"
+}
+
+type Agent struct {
+	ID, Name     string // ID = agent email
+	expertise    map[IssueType]bool
+	currentIssue string   // "" = free; one issue at a time
+	waitlist     []string // FIFO of issue ids
+	history      []string // resolved issue ids, in order
+}
+
+func (a *Agent) IsFree() bool               { return a.currentIssue == "" }
+func (a *Agent) CanHandle(t IssueType) bool { return a.expertise[t] }
+func (a *Agent) WaitlistSize() int          { return len(a.waitlist) }
+func (a *Agent) CurrentIssue() string       { return a.currentIssue }
+func (a *Agent) start(issueID string)       { a.currentIssue = issueID }
+func (a *Agent) enqueue(issueID string)     { a.waitlist = append(a.waitlist, issueID) }
+
+// finishCurrent returns the next waiting issue id, or "".
+func (a *Agent) finishCurrent() string {
+	a.history = append(a.history, a.currentIssue)
+	a.currentIssue = ""
+	if len(a.waitlist) &gt; 0 {
+		a.currentIssue = a.waitlist[0]
+		a.waitlist = a.waitlist[1:]
+	}
+	return a.currentIssue
+}
+
+// ---------- assignment strategies ----------
+
+// AssignmentStrategy picks an agent from agents that have the expertise; nil if none qualify.
+type AssignmentStrategy interface {
+	Pick(issue *Issue, experts []*Agent) *Agent
+}
+
+// FreeFirstStrategy (default): any free expert (first onboarded wins);
+// if all are busy, the expert with the shortest waitlist.
+type FreeFirstStrategy struct{}
+
+func (FreeFirstStrategy) Pick(issue *Issue, experts []*Agent) *Agent {
+	for _, a := range experts {
+		if a.IsFree() {
+			return a
+		}
+	}
+	var best *Agent // everyone is busy: shortest waitlist wins
+	for _, a := range experts {
+		if best == nil || a.WaitlistSize() &lt; best.WaitlistSize() {
+			best = a
+		}
+	}
+	return best
+}
+
+// RoundRobinStrategy rotates through experts per issue type, free or not.
+type RoundRobinStrategy struct {
+	next map[IssueType]int
+}
+
+func (r *RoundRobinStrategy) Pick(issue *Issue, experts []*Agent) *Agent {
+	if len(experts) == 0 {
+		return nil
+	}
+	if r.next == nil {
+		r.next = map[IssueType]int{}
+	}
+	i := r.next[issue.Type]
+	r.next[issue.Type] = i + 1
+	return experts[i%len(experts)]
+}
+
+// LeastLoadedStrategy (follow-up). Load = 1 for the current issue + the waitlist size;
+// ties go to the first onboarded.
+type LeastLoadedStrategy struct{}
+
+func (LeastLoadedStrategy) Pick(issue *Issue, experts []*Agent) *Agent {
+	var best *Agent
+	bestLoad := 1 &lt;&lt; 30
+	for _, a := range experts {
+		load := a.WaitlistSize()
+		if !a.IsFree() {
+			load++
+		}
+		if load &lt; bestLoad {
+			best, bestLoad = a, load
+		}
+	}
+	return best
+}
+
+// ---------- filters (small Specification) ----------
+
+type Filter func(*Issue) bool
+
+func All() Filter { return func(*Issue) bool { return true } }
+func ByEmail(e string) Filter {
+	return func(i *Issue) bool { return strings.EqualFold(i.CustomerEmail, e) }
+}
+func ByType(t IssueType) Filter      { return func(i *Issue) bool { return i.Type == t } }
+func ByStatus(s IssueStatus) Filter  { return func(i *Issue) bool { return i.status == s } }
+func ByAgent(a string) Filter        { return func(i *Issue) bool { return i.agentID == a } }
+func (f Filter) And(g Filter) Filter { return func(i *Issue) bool { return f(i) &amp;&amp; g(i) } }
+
+// ---------- service (facade) ----------
+
+type IssueService struct {
+	mu         sync.Mutex // guards everything below, including each Agent's queue
+	issues     map[string]*Issue
+	issueOrder []string
+	agents     map[string]*Agent
+	agentOrder []string
+	strategy   AssignmentStrategy
+	seq        int
+}
+
+func NewIssueService(strategy AssignmentStrategy) *IssueService {
+	return &amp;IssueService{issues: map[string]*Issue{}, agents: map[string]*Agent{}, strategy: strategy}
+}
+
+func (s *IssueService) CreateIssue(txnID string, t IssueType, subject, desc, email string) (*Issue, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if strings.TrimSpace(txnID) == "" || !strings.Contains(email, "@") {
+		return nil, fmt.Errorf("transactionId and a valid email are required")
+	}
+	s.seq++
+	issue := &amp;Issue{ID: fmt.Sprintf("I%d", s.seq), TransactionID: txnID, Type: t,
+		Subject: subject, Description: desc, CustomerEmail: email}
+	s.issues[issue.ID] = issue
+	s.issueOrder = append(s.issueOrder, issue.ID)
+	return issue, nil
+}
+
+func (s *IssueService) AddAgent(email, name string, expertise []IssueType) (*Agent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.agents[email]; ok {
+		return nil, fmt.Errorf("agent exists: %s", email)
+	}
+	if len(expertise) == 0 {
+		return nil, fmt.Errorf("agent needs at least one issue type")
+	}
+	a := &amp;Agent{ID: email, Name: name, expertise: map[IssueType]bool{}}
+	for _, t := range expertise {
+		a.expertise[t] = true
+	}
+	s.agents[email] = a
+	s.agentOrder = append(s.agentOrder, email)
+	return a, nil
+}
+
+// AssignIssue returns the chosen agent id, or "" if no agent has the expertise (issue stays OPEN).
+func (s *IssueService) AssignIssue(issueID string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	issue, err := s.get(issueID)
+	if err != nil {
+		return "", err
+	}
+	if issue.status != Open {
+		return "", fmt.Errorf("%s already %s", issueID, issue.status)
+	}
+	var experts []*Agent
+	for _, id := range s.agentOrder {
+		if a := s.agents[id]; a.CanHandle(issue.Type) {
+			experts = append(experts, a)
+		}
+	}
+	a := s.strategy.Pick(issue, experts)
+	if a == nil {
+		return "", nil
+	}
+	issue.agentID = a.ID
+	if a.IsFree() {
+		_ = issue.moveTo(InProgress) // OPEN -&gt; IN_PROGRESS is always legal here
+		a.start(issue.ID)
+	} else {
+		_ = issue.moveTo(Waiting)
+		a.enqueue(issue.ID)
+	}
+	return a.ID, nil
+}
+
+func (s *IssueService) GetIssues(f Filter) []*Issue {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []*Issue
+	for _, id := range s.issueOrder {
+		if i := s.issues[id]; f(i) {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// UpdateIssue: RESOLVED resolves; same status = update the notes. Other moves belong to the
+// system (assignment and the waitlist), so a caller cannot push WAITING -&gt; IN_PROGRESS by hand.
+func (s *IssueService) UpdateIssue(issueID string, status IssueStatus, resolution string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if status == Resolved {
+		return s.resolveLocked(issueID, resolution)
+	}
+	issue, err := s.get(issueID)
+	if err != nil {
+		return err
+	}
+	if status != issue.status {
+		return fmt.Errorf("%s: only the system moves %s -&gt; %s", issueID, issue.status, status)
+	}
+	issue.resolution = resolution
+	return nil
+}
+
+func (s *IssueService) ResolveIssue(issueID, resolution string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resolveLocked(issueID, resolution)
+}
+
+// resolveLocked: the caller already holds mu.
+func (s *IssueService) resolveLocked(issueID, resolution string) error {
+	issue, err := s.get(issueID)
+	if err != nil {
+		return err
+	}
+	if issue.status == Resolved {
+		return fmt.Errorf("%s is already RESOLVED", issueID)
+	}
+	a := s.agents[issue.agentID]
+	if a == nil || a.currentIssue != issueID {
+		return fmt.Errorf("%s is not the issue its agent is working on", issueID)
+	}
+	if err := issue.moveTo(Resolved); err != nil {
+		return err
+	}
+	issue.resolution = resolution
+	if next := a.finishCurrent(); next != "" { // agent pulls the next waiting issue
+		_ = s.issues[next].moveTo(InProgress)
+	}
+	return nil
+}
+
+// ViewAgentsWorkHistory returns agent id -&gt; resolved issue ids, in onboarding order.
+func (s *IssueService) ViewAgentsWorkHistory() ([]string, map[string][]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string][]string{}
+	for _, id := range s.agentOrder {
+		out[id] = append([]string{}, s.agents[id].history...)
+	}
+	return append([]string{}, s.agentOrder...), out
+}
+
+func (s *IssueService) Agent(id string) *Agent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.agents[id]
+}
+
+func (s *IssueService) get(id string) (*Issue, error) {
+	i, ok := s.issues[id]
+	if !ok {
+		return nil, fmt.Errorf("no such issue: %s", id)
+	}
+	return i, nil
+}
+
+// ---------- demo driver with checks ----------
+
+var passed = 0
+
+func check(ok bool, what string) {
+	if !ok {
+		panic("FAILED: " + what)
+	}
+	passed++
+}
+
+// must stops the demo on an unexpected error.
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+// mustOK stops the demo if a call that should work returned an error.
+func mustOK(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+// list prints like Java's List.toString: [a, b, c]
+func list[T any](items []T) string {
+	parts := make([]string, len(items))
+	for k, x := range items {
+		parts[k] = fmt.Sprint(x)
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+func rejected(err error) {
+	if err == nil {
+		panic("FAILED: expected an error")
+	}
+	fmt.Println("rejected:", err)
+	passed++
+}
+
+func main() {
+	s := NewIssueService(FreeFirstStrategy{})
+	i1 := must(s.CreateIssue("T1", Payment, "Payment failed", "Money debited", "asha@test.com"))
+	i2 := must(s.CreateIssue("T2", Gold, "Gold not credited", "Bought 1g", "ben@test.com"))
+	i3 := must(s.CreateIssue("T3", Payment, "Pending txn", "Stuck 2 days", "ben@test.com"))
+	i4 := must(s.CreateIssue("T4", Insurance, "Policy missing", "No PDF", "chitra@test.com"))
+	i5 := must(s.CreateIssue("T5", Gold, "Gold sell failed", "Error 500", "asha@test.com"))
+	must(s.AddAgent("a1@pp.com", "Agent1", []IssueType{Payment, Gold}))
+	must(s.AddAgent("a2@pp.com", "Agent2", []IssueType{Payment}))
+	fmt.Println("created", list(s.GetIssues(All())))
+
+	for _, i := range []*Issue{i1, i2, i3, i4, i5} {
+		a := must(s.AssignIssue(i.ID))
+		if a == "" {
+			a = "no agent with expertise, stays OPEN"
+		}
+		fmt.Println("assign", i.ID, "-&gt;", a)
+	}
+	check(i1.Status() == InProgress &amp;&amp; i1.AgentID() == "a1@pp.com", "I1 to free a1")
+	check(i2.Status() == Waiting &amp;&amp; i2.AgentID() == "a1@pp.com", "I2 waits on a1 (only gold expert)")
+	check(i3.Status() == InProgress &amp;&amp; i3.AgentID() == "a2@pp.com", "I3 to free a2")
+	check(i4.Status() == Open, "I4 has no expert")
+	check(s.Agent("a1@pp.com").WaitlistSize() == 2, "a1 waitlist = I2, I5")
+
+	fmt.Println("issues of ben@test.com:", list(s.GetIssues(ByEmail("ben@test.com"))))
+	fmt.Println("waiting gold issues:   ", list(s.GetIssues(ByType(Gold).And(ByStatus(Waiting)))))
+	check(len(s.GetIssues(ByEmail("BEN@test.com"))) == 2, "filter by email ignores case")
+
+	mustOK(s.ResolveIssue("I1", "Refund initiated"))
+	fmt.Println("resolve I1 -&gt; a1 now on", s.Agent("a1@pp.com").CurrentIssue())
+	check(i2.Status() == InProgress, "a1 picks I2 from its waitlist")
+	mustOK(s.UpdateIssue("I3", Resolved, "Bank reversed the txn"))
+	mustOK(s.ResolveIssue("I2", "Gold credited"))
+	mustOK(s.ResolveIssue("I5", "Sell retried"))
+	check(s.Agent("a1@pp.com").IsFree(), "a1 free after waitlist drains")
+
+	rejected(s.ResolveIssue("I1", "again"))
+	rejected(s.UpdateIssue("I4", Resolved, "x"))
+	mustOK(s.UpdateIssue("I4", Open, "Asked customer for policy number"))
+	rejected(s.UpdateIssue("I4", InProgress, "x"))
+
+	must(s.AddAgent("a3@pp.com", "Agent3", []IssueType{Insurance}))
+	fmt.Println("assign I4 again -&gt;", must(s.AssignIssue("I4")))
+	ids, hist := s.ViewAgentsWorkHistory()
+	parts := []string{}
+	for _, id := range ids {
+		parts = append(parts, id+"="+list(hist[id]))
+	}
+	fmt.Println("work history {" + strings.Join(parts, ", ") + "}")
+	check(list(hist["a1@pp.com"]) == "[I1, I2, I5]", "a1 history in order")
+
+	// strategy swap: round robin spreads payment issues over a1 and a2 even when a1 is free
+	rr := NewIssueService(&amp;RoundRobinStrategy{})
+	must(rr.AddAgent("a1@pp.com", "Agent1", []IssueType{Payment}))
+	must(rr.AddAgent("a2@pp.com", "Agent2", []IssueType{Payment}))
+	got := []string{}
+	for k := 0; k &lt; 4; k++ {
+		i := must(rr.CreateIssue(fmt.Sprint("R", k), Payment, "s", "d", "x@y.com"))
+		got = append(got, must(rr.AssignIssue(i.ID)))
+	}
+	fmt.Println("round robin", list(got))
+	check(list(got) == "[a1@pp.com, a2@pp.com, a1@pp.com, a2@pp.com]", "round robin order")
+
+	// strategy swap: least loaded fills the agent with the smallest load (current + waitlist)
+	ll := NewIssueService(LeastLoadedStrategy{})
+	must(ll.AddAgent("a1@pp.com", "Agent1", []IssueType{Payment}))
+	must(ll.AddAgent("a2@pp.com", "Agent2", []IssueType{Payment}))
+	got2 := []string{}
+	for k := 0; k &lt; 5; k++ {
+		i := must(ll.CreateIssue(fmt.Sprint("L", k), Payment, "s", "d", "x@y.com"))
+		got2 = append(got2, must(ll.AssignIssue(i.ID)))
+	}
+	fmt.Println("least loaded", list(got2))
+	check(list(got2) == "[a1@pp.com, a2@pp.com, a1@pp.com, a2@pp.com, a1@pp.com]", "least loaded order")
+
+	// concurrency: 8 goroutines create+assign 400 issues; each agent works on at most one
+	c := NewIssueService(FreeFirstStrategy{})
+	for k := 0; k &lt; 5; k++ {
+		must(c.AddAgent(fmt.Sprintf("c%d@pp.com", k), fmt.Sprint("C", k), []IssueType{Payment}))
+	}
+	var wg sync.WaitGroup
+	for t := 0; t &lt; 8; t++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for k := 0; k &lt; 50; k++ {
+				i := must(c.CreateIssue("C", Payment, "s", "d", "c@y.com"))
+				must(c.AssignIssue(i.ID))
+			}
+		}()
+	}
+	wg.Wait()
+	inProgress := len(c.GetIssues(ByStatus(InProgress)))
+	waiting := len(c.GetIssues(ByStatus(Waiting)))
+	fmt.Printf("concurrent: in progress=%d waiting=%d\n", inProgress, waiting)
+	check(inProgress == 5 &amp;&amp; waiting == 395, "one issue per agent, rest waiting")
+
+	fmt.Printf("All %d checks passed\n", passed)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Customer Issue Resolution - C++14, one file.
+// Windows MinGW g++ 6.3:  g++ -std=c++14 -Wall -Wextra main.cpp -o main
+// Linux (real threads):   g++ -std=c++14 -Wall -Wextra -O2 -pthread -DHAVE_STD_MUTEX main.cpp -o main
+// Locking, as in the Java synchronized methods: every public IssueService method takes one mutex (mu_)
+// at the top with std::lock_guard. resolveIssue() marks the issue resolved AND pulls the next waiting
+// issue in the same critical section, so no other thread can grab the agent in between.
+// MinGW.org g++ 6.3 has no std::mutex or std::thread. Without HAVE_STD_MUTEX, Mutex below is a
+// do-nothing lock with the same lock()/unlock(), so the SAME code builds both ways; the thread test
+// runs only in the Linux build.
+#include &lt;cstdlib&gt;
+#include &lt;deque&gt;
+#include &lt;functional&gt;
+#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;mutex&gt;                                     // std::lock_guard (std::mutex only with HAVE_STD_MUTEX)
+#include &lt;set&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+#ifdef HAVE_STD_MUTEX
+#include &lt;thread&gt;
+using Mutex = std::mutex;
+#else
+struct Mutex { void lock() {} void unlock() {} };   // single-threaded build: no real lock needed
+#endif
+
+// ---------- model ----------
+enum class IssueType { PAYMENT, MUTUAL_FUND, GOLD, INSURANCE };
+enum class IssueStatus { OPEN, WAITING, IN_PROGRESS, RESOLVED };
+
+std::string name(IssueType t) {
+    const char* n[] = {"PAYMENT", "MUTUAL_FUND", "GOLD", "INSURANCE"};
+    return n[static_cast&lt;int&gt;(t)];
+}
+std::string name(IssueStatus s) {
+    const char* n[] = {"OPEN", "WAITING", "IN_PROGRESS", "RESOLVED"};
+    return n[static_cast&lt;int&gt;(s)];
+}
+
+// Issue lifecycle as a small state machine: each status lists where it may go next.
+bool canMoveTo(IssueStatus from, IssueStatus next) {
+    switch (from) {
+        case IssueStatus::OPEN:        return next == IssueStatus::WAITING || next == IssueStatus::IN_PROGRESS;
+        case IssueStatus::WAITING:     return next == IssueStatus::IN_PROGRESS;
+        case IssueStatus::IN_PROGRESS: return next == IssueStatus::RESOLVED;
+        default:                       return false;            // RESOLVED is terminal
+    }
+}
+
+struct IssueException : std::runtime_error {
+    explicit IssueException(const std::string&amp; msg) : std::runtime_error(msg) {}
+};
+
+struct Issue {
+    std::string id, transactionId, subject, description, customerEmail;
+    IssueType type = IssueType::PAYMENT;
+    IssueStatus status = IssueStatus::OPEN;
+    std::string agentId;                                        // "" until assigned
+    std::string resolution;
+
+    void moveTo(IssueStatus next) {                             // every status change goes through here
+        if (!canMoveTo(status, next))
+            throw IssueException(id + ": cannot move " + name(status) + " -&gt; " + name(next));
+        status = next;
+    }
+    std::string toString() const {
+        return id + "[" + name(type) + "," + name(status) + (agentId.empty() ? "" : "," + agentId) + "]";
+    }
+};
+
+struct Agent {
+    std::string id, name;                                       // id = agent email
+    std::set&lt;IssueType&gt; expertise;
+    std::string currentIssue;                                   // "" = free; one issue at a time
+    std::deque&lt;std::string&gt; waitlist;                           // FIFO of issue ids
+    std::vector&lt;std::string&gt; history;                           // resolved issue ids, in order
+
+    bool isFree() const { return currentIssue.empty(); }
+    bool canHandle(IssueType t) const { return expertise.count(t) &gt; 0; }
+    int waitlistSize() const { return static_cast&lt;int&gt;(waitlist.size()); }
+    std::string finishCurrent() {                               // returns next waiting issue id, or ""
+        history.push_back(currentIssue);
+        currentIssue.clear();
+        if (!waitlist.empty()) { currentIssue = waitlist.front(); waitlist.pop_front(); }
+        return currentIssue;
+    }
+};
+
+// ---------- assignment strategies ----------
+struct AssignmentStrategy {                                     // an interface: only pure virtual methods
+    virtual ~AssignmentStrategy() {}
+    // Pick an agent from agents that have the expertise; nullptr if none qualify.
+    virtual Agent* pick(const Issue&amp; issue, const std::vector&lt;Agent*&gt;&amp; experts) = 0;
+};
+
+// Default: any free expert (first onboarded wins); if all are busy, the expert with the shortest waitlist.
+struct FreeFirstStrategy : AssignmentStrategy {
+    Agent* pick(const Issue&amp;, const std::vector&lt;Agent*&gt;&amp; experts) override {
+        for (Agent* a : experts) if (a-&gt;isFree()) return a;
+        Agent* best = nullptr;                                  // everyone is busy: shortest waitlist wins
+        for (Agent* a : experts) if (!best || a-&gt;waitlistSize() &lt; best-&gt;waitlistSize()) best = a;
+        return best;
+    }
+};
+
+// Alternative: rotate through experts per issue type, free or not.
+struct RoundRobinStrategy : AssignmentStrategy {
+    std::map&lt;IssueType, int&gt; next;
+    Agent* pick(const Issue&amp; issue, const std::vector&lt;Agent*&gt;&amp; experts) override {
+        if (experts.empty()) return nullptr;
+        int i = next[issue.type]++;
+        return experts[i % experts.size()];
+    }
+};
+
+// Follow-up: least loaded. Load = 1 for the current issue + the waitlist size; ties go to the first onboarded.
+struct LeastLoadedStrategy : AssignmentStrategy {
+    Agent* pick(const Issue&amp;, const std::vector&lt;Agent*&gt;&amp; experts) override {
+        Agent* best = nullptr;
+        int bestLoad = 1 &lt;&lt; 30;
+        for (Agent* a : experts) {
+            int load = (a-&gt;isFree() ? 0 : 1) + a-&gt;waitlistSize();
+            if (load &lt; bestLoad) { best = a; bestLoad = load; }
+        }
+        return best;
+    }
+};
+
+// ---------- filters (small Specification) ----------
+using Filter = std::function&lt;bool(const Issue&amp;)&gt;;
+
+std::string lower(std::string s) {
+    for (char&amp; c : s) if (c &gt;= 'A' &amp;&amp; c &lt;= 'Z') c = static_cast&lt;char&gt;(c - 'A' + 'a');
+    return s;
+}
+Filter all() { return [](const Issue&amp;) { return true; }; }
+Filter byEmail(const std::string&amp; e) { return [e](const Issue&amp; i) { return lower(i.customerEmail) == lower(e); }; }
+Filter byType(IssueType t) { return [t](const Issue&amp; i) { return i.type == t; }; }
+Filter byStatus(IssueStatus s) { return [s](const Issue&amp; i) { return i.status == s; }; }
+Filter byAgent(const std::string&amp; a) { return [a](const Issue&amp; i) { return i.agentId == a; }; }
+Filter both(Filter f, Filter g) { return [f, g](const Issue&amp; i) { return f(i) &amp;&amp; g(i); }; }
+
+// ---------- service (facade) ----------
+class IssueService {
+    std::map&lt;std::string, Issue&gt; issues_;
+    std::vector&lt;std::string&gt; issueOrder_;                       // creation order
+    std::vector&lt;std::unique_ptr&lt;Agent&gt;&gt; agents_;                // onboarding order; stable addresses
+    std::unique_ptr&lt;AssignmentStrategy&gt; strategy_;
+    int seq_ = 0;
+    Mutex mu_;                                                  // guards everything above
+
+    Issue&amp; get(const std::string&amp; id) {
+        auto it = issues_.find(id);
+        if (it == issues_.end()) throw IssueException("no such issue: " + id);
+        return it-&gt;second;
+    }
+    Agent* findAgent(const std::string&amp; id) {
+        for (auto&amp; a : agents_) if (a-&gt;id == id) return a.get();
+        return nullptr;
+    }
+    void resolveLocked(const std::string&amp; issueId, const std::string&amp; resolution) {   // caller holds mu_
+        Issue&amp; issue = get(issueId);
+        if (issue.status == IssueStatus::RESOLVED) throw IssueException(issueId + " is already RESOLVED");
+        Agent* a = issue.agentId.empty() ? nullptr : findAgent(issue.agentId);
+        if (!a || a-&gt;currentIssue != issueId)
+            throw IssueException(issueId + " is not the issue its agent is working on");
+        issue.moveTo(IssueStatus::RESOLVED);
+        issue.resolution = resolution;
+        std::string next = a-&gt;finishCurrent();                  // agent pulls the next waiting issue
+        if (!next.empty()) get(next).moveTo(IssueStatus::IN_PROGRESS);
+    }
+
+public:
+    explicit IssueService(std::unique_ptr&lt;AssignmentStrategy&gt; s) : strategy_(std::move(s)) {}
+
+    std::string createIssue(const std::string&amp; txnId, IssueType type, const std::string&amp; subject,
+                            const std::string&amp; desc, const std::string&amp; email) {
+        std::lock_guard&lt;Mutex&gt; g(mu_);
+        if (txnId.empty() || email.find('@') == std::string::npos)
+            throw IssueException("transactionId and a valid email are required");
+        Issue i;
+        i.id = "I" + std::to_string(++seq_);
+        i.transactionId = txnId; i.type = type; i.subject = subject; i.description = desc; i.customerEmail = email;
+        issues_[i.id] = i;
+        issueOrder_.push_back(i.id);
+        return i.id;
+    }
+
+    void addAgent(const std::string&amp; email, const std::string&amp; nm, const std::set&lt;IssueType&gt;&amp; expertise) {
+        std::lock_guard&lt;Mutex&gt; g(mu_);
+        if (findAgent(email)) throw IssueException("agent exists: " + email);
+        if (expertise.empty()) throw IssueException("agent needs at least one issue type");
+        std::unique_ptr&lt;Agent&gt; a(new Agent());
+        a-&gt;id = email; a-&gt;name = nm; a-&gt;expertise = expertise;
+        agents_.push_back(std::move(a));
+    }
+
+    // Returns the chosen agent id, or "" if no agent has the expertise (issue stays OPEN).
+    std::string assignIssue(const std::string&amp; issueId) {
+        std::lock_guard&lt;Mutex&gt; g(mu_);
+        Issue&amp; issue = get(issueId);
+        if (issue.status != IssueStatus::OPEN) throw IssueException(issueId + " already " + name(issue.status));
+        std::vector&lt;Agent*&gt; experts;
+        for (auto&amp; a : agents_) if (a-&gt;canHandle(issue.type)) experts.push_back(a.get());
+        Agent* a = strategy_-&gt;pick(issue, experts);
+        if (!a) return "";
+        issue.agentId = a-&gt;id;
+        if (a-&gt;isFree()) { issue.moveTo(IssueStatus::IN_PROGRESS); a-&gt;currentIssue = issue.id; }
+        else             { issue.moveTo(IssueStatus::WAITING);     a-&gt;waitlist.push_back(issue.id); }
+        return a-&gt;id;
+    }
+
+    std::vector&lt;Issue&gt; getIssues(const Filter&amp; f) {             // copies: a safe snapshot
+        std::lock_guard&lt;Mutex&gt; g(mu_);
+        std::vector&lt;Issue&gt; out;
+        for (auto&amp; id : issueOrder_) if (f(issues_[id])) out.push_back(issues_[id]);
+        return out;
+    }
+
+    // RESOLVED resolves; same status = update the notes. Other moves belong to the system.
+    void updateIssue(const std::string&amp; issueId, IssueStatus status, const std::string&amp; resolution) {
+        std::lock_guard&lt;Mutex&gt; g(mu_);
+        if (status == IssueStatus::RESOLVED) { resolveLocked(issueId, resolution); return; }
+        Issue&amp; issue = get(issueId);
+        if (status != issue.status)
+            throw IssueException(issueId + ": only the system moves " + name(issue.status) + " -&gt; " + name(status));
+        issue.resolution = resolution;
+    }
+
+    void resolveIssue(const std::string&amp; issueId, const std::string&amp; resolution) {
+        std::lock_guard&lt;Mutex&gt; g(mu_);
+        resolveLocked(issueId, resolution);
+    }
+
+    // agent id -&gt; resolved issue ids, in onboarding order
+    std::vector&lt;std::pair&lt;std::string, std::vector&lt;std::string&gt;&gt;&gt; viewAgentsWorkHistory() {
+        std::lock_guard&lt;Mutex&gt; g(mu_);
+        std::vector&lt;std::pair&lt;std::string, std::vector&lt;std::string&gt;&gt;&gt; out;
+        for (auto&amp; a : agents_) out.push_back(std::make_pair(a-&gt;id, a-&gt;history));
+        return out;
+    }
+
+    Issue issue(const std::string&amp; id) { std::lock_guard&lt;Mutex&gt; g(mu_); return get(id); }
+    Agent agent(const std::string&amp; id) { std::lock_guard&lt;Mutex&gt; g(mu_); return *findAgent(id); }
+};
+
+// ---------- demo driver with checks ----------
+static int passed = 0;
+void check(bool ok, const char* what) {
+    if (!ok) { std::cerr &lt;&lt; "FAILED: " &lt;&lt; what &lt;&lt; "\n"; std::exit(1); }
+    ++passed;
+}
+
+// list prints like Java's List.toString: [a, b, c]
+std::string list(const std::vector&lt;std::string&gt;&amp; v) {
+    std::string s = "[";
+    for (size_t k = 0; k &lt; v.size(); k++) s += (k ? ", " : "") + v[k];
+    return s + "]";
+}
+std::string list(const std::vector&lt;Issue&gt;&amp; v) {
+    std::vector&lt;std::string&gt; parts;
+    for (auto&amp; i : v) parts.push_back(i.toString());
+    return list(parts);
+}
+
+int main() {
+    using T = IssueType;
+    using S = IssueStatus;
+    IssueService s(std::unique_ptr&lt;AssignmentStrategy&gt;(new FreeFirstStrategy()));
+    s.createIssue("T1", T::PAYMENT, "Payment failed", "Money debited", "asha@test.com");
+    s.createIssue("T2", T::GOLD, "Gold not credited", "Bought 1g", "ben@test.com");
+    s.createIssue("T3", T::PAYMENT, "Pending txn", "Stuck 2 days", "ben@test.com");
+    s.createIssue("T4", T::INSURANCE, "Policy missing", "No PDF", "chitra@test.com");
+    s.createIssue("T5", T::GOLD, "Gold sell failed", "Error 500", "asha@test.com");
+    s.addAgent("a1@pp.com", "Agent1", {T::PAYMENT, T::GOLD});
+    s.addAgent("a2@pp.com", "Agent2", {T::PAYMENT});
+    std::cout &lt;&lt; "created " &lt;&lt; list(s.getIssues(all())) &lt;&lt; "\n";
+
+    for (const char* id : {"I1", "I2", "I3", "I4", "I5"}) {
+        std::string a = s.assignIssue(id);
+        std::cout &lt;&lt; "assign " &lt;&lt; id &lt;&lt; " -&gt; " &lt;&lt; (a.empty() ? "no agent with expertise, stays OPEN" : a) &lt;&lt; "\n";
+    }
+    check(s.issue("I1").status == S::IN_PROGRESS &amp;&amp; s.issue("I1").agentId == "a1@pp.com", "I1 to free a1");
+    check(s.issue("I2").status == S::WAITING &amp;&amp; s.issue("I2").agentId == "a1@pp.com", "I2 waits on a1 (only gold expert)");
+    check(s.issue("I3").status == S::IN_PROGRESS &amp;&amp; s.issue("I3").agentId == "a2@pp.com", "I3 to free a2");
+    check(s.issue("I4").status == S::OPEN, "I4 has no expert");
+    check(s.agent("a1@pp.com").waitlistSize() == 2, "a1 waitlist = I2, I5");
+
+    std::cout &lt;&lt; "issues of ben@test.com: " &lt;&lt; list(s.getIssues(byEmail("ben@test.com"))) &lt;&lt; "\n";
+    std::cout &lt;&lt; "waiting gold issues:    " &lt;&lt; list(s.getIssues(both(byType(T::GOLD), byStatus(S::WAITING)))) &lt;&lt; "\n";
+    check(s.getIssues(byEmail("BEN@test.com")).size() == 2, "filter by email ignores case");
+
+    s.resolveIssue("I1", "Refund initiated");
+    std::cout &lt;&lt; "resolve I1 -&gt; a1 now on " &lt;&lt; s.agent("a1@pp.com").currentIssue &lt;&lt; "\n";
+    check(s.issue("I2").status == S::IN_PROGRESS, "a1 picks I2 from its waitlist");
+    s.updateIssue("I3", S::RESOLVED, "Bank reversed the txn");
+    s.resolveIssue("I2", "Gold credited");
+    s.resolveIssue("I5", "Sell retried");
+    check(s.agent("a1@pp.com").isFree(), "a1 free after waitlist drains");
+
+    try { s.resolveIssue("I1", "again"); check(false, "double resolve must fail"); }
+    catch (const IssueException&amp; e) { std::cout &lt;&lt; "rejected: " &lt;&lt; e.what() &lt;&lt; "\n"; ++passed; }
+    try { s.updateIssue("I4", S::RESOLVED, "x"); check(false, "resolve unassigned must fail"); }
+    catch (const IssueException&amp; e) { std::cout &lt;&lt; "rejected: " &lt;&lt; e.what() &lt;&lt; "\n"; ++passed; }
+    s.updateIssue("I4", S::OPEN, "Asked customer for policy number");
+    try { s.updateIssue("I4", S::IN_PROGRESS, "x"); check(false, "manual move must fail"); }
+    catch (const IssueException&amp; e) { std::cout &lt;&lt; "rejected: " &lt;&lt; e.what() &lt;&lt; "\n"; ++passed; }
+
+    s.addAgent("a3@pp.com", "Agent3", {T::INSURANCE});
+    std::cout &lt;&lt; "assign I4 again -&gt; " &lt;&lt; s.assignIssue("I4") &lt;&lt; "\n";
+    auto hist = s.viewAgentsWorkHistory();
+    std::cout &lt;&lt; "work history {";
+    for (size_t k = 0; k &lt; hist.size(); k++) std::cout &lt;&lt; (k ? ", " : "") &lt;&lt; hist[k].first &lt;&lt; "=" &lt;&lt; list(hist[k].second);
+    std::cout &lt;&lt; "}\n";
+    check(list(hist[0].second) == "[I1, I2, I5]", "a1 history in order");
+
+    // strategy swap: round robin spreads payment issues over a1 and a2 even when a1 is free
+    IssueService rr(std::unique_ptr&lt;AssignmentStrategy&gt;(new RoundRobinStrategy()));
+    rr.addAgent("a1@pp.com", "Agent1", {T::PAYMENT});
+    rr.addAgent("a2@pp.com", "Agent2", {T::PAYMENT});
+    std::vector&lt;std::string&gt; got;
+    for (int k = 0; k &lt; 4; k++) got.push_back(rr.assignIssue(rr.createIssue("R" + std::to_string(k), T::PAYMENT, "s", "d", "x@y.com")));
+    std::cout &lt;&lt; "round robin " &lt;&lt; list(got) &lt;&lt; "\n";
+    check(list(got) == "[a1@pp.com, a2@pp.com, a1@pp.com, a2@pp.com]", "round robin order");
+
+    // strategy swap: least loaded fills the agent with the smallest load (current + waitlist)
+    IssueService ll(std::unique_ptr&lt;AssignmentStrategy&gt;(new LeastLoadedStrategy()));
+    ll.addAgent("a1@pp.com", "Agent1", {T::PAYMENT});
+    ll.addAgent("a2@pp.com", "Agent2", {T::PAYMENT});
+    std::vector&lt;std::string&gt; got2;
+    for (int k = 0; k &lt; 5; k++) got2.push_back(ll.assignIssue(ll.createIssue("L" + std::to_string(k), T::PAYMENT, "s", "d", "x@y.com")));
+    std::cout &lt;&lt; "least loaded " &lt;&lt; list(got2) &lt;&lt; "\n";
+    check(list(got2) == "[a1@pp.com, a2@pp.com, a1@pp.com, a2@pp.com, a1@pp.com]", "least loaded order");
+
+#ifdef HAVE_STD_MUTEX
+    // concurrency: 8 threads create+assign 400 issues; each agent works on at most one
+    IssueService c(std::unique_ptr&lt;AssignmentStrategy&gt;(new FreeFirstStrategy()));
+    for (int k = 0; k &lt; 5; k++) c.addAgent("c" + std::to_string(k) + "@pp.com", "C" + std::to_string(k), {T::PAYMENT});
+    std::vector&lt;std::thread&gt; threads;
+    for (int t = 0; t &lt; 8; t++)
+        threads.emplace_back([&amp;c] {
+            for (int k = 0; k &lt; 50; k++) c.assignIssue(c.createIssue("C", T::PAYMENT, "s", "d", "c@y.com"));
+        });
+    for (auto&amp; t : threads) t.join();
+    size_t inProgress = c.getIssues(byStatus(S::IN_PROGRESS)).size();
+    size_t waiting = c.getIssues(byStatus(S::WAITING)).size();
+    std::cout &lt;&lt; "concurrent: in progress=" &lt;&lt; inProgress &lt;&lt; " waiting=" &lt;&lt; waiting &lt;&lt; "\n";
+    check(inProgress == 5 &amp;&amp; waiting == 395, "one issue per agent, rest waiting");
+#else
+    std::cout &lt;&lt; "concurrent: skipped (this compiler has no std::thread)\n";
+#endif
+
+    std::cout &lt;&lt; "All " &lt;&lt; passed &lt;&lt; " checks passed\n";
+    return 0;
+}</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li><code>IssueStatus.canMoveTo</code> is the table of allowed moves. <code>Issue.moveTo</code> is the only code that changes a status.</li>
+    <li><code>Agent</code> keeps its current issue, its FIFO waitlist and its history. <code>finishCurrent</code> moves the current issue to history and starts the next waiting one.</li>
+    <li><code>assignIssue</code> collects the experts, asks the strategy, then either starts the issue (agent free) or puts it on the waitlist (agent busy).</li>
+    <li><code>resolveIssue</code> checks the issue is really the agent's current one, marks it RESOLVED and starts the next one, all under the same lock.</li>
+    <li>Go's lock cannot be taken twice by the same caller, so <code>UpdateIssue</code> calls the private <code>resolveLocked</code> (lock already held) instead of the public <code>ResolveIssue</code>. C++ does the same. Java's <code>synchronized</code> can be re-entered, so Java just calls <code>resolveIssue</code>.</li>
+    <li><code>main</code> runs the demo and counts checks. The last part starts 8 threads that create and assign 400 issues at once, then proves exactly 5 are in progress (one per agent).</li>
+  </ul>
+  <h3>Run it</h3>
+  <p>C++ note: this machine has g++ 6.3 (MinGW, for Windows), which has no <code>std::mutex</code> or <code>std::thread</code>. So by default the file uses a do-nothing lock and skips the thread test. On Linux, add <code>-pthread -DHAVE_STD_MUTEX</code>: the same lines then use a real <code>std::mutex</code> and 8 real threads. Both builds were run. The Linux build was also run with ThreadSanitizer (a tool that reports race conditions) and it found none.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre class="terminal"><code>$ javac -d out Main.java &amp;&amp; java -cp out Main
+created [I1[PAYMENT,OPEN], I2[GOLD,OPEN], I3[PAYMENT,OPEN], I4[INSURANCE,OPEN], I5[GOLD,OPEN]]
+assign I1 -&gt; a1@pp.com
+assign I2 -&gt; a1@pp.com
+assign I3 -&gt; a2@pp.com
+assign I4 -&gt; no agent with expertise, stays OPEN
+assign I5 -&gt; a1@pp.com
+issues of ben@test.com: [I2[GOLD,WAITING,a1@pp.com], I3[PAYMENT,IN_PROGRESS,a2@pp.com]]
+waiting gold issues:    [I2[GOLD,WAITING,a1@pp.com], I5[GOLD,WAITING,a1@pp.com]]
+resolve I1 -&gt; a1 now on I2
+rejected: I1 is already RESOLVED
+rejected: I4 is not the issue its agent is working on
+rejected: I4: only the system moves OPEN -&gt; IN_PROGRESS
+assign I4 again -&gt; a3@pp.com
+work history {a1@pp.com=[I1, I2, I5], a2@pp.com=[I3], a3@pp.com=[]}
+round robin [a1@pp.com, a2@pp.com, a1@pp.com, a2@pp.com]
+least loaded [a1@pp.com, a2@pp.com, a1@pp.com, a2@pp.com, a1@pp.com]
+concurrent: in progress=5 waiting=395
+All 15 checks passed</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre class="terminal"><code>$ go vet . &amp;&amp; go run .
+created [I1[PAYMENT,OPEN], I2[GOLD,OPEN], I3[PAYMENT,OPEN], I4[INSURANCE,OPEN], I5[GOLD,OPEN]]
+assign I1 -&gt; a1@pp.com
+assign I2 -&gt; a1@pp.com
+assign I3 -&gt; a2@pp.com
+assign I4 -&gt; no agent with expertise, stays OPEN
+assign I5 -&gt; a1@pp.com
+issues of ben@test.com: [I2[GOLD,WAITING,a1@pp.com], I3[PAYMENT,IN_PROGRESS,a2@pp.com]]
+waiting gold issues:    [I2[GOLD,WAITING,a1@pp.com], I5[GOLD,WAITING,a1@pp.com]]
+resolve I1 -&gt; a1 now on I2
+rejected: I1 is already RESOLVED
+rejected: I4 is not the issue its agent is working on
+rejected: I4: only the system moves OPEN -&gt; IN_PROGRESS
+assign I4 again -&gt; a3@pp.com
+work history {a1@pp.com=[I1, I2, I5], a2@pp.com=[I3], a3@pp.com=[]}
+round robin [a1@pp.com, a2@pp.com, a1@pp.com, a2@pp.com]
+least loaded [a1@pp.com, a2@pp.com, a1@pp.com, a2@pp.com, a1@pp.com]
+concurrent: in progress=5 waiting=395
+All 15 checks passed</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre class="terminal"><code>$ g++ -std=c++14 -Wall -Wextra -O2 -pthread -DHAVE_STD_MUTEX main.cpp -o main &amp;&amp; ./main    # Linux, g++ 13.3: real threads
+created [I1[PAYMENT,OPEN], I2[GOLD,OPEN], I3[PAYMENT,OPEN], I4[INSURANCE,OPEN], I5[GOLD,OPEN]]
+assign I1 -&gt; a1@pp.com
+assign I2 -&gt; a1@pp.com
+assign I3 -&gt; a2@pp.com
+assign I4 -&gt; no agent with expertise, stays OPEN
+assign I5 -&gt; a1@pp.com
+issues of ben@test.com: [I2[GOLD,WAITING,a1@pp.com], I3[PAYMENT,IN_PROGRESS,a2@pp.com]]
+waiting gold issues:    [I2[GOLD,WAITING,a1@pp.com], I5[GOLD,WAITING,a1@pp.com]]
+resolve I1 -&gt; a1 now on I2
+rejected: I1 is already RESOLVED
+rejected: I4 is not the issue its agent is working on
+rejected: I4: only the system moves OPEN -&gt; IN_PROGRESS
+assign I4 again -&gt; a3@pp.com
+work history {a1@pp.com=[I1, I2, I5], a2@pp.com=[I3], a3@pp.com=[]}
+round robin [a1@pp.com, a2@pp.com, a1@pp.com, a2@pp.com]
+least loaded [a1@pp.com, a2@pp.com, a1@pp.com, a2@pp.com, a1@pp.com]
+concurrent: in progress=5 waiting=395
+All 15 checks passed
+
+$ g++ -std=c++14 -Wall -Wextra main.cpp -o main &amp;&amp; ./main | tail -2    # Windows MinGW g++ 6.3: no std::thread, no thread test
+concurrent: skipped (this compiler has no std::thread)
+All 14 checks passed</code></pre>
+    </div>
+  </div>
+  <div class="callout note"><p>Read the output next to the state diagram. I2 and I5 wait on a1, because a1 is the only GOLD expert. I4 stays OPEN until an INSURANCE agent is added. Resolving I1 makes a1 start I2 by itself. And 400 assignments from 8 threads over 5 agents end with exactly 5 in progress and 395 waiting.</p></div>

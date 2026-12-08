@@ -1,0 +1,806 @@
+
+  <h2>Full code</h2>
+  <p>The program is the same in all three languages, and all three print exactly the same lines. It ends with its own checks (31 of them). Step 7 runs 20 000 transfers on 8 threads at once, with 1 in 4 keys repeated, and then checks every rule. The 10-minute reading path:</p>
+  <div class="callout tip"><ol><li><code>main</code>: deposits, failures, transfers, an undo, the 20 000-transfer test, the timeout.</li><li><code>begin</code>: the idempotency key is claimed in one atomic step.</li><li><code>post</code>: both wallets locked in id order, debit, credit, two ledger lines. This is the heart.</li><li><code>UpiAdapter</code>, <code>CardAdapter</code>, <code>GatewayRouter</code>: Adapter plus Strategy over the payment SDKs.</li><li>Skip on first read: the enums and the money formatting.</li></ol></div>
+
+  <h3>Step 1: claim the key (<code>begin</code>)</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">    private Transaction begin(String key, TxnType type, String from, String to, long amount, String reversalOf) {
+        if (amount &lt;= 0) throw new WalletException("amount must be positive");
+        Transaction prev = byKey.get(key);              // quick path for a plain retry
+        Transaction fresh = null;
+        if (prev == null) {
+            fresh = new Transaction("T" + txnIds.incrementAndGet(), key, type, from, to, amount, reversalOf);
+            prev = byKey.putIfAbsent(key, fresh);       // atomic: only one request can win the key
+        }
+        if (prev != null) {
+            if (!prev.samePayload(type, from, to, amount)) throw new IdempotencyConflict(key);
+            return prev;                                // repeat: no second charge, no second posting
+        }
+        byId.put(fresh.id, fresh);
+        return fresh;
+    }</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">func (s *WalletService) begin(key string, ty TxnType, from, to string, amount int64, reversalOf string) (*Transaction, error) {
+	if amount &lt;= 0 {
+		return nil, errors.New("amount must be positive")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if prev, ok := s.byKey[key]; ok {
+		if !prev.samePayload(ty, from, to, amount) {
+			return nil, &amp;IdempotencyConflict{Key: key}
+		}
+		return prev, nil // repeat: no second charge, no second posting
+	}
+	s.txnIDs++
+	t := &amp;Transaction{ID: fmt.Sprintf("T%d", s.txnIDs), Key: key, Type: ty, From: from, To: to,
+		Amount: amount, ReversalOf: reversalOf}
+	s.byKey[key] = t
+	s.byID[t.ID] = t
+	return t, nil
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">    TxnPtr begin(const std::string&amp; key, TxnType type, const std::string&amp; from, const std::string&amp; to,
+                 long long amount, const std::string&amp; reversalOf) {
+        if (amount &lt;= 0) throw WalletError("amount must be positive");
+        LockGuard g(mu_);
+        auto it = byKey_.find(key);
+        if (it != byKey_.end()) {
+            if (!it-&gt;second-&gt;samePayload(type, from, to, amount)) throw IdempotencyConflict(key);
+            return it-&gt;second;                            // repeat: no second charge, no second posting
+        }
+        TxnPtr t = std::make_shared&lt;Transaction&gt;("T" + std::to_string(++txnIds_), key, type, from, to, amount, reversalOf);
+        byKey_[key] = t;
+        byId_[t-&gt;id] = t;
+        return t;
+    }</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li>An amount of 0 or less is a wrong call, so it is refused at once.</li>
+    <li>If the key is already known and the request is the same, the old transaction is returned: no second charge, no second posting.</li>
+    <li>If the key is known but the request is different (say, another amount), it is a conflict and is refused.</li>
+    <li>Otherwise a new PENDING transaction is stored under the key. Java uses <code>putIfAbsent</code> (add only if the key is missing, as one atomic step) on a <code>ConcurrentHashMap</code> (a map many threads can use safely). Go and C++ do the look-up and the insert under one lock. Either way, only one request can win a key.</li>
+  </ul>
+
+  <h3>Step 2: move the money (<code>post</code>)</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">    private void post(Transaction t, String fromId, String toId, long amount) {
+        Wallet from = wallet(fromId), to = wallet(toId);
+        Wallet first = from.id.compareTo(to.id) &lt; 0 ? from : to;
+        Wallet second = (first == from) ? to : from;
+        synchronized (first) {
+            synchronized (second) {
+                if (!from.apply(Direction.DEBIT, amount)) {          // the only step that can fail
+                    t.failureReason = "insufficient funds"; t.status = TxnStatus.FAILED; return;
+                }
+                to.apply(Direction.CREDIT, amount);                  // cannot fail
+                synchronized (ledger) {
+                    ledger.add(new LedgerEntry(++seq, t.id, from.id, Direction.DEBIT, amount, from.balance()));
+                    ledger.add(new LedgerEntry(++seq, t.id, to.id, Direction.CREDIT, amount, to.balance()));
+                }
+                t.status = TxnStatus.SUCCESS;
+            }
+        }
+    }</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">func (s *WalletService) post(t *Transaction, fromID, toID string, amount int64) {
+	from, _ := s.Wallet(fromID)
+	to, _ := s.Wallet(toID)
+	first, second := from, to
+	if to.ID &lt; from.ID {
+		first, second = to, from
+	}
+	first.mu.Lock()
+	defer first.mu.Unlock()
+	second.mu.Lock()
+	defer second.mu.Unlock()
+	if !from.apply(Debit, amount) { // the only step that can fail
+		t.FailureReason, t.Status = "insufficient funds", Failed
+		return
+	}
+	to.apply(Credit, amount) // cannot fail
+	s.ledgerMu.Lock()
+	s.seq++
+	s.ledger = append(s.ledger, LedgerEntry{s.seq, t.ID, from.ID, Debit, amount, from.balance})
+	s.seq++
+	s.ledger = append(s.ledger, LedgerEntry{s.seq, t.ID, to.ID, Credit, amount, to.balance})
+	s.ledgerMu.Unlock()
+	t.Status = Success
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">    void post(Transaction&amp; t, const std::string&amp; fromId, const std::string&amp; toId, long long amount) {
+        Wallet&amp; from = wallet(fromId);
+        Wallet&amp; to = wallet(toId);
+        Wallet&amp; first = from.id &lt; to.id ? from : to;
+        Wallet&amp; second = (&amp;first == &amp;from) ? to : from;
+        LockGuard g1(first.mu);
+        LockGuard g2(second.mu);
+        if (!from.apply(Direction::DEBIT, amount)) {      // the only step that can fail
+            t.failureReason = "insufficient funds"; t.status = TxnStatus::FAILED; return;
+        }
+        to.apply(Direction::CREDIT, amount);              // cannot fail
+        {
+            LockGuard g3(ledgerMu_);
+            ledger_.push_back(LedgerEntry{++seq_, t.id, from.id, Direction::DEBIT, amount, from.balance});
+            ledger_.push_back(LedgerEntry{++seq_, t.id, to.id, Direction::CREDIT, amount, to.balance});
+        }
+        t.status = TxnStatus::SUCCESS;
+    }</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li><code>first</code> is the wallet with the smaller id. Both locks are always taken in that order, whichever way the money goes. This is what prevents deadlock.</li>
+    <li>The debit is the only step that can fail (too little money). If it fails, the transaction becomes FAILED and nothing has changed.</li>
+    <li>The credit cannot fail. Then the two ledger lines are added under the ledger's own small lock.</li>
+    <li>Only then does the status become SUCCESS. Because both wallet locks are held the whole time, nobody can see a half-done transfer.</li>
+    <li>Java's <code>synchronized (x) { }</code> locks object <code>x</code> for the block. Go uses <code>mu.Lock()</code> with <code>defer mu.Unlock()</code> (<code>defer</code> runs the unlock when the function returns). C++ uses a small <code>LockGuard</code> that unlocks at the end of the <code>{ }</code> block.</li>
+  </ul>
+
+  <h3>Step 3: one adapter (<code>UpiAdapter</code>)</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">final class UpiAdapter implements PaymentGateway {
+    private final FakeUpiSdk sdk;
+    UpiAdapter(FakeUpiSdk sdk) { this.sdk = sdk; }
+    public ChargeResult charge(String vpa, long paise, String key) {
+        String r;
+        try { r = sdk.collect(vpa, Money.fmt(paise), key); }      // paise -&gt; rupee string, our name -&gt; theirs
+        catch (FakeUpiSdk.Timeout e) { return ChargeResult.unknown(e.getMessage()); }
+        if (r.startsWith("SUCCESS:")) return ChargeResult.success(r.substring(8));
+        return ChargeResult.failed(r);
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">type UpiAdapter struct{ sdk *FakeUpiSdk }
+
+func (a UpiAdapter) Charge(vpa string, paise int64, key string) ChargeResult {
+	r, err := a.sdk.Collect(vpa, Fmt(paise), key) // paise -&gt; rupee string, our name -&gt; theirs
+	if err != nil {
+		return ChargeResult{Unknown: true, Reason: err.Error()}
+	}
+	if strings.HasPrefix(r, "SUCCESS:") {
+		return ChargeResult{OK: true, Ref: r[len("SUCCESS:"):]}
+	}
+	return ChargeResult{Reason: r}
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">class UpiAdapter : public PaymentGateway {
+    FakeUpiSdk&amp; sdk_;
+public:
+    explicit UpiAdapter(FakeUpiSdk&amp; sdk) : sdk_(sdk) {}
+    ChargeResult charge(const std::string&amp; vpa, long long paise, const std::string&amp; key) override {
+        std::string r;
+        try { r = sdk_.collect(vpa, fmt(paise), key); }            // paise -&gt; rupee string, our name -&gt; theirs
+        catch (const FakeUpiSdk::Timeout&amp; e) { return ChargeResult::unknownOutcome(e.what()); }
+        if (r.compare(0, 8, "SUCCESS:") == 0) return ChargeResult::success(r.substr(8));
+        return ChargeResult::failed(r);
+    }
+};</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li>The UPI SDK wants rupees as text, so the adapter converts paise to a string like <code>"1000.00"</code>.</li>
+    <li>The SDK answers with text such as <code>"SUCCESS:upi_1"</code> or <code>"ERR_INVALID_VPA"</code>. The adapter turns that into our <code>ChargeResult</code>: success with a reference, or failed with a reason.</li>
+    <li>A timeout from the SDK becomes the third result, "unknown". The service then keeps the deposit PENDING.</li>
+  </ul>
+
+  <details class="scenario">
+    <summary>Java, Go and C++ side by side: the language features this code uses</summary>
+    <p>Go has no classes and no inheritance. A Go <code>struct</code> holds the data, methods are attached to it, and a type "implements" an interface just by having the right methods. The table maps each idea.</p>
+    <div class="table-wrap"><table class="table">
+      <thead><tr><th>Idea</th><th>Java</th><th>Go</th><th>C++</th></tr></thead>
+      <tbody>
+        <tr><td>"Implements the interface"</td><td><code>implements PaymentGateway</code></td><td>nothing to write: having the <code>Charge</code> method is enough</td><td><code>: public PaymentGateway</code> (inherit) and <code>override</code></td></tr>
+        <tr><td>A fixed list of named values (<b>enum</b>)</td><td><code>enum TxnStatus { PENDING, ... }</code></td><td><code>type TxnStatus int</code> plus <code>const ( ... iota )</code> (<code>iota</code> counts 0, 1, 2 ...)</td><td><code>enum class TxnStatus { ... }</code></td></tr>
+        <tr><td>A small unnamed function (a <a href="{{BASE}}interview/glossary#lambda">lambda</a>)</td><td><code>e -&gt; e.dir == Direction.CREDIT</code></td><td><code>func(e LedgerEntry) bool { return e.Dir == Credit }</code></td><td><code>[](const LedgerEntry&amp; e) { return e.dir == Direction::CREDIT; }</code></td></tr>
+        <tr><td>Only one thread at a time (a <a href="{{BASE}}interview/glossary#mutex">lock</a>)</td><td><code>synchronized (w) { ... }</code></td><td><code>w.mu.Lock()</code> then <code>defer w.mu.Unlock()</code></td><td><code>LockGuard g(w.mu)</code>: locks now, unlocks at the end of the block</td></tr>
+        <tr><td>A map many threads can use</td><td><code>ConcurrentHashMap</code></td><td>a plain <code>map</code> plus a <code>sync.Mutex</code></td><td><code>std::map</code> plus a mutex</td></tr>
+        <tr><td>"This is not allowed"</td><td><code>throw new WalletException(..)</code></td><td>return an <code>error</code> value as the last result</td><td><code>throw WalletError(..)</code></td></tr>
+        <tr><td>Who frees an object</td><td>the garbage collector, when nobody uses it</td><td>the garbage collector, same as Java</td><td><code>std::shared_ptr</code> / <code>std::unique_ptr</code>: freed automatically when the last owner goes away</td></tr>
+        <tr><td>Many things at once</td><td><code>ExecutorService</code> (a pool of threads)</td><td><code>go f()</code> starts a <b>goroutine</b> (a light thread); <code>sync.WaitGroup</code> waits for them</td><td><code>std::thread</code>, then <code>join()</code> to wait</td></tr>
+      </tbody>
+    </table></div>
+  </details>
+
+  <h3 id="full-programs">The full programs</h3>
+  <p>The same files live in <code>lld-code/lld-case-digital-wallet/</code> in this repo (one file per language). Each one was compiled and run, and the output further down is the real output. The file is long, so it is shown in three parts, in file order.</p>
+  <h3 id="code-part-1">Part 1: the model and the payment gateways</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// Digital wallet: double-entry ledger, idempotency keys, reversal, and payment gateways (Adapter + Strategy).
+// Build and run: javac -d out Main.java &amp;&amp; java -cp out Main
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+import java.util.function.Predicate;
+
+// ================= model =================
+enum TxnType { DEPOSIT, WITHDRAW, TRANSFER, REVERSAL }
+enum TxnStatus { PENDING, SUCCESS, FAILED, REVERSED }
+enum Direction { DEBIT, CREDIT }                 // DEBIT = money goes out, CREDIT = money comes in
+enum PaymentMethod { UPI, CARD }
+
+final class Money {
+    // Money is kept as whole paise (1 rupee = 100 paise) in a long. This turns 123456 into "1234.56".
+    static String fmt(long paise) {
+        long a = Math.abs(paise);
+        return (paise &lt; 0 ? "-" : "") + a / 100 + "." + String.format("%02d", a % 100);
+    }
+}
+
+final class Wallet {
+    final String id, owner;
+    final boolean system;              // system wallets (the bank) may go negative
+    private long balance;              // paise; changed only while holding this wallet's lock
+    Wallet(String id, String owner, boolean system) { this.id = id; this.owner = owner; this.system = system; }
+    long balance() { synchronized (this) { return balance; } }
+    // Caller holds the lock. Returns false (and changes nothing) if a user wallet has too little money.
+    boolean apply(Direction d, long amount) {
+        if (d == Direction.DEBIT) {
+            if (!system &amp;&amp; balance &lt; amount) return false;
+            balance -= amount;
+        } else {
+            balance += amount;
+        }
+        return true;
+    }
+}
+
+final class LedgerEntry {                            // one line in the notebook; never changed after it is written
+    final long seq; final String txnId, walletId; final Direction dir; final long amount, balanceAfter;
+    LedgerEntry(long seq, String txnId, String walletId, Direction dir, long amount, long balanceAfter) {
+        this.seq = seq; this.txnId = txnId; this.walletId = walletId; this.dir = dir; this.amount = amount; this.balanceAfter = balanceAfter;
+    }
+    public String toString() { return String.format("#%d %-8s %-6s %10s  bal %10s", seq, txnId, dir, Money.fmt(amount), Money.fmt(balanceAfter)); }
+}
+
+final class Transaction {
+    final String id, idempotencyKey, from, to; final TxnType type; final long amount; final String reversalOf;
+    volatile TxnStatus status = TxnStatus.PENDING;   // volatile: other threads see the newest value
+    volatile String failureReason, gatewayRef;
+    Transaction(String id, String key, TxnType type, String from, String to, long amount, String reversalOf) {
+        this.id = id; this.idempotencyKey = key; this.type = type; this.from = from; this.to = to; this.amount = amount; this.reversalOf = reversalOf;
+    }
+    boolean samePayload(TxnType t, String f, String to2, long amt) {
+        return type == t &amp;&amp; Objects.equals(from, f) &amp;&amp; Objects.equals(to, to2) &amp;&amp; amount == amt;
+    }
+    public String toString() {
+        return id + " " + type + " " + Money.fmt(amount) + " " + status + (failureReason != null ? " (" + failureReason + ")" : "");
+    }
+}
+
+class WalletException extends RuntimeException { WalletException(String m) { super(m); } }
+class IdempotencyConflict extends WalletException { IdempotencyConflict(String k) { super("key " + k + " reused with a different request"); } }
+
+// ================= payment gateway: Adapter + Strategy =================
+final class ChargeResult {
+    final boolean ok, unknown; final String ref, reason;
+    private ChargeResult(boolean ok, boolean unknown, String ref, String reason) {
+        this.ok = ok; this.unknown = unknown; this.ref = ref; this.reason = reason;
+    }
+    static ChargeResult success(String ref) { return new ChargeResult(true, false, ref, null); }
+    static ChargeResult failed(String reason) { return new ChargeResult(false, false, null, reason); }
+    // Timeout or lost reply: the money may or may not have moved. Neither success nor failure.
+    static ChargeResult unknown(String reason) { return new ChargeResult(false, true, null, reason); }
+}
+
+// Our own interface. Every provider is adapted to it.
+interface PaymentGateway { ChargeResult charge(String source, long paise, String idempotencyKey); }
+
+// Pretend UPI company code: takes rupee strings, answers with status strings, uses its own method name.
+// Like real providers it charges only once per requestId. It can be told to "time out":
+// the money moves but the reply is lost, so the caller cannot tell success from failure.
+final class FakeUpiSdk {
+    static final class Timeout extends Exception { Timeout() { super("UPI gateway timeout"); } }
+    private final Map&lt;String, String&gt; done = new ConcurrentHashMap&lt;&gt;();   // requestId -&gt; payment reference
+    private final AtomicInteger refs = new AtomicInteger();
+    private volatile boolean dropNextReply;
+    void timeoutNextReply() { dropNextReply = true; }
+    int charges() { return done.size(); }
+    String collect(String vpa, String rupees, String requestId) throws Timeout {
+        if (!vpa.contains("@")) return "ERR_INVALID_VPA";
+        String ref = done.computeIfAbsent(requestId, id -&gt; "upi_" + refs.incrementAndGet());  // charge once per id
+        if (dropNextReply) { dropNextReply = false; throw new Timeout(); }                   // charged, reply lost
+        return "SUCCESS:" + ref;
+    }
+}
+
+// Pretend card company code: two steps (authorize, then capture), throws an exception on decline.
+final class FakeCardSdk {
+    static final class Declined extends Exception { Declined(String m) { super(m); } }
+    String authorize(String cardToken, long cents) throws Declined {
+        if (cardToken.endsWith("declined")) throw new Declined("card declined by issuer");
+        return "auth_" + cardToken;
+    }
+    String capture(String authId) { return "cap_" + authId; }
+}
+
+final class UpiAdapter implements PaymentGateway {
+    private final FakeUpiSdk sdk;
+    UpiAdapter(FakeUpiSdk sdk) { this.sdk = sdk; }
+    public ChargeResult charge(String vpa, long paise, String key) {
+        String r;
+        try { r = sdk.collect(vpa, Money.fmt(paise), key); }      // paise -&gt; rupee string, our name -&gt; theirs
+        catch (FakeUpiSdk.Timeout e) { return ChargeResult.unknown(e.getMessage()); }
+        if (r.startsWith("SUCCESS:")) return ChargeResult.success(r.substring(8));
+        return ChargeResult.failed(r);
+    }
+}
+
+final class CardAdapter implements PaymentGateway {
+    private final FakeCardSdk sdk;
+    CardAdapter(FakeCardSdk sdk) { this.sdk = sdk; }
+    public ChargeResult charge(String token, long paise, String key) {
+        try { return ChargeResult.success(sdk.capture(sdk.authorize(token, paise))); }   // two calls -&gt; one
+        catch (FakeCardSdk.Declined e) { return ChargeResult.failed(e.getMessage()); }   // exception -&gt; result
+    }
+}
+
+// Strategy picker: which gateway for which method, plus a per-payment limit for each method.
+final class GatewayRouter {
+    private final Map&lt;PaymentMethod, PaymentGateway&gt; gateways = new EnumMap&lt;&gt;(PaymentMethod.class);
+    private final Map&lt;PaymentMethod, Long&gt; maxPerTxn = new EnumMap&lt;&gt;(PaymentMethod.class);
+    GatewayRouter register(PaymentMethod m, PaymentGateway g, long maxPaise) { gateways.put(m, g); maxPerTxn.put(m, maxPaise); return this; }
+    PaymentGateway pick(PaymentMethod m, long paise) {
+        PaymentGateway g = gateways.get(m);
+        if (g == null) throw new WalletException(m + " not supported");
+        if (paise &gt; maxPerTxn.get(m)) throw new WalletException(m + " limit is " + Money.fmt(maxPerTxn.get(m)));
+        return g;
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// Digital wallet: double-entry ledger, idempotency keys, reversal, and payment gateways (Adapter + Strategy).
+// Run: go run .
+package main
+
+import (
+	"errors"
+	"fmt"
+	"math/rand"
+	"sort"
+	"strings"
+	"sync"
+)
+
+// ================= model =================
+
+type TxnType int
+
+const (
+	Deposit TxnType = iota // iota counts 0, 1, 2, ...
+	Withdraw
+	Transfer
+	Reversal
+)
+
+func (t TxnType) String() string {
+	return [...]string{"DEPOSIT", "WITHDRAW", "TRANSFER", "REVERSAL"}[t]
+}
+
+type TxnStatus int
+
+const (
+	Pending TxnStatus = iota
+	Success
+	Failed
+	Reversed
+)
+
+func (s TxnStatus) String() string { return [...]string{"PENDING", "SUCCESS", "FAILED", "REVERSED"}[s] }
+
+type Direction int // Debit = money goes out, Credit = money comes in
+
+const (
+	Debit Direction = iota
+	Credit
+)
+
+func (d Direction) String() string { return [...]string{"DEBIT", "CREDIT"}[d] }
+
+type PaymentMethod int
+
+const (
+	UPI PaymentMethod = iota
+	Card
+)
+
+func (m PaymentMethod) String() string { return [...]string{"UPI", "CARD"}[m] }
+
+// Fmt shows whole paise (1 rupee = 100 paise) as rupees: 123456 -&gt; "1234.56".
+func Fmt(paise int64) string {
+	sign, a := "", paise
+	if paise &lt; 0 {
+		sign, a = "-", -paise
+	}
+	return fmt.Sprintf("%s%d.%02d", sign, a/100, a%100)
+}
+
+type Wallet struct {
+	ID, Owner string
+	System    bool       // system wallets (the bank) may go negative
+	mu        sync.Mutex // guards balance
+	balance   int64      // paise
+}
+
+func (w *Wallet) Balance() int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.balance
+}
+
+// apply: caller holds the lock. Returns false (and changes nothing) if a user wallet has too little money.
+func (w *Wallet) apply(d Direction, amount int64) bool {
+	if d == Debit {
+		if !w.System &amp;&amp; w.balance &lt; amount {
+			return false
+		}
+		w.balance -= amount
+	} else {
+		w.balance += amount
+	}
+	return true
+}
+
+// LedgerEntry is one line in the notebook; never changed after it is written.
+type LedgerEntry struct {
+	Seq                  int64
+	TxnID, WalletID      string
+	Dir                  Direction
+	Amount, BalanceAfter int64
+}
+
+func (e LedgerEntry) String() string {
+	return fmt.Sprintf("#%d %-8s %-6s %10s  bal %10s", e.Seq, e.TxnID, e.Dir, Fmt(e.Amount), Fmt(e.BalanceAfter))
+}
+
+type Transaction struct {
+	ID, Key, From, To string
+	Type              TxnType
+	Amount            int64
+	ReversalOf        string
+	mu                sync.Mutex // a duplicate request waits on this, then sees the result
+	Status            TxnStatus
+	FailureReason     string
+	GatewayRef        string
+}
+
+func (t *Transaction) samePayload(ty TxnType, from, to string, amt int64) bool {
+	return t.Type == ty &amp;&amp; t.From == from &amp;&amp; t.To == to &amp;&amp; t.Amount == amt
+}
+
+func (t *Transaction) String() string {
+	s := fmt.Sprintf("%s %s %s %s", t.ID, t.Type, Fmt(t.Amount), t.Status)
+	if t.FailureReason != "" {
+		s += " (" + t.FailureReason + ")"
+	}
+	return s
+}
+
+// IdempotencyConflict: the same key came back with a different request.
+type IdempotencyConflict struct{ Key string }
+
+func (e *IdempotencyConflict) Error() string {
+	return "key " + e.Key + " reused with a different request"
+}
+
+// ================= payment gateway: Adapter + Strategy =================
+
+type ChargeResult struct {
+	OK, Unknown bool // Unknown: timeout or lost reply; the money may or may not have moved
+	Ref, Reason string
+}
+
+// PaymentGateway is our own interface. Every provider is adapted to it.
+type PaymentGateway interface {
+	Charge(source string, paise int64, idempotencyKey string) ChargeResult
+}
+
+var errUpiTimeout = errors.New("UPI gateway timeout")
+
+// FakeUpiSdk: pretend UPI company code. Rupee strings, status strings, its own method name.
+// It charges only once per requestId, and it can be told to lose one reply after charging.
+type FakeUpiSdk struct {
+	mu            sync.Mutex
+	done          map[string]string // requestId -&gt; payment reference
+	dropNextReply bool
+}
+
+func NewFakeUpiSdk() *FakeUpiSdk { return &amp;FakeUpiSdk{done: map[string]string{}} }
+
+func (s *FakeUpiSdk) TimeoutNextReply() { s.mu.Lock(); s.dropNextReply = true; s.mu.Unlock() }
+func (s *FakeUpiSdk) Charges() int      { s.mu.Lock(); defer s.mu.Unlock(); return len(s.done) }
+
+func (s *FakeUpiSdk) Collect(vpa, rupees, requestID string) (string, error) {
+	if !strings.Contains(vpa, "@") {
+		return "ERR_INVALID_VPA", nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ref, seen := s.done[requestID]
+	if !seen { // charge once per id
+		ref = fmt.Sprintf("upi_%d", len(s.done)+1)
+		s.done[requestID] = ref
+	}
+	if s.dropNextReply { // charged, reply lost
+		s.dropNextReply = false
+		return "", errUpiTimeout
+	}
+	return "SUCCESS:" + ref, nil
+}
+
+// FakeCardSdk: pretend card company code. Two steps (authorize, then capture); an error on decline.
+type FakeCardSdk struct{}
+
+func (FakeCardSdk) Authorize(cardToken string, cents int64) (string, error) {
+	if strings.HasSuffix(cardToken, "declined") {
+		return "", errors.New("card declined by issuer")
+	}
+	return "auth_" + cardToken, nil
+}
+func (FakeCardSdk) Capture(authID string) string { return "cap_" + authID }
+
+type UpiAdapter struct{ sdk *FakeUpiSdk }
+
+func (a UpiAdapter) Charge(vpa string, paise int64, key string) ChargeResult {
+	r, err := a.sdk.Collect(vpa, Fmt(paise), key) // paise -&gt; rupee string, our name -&gt; theirs
+	if err != nil {
+		return ChargeResult{Unknown: true, Reason: err.Error()}
+	}
+	if strings.HasPrefix(r, "SUCCESS:") {
+		return ChargeResult{OK: true, Ref: r[len("SUCCESS:"):]}
+	}
+	return ChargeResult{Reason: r}
+}
+
+type CardAdapter struct{ sdk FakeCardSdk }
+
+func (a CardAdapter) Charge(token string, paise int64, key string) ChargeResult {
+	auth, err := a.sdk.Authorize(token, paise)
+	if err != nil {
+		return ChargeResult{Reason: err.Error()} // error -&gt; result
+	}
+	return ChargeResult{OK: true, Ref: a.sdk.Capture(auth)} // two calls -&gt; one
+}
+
+// GatewayRouter is the Strategy picker: which gateway for which method, plus a per-payment limit.
+type GatewayRouter struct {
+	gateways  map[PaymentMethod]PaymentGateway
+	maxPerTxn map[PaymentMethod]int64
+}
+
+func NewGatewayRouter() *GatewayRouter {
+	return &amp;GatewayRouter{gateways: map[PaymentMethod]PaymentGateway{}, maxPerTxn: map[PaymentMethod]int64{}}
+}
+
+func (r *GatewayRouter) Register(m PaymentMethod, g PaymentGateway, maxPaise int64) *GatewayRouter {
+	r.gateways[m] = g
+	r.maxPerTxn[m] = maxPaise
+	return r
+}
+
+func (r *GatewayRouter) Pick(m PaymentMethod, paise int64) (PaymentGateway, error) {
+	g, ok := r.gateways[m]
+	if !ok {
+		return nil, fmt.Errorf("%s not supported", m)
+	}
+	if paise &gt; r.maxPerTxn[m] {
+		return nil, fmt.Errorf("%s limit is %s", m, Fmt(r.maxPerTxn[m]))
+	}
+	return g, nil
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Digital wallet: double-entry ledger, idempotency keys, reversal, and payment gateways (Adapter + Strategy). C++14.
+// Windows (MinGW g++ 6.3): g++ -std=c++14 -Wall -Wextra main.cpp -o main
+// Linux:                   g++ -std=c++14 -Wall -Wextra -pthread -DHAVE_STD_MUTEX main.cpp -o main
+#include &lt;algorithm&gt;
+#include &lt;cstdio&gt;
+#include &lt;cstdlib&gt;
+#include &lt;functional&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;random&gt;
+#include &lt;set&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+// Locking: with -DHAVE_STD_MUTEX the lock is a real std::mutex and step 7 uses real threads.
+// MinGW.org g++ 6.3 on Windows has no std::mutex or std::thread, so there the lock is an empty class
+// with the same lock()/unlock(), and step 7 runs its 8 workers one after another. The SAME code compiles both ways.
+#ifdef HAVE_STD_MUTEX
+#include &lt;mutex&gt;
+#include &lt;thread&gt;
+typedef std::mutex Mutex;
+#else
+struct Mutex { void lock() {} void unlock() {} };
+#endif
+
+// Holds the lock until the end of the { } block, then releases it (even if an exception is thrown).
+class LockGuard {
+    Mutex&amp; m_;
+public:
+    explicit LockGuard(Mutex&amp; m) : m_(m) { m_.lock(); }
+    ~LockGuard() { m_.unlock(); }
+};
+
+// ================= model =================
+enum class TxnType { DEPOSIT, WITHDRAW, TRANSFER, REVERSAL };
+enum class TxnStatus { PENDING, SUCCESS, FAILED, REVERSED };
+enum class Direction { DEBIT, CREDIT };          // DEBIT = money goes out, CREDIT = money comes in
+enum class PaymentMethod { UPI, CARD };
+
+const char* str(TxnType t) { const char* n[] = {"DEPOSIT", "WITHDRAW", "TRANSFER", "REVERSAL"}; return n[(int)t]; }
+const char* str(TxnStatus s) { const char* n[] = {"PENDING", "SUCCESS", "FAILED", "REVERSED"}; return n[(int)s]; }
+const char* str(Direction d) { return d == Direction::DEBIT ? "DEBIT" : "CREDIT"; }
+const char* str(PaymentMethod m) { return m == PaymentMethod::UPI ? "UPI" : "CARD"; }
+
+// Money is kept as whole paise (1 rupee = 100 paise). This turns 123456 into "1234.56".
+std::string fmt(long long paise) {
+    long long a = paise &lt; 0 ? -paise : paise;
+    std::string cents = std::to_string(a % 100);
+    return (paise &lt; 0 ? "-" : "") + std::to_string(a / 100) + "." + (cents.size() &lt; 2 ? "0" + cents : cents);
+}
+
+struct Wallet {
+    std::string id, owner;
+    bool system;                 // system wallets (the bank) may go negative
+    Mutex mu;                    // guards balance
+    long long balance = 0;       // paise
+    Wallet(const std::string&amp; i, const std::string&amp; o, bool s) : id(i), owner(o), system(s) {}
+    long long getBalance() { LockGuard g(mu); return balance; }
+    // Caller holds the lock. Returns false (and changes nothing) if a user wallet has too little money.
+    bool apply(Direction d, long long amount) {
+        if (d == Direction::DEBIT) {
+            if (!system &amp;&amp; balance &lt; amount) return false;
+            balance -= amount;
+        } else {
+            balance += amount;
+        }
+        return true;
+    }
+};
+
+struct LedgerEntry {             // one line in the notebook; never changed after it is written
+    long long seq; std::string txnId, walletId; Direction dir; long long amount, balanceAfter;
+    std::string toString() const {
+        char buf[128];
+        std::snprintf(buf, sizeof buf, "#%s %-8s %-6s %10s  bal %10s", std::to_string(seq).c_str(), txnId.c_str(),
+                      str(dir), fmt(amount).c_str(), fmt(balanceAfter).c_str());
+        return buf;
+    }
+};
+
+struct Transaction {
+    std::string id, key; TxnType type; std::string from, to; long long amount; std::string reversalOf;
+    Mutex mu;                    // a duplicate request waits on this, then sees the result
+    TxnStatus status = TxnStatus::PENDING;
+    std::string failureReason, gatewayRef;
+    Transaction(const std::string&amp; i, const std::string&amp; k, TxnType t, const std::string&amp; f, const std::string&amp; to2,
+                long long amt, const std::string&amp; rev) : id(i), key(k), type(t), from(f), to(to2), amount(amt), reversalOf(rev) {}
+    bool samePayload(TxnType t, const std::string&amp; f, const std::string&amp; to2, long long amt) const {
+        return type == t &amp;&amp; from == f &amp;&amp; to == to2 &amp;&amp; amount == amt;
+    }
+    std::string toString() const {
+        std::string s = id + " " + str(type) + " " + fmt(amount) + " " + str(status);
+        if (!failureReason.empty()) s += " (" + failureReason + ")";
+        return s;
+    }
+};
+typedef std::shared_ptr&lt;Transaction&gt; TxnPtr;
+
+struct WalletError : std::runtime_error { explicit WalletError(const std::string&amp; m) : std::runtime_error(m) {} };
+struct IdempotencyConflict : WalletError {
+    explicit IdempotencyConflict(const std::string&amp; k) : WalletError("key " + k + " reused with a different request") {}
+};
+
+// ================= payment gateway: Adapter + Strategy =================
+struct ChargeResult {
+    bool ok, unknown;            // unknown: timeout or lost reply; the money may or may not have moved
+    std::string ref, reason;
+    static ChargeResult success(const std::string&amp; r) { return ChargeResult{true, false, r, ""}; }
+    static ChargeResult failed(const std::string&amp; why) { return ChargeResult{false, false, "", why}; }
+    static ChargeResult unknownOutcome(const std::string&amp; why) { return ChargeResult{false, true, "", why}; }
+};
+
+// Our own interface. Every provider is adapted to it.
+class PaymentGateway {
+public:
+    virtual ~PaymentGateway() = default;
+    virtual ChargeResult charge(const std::string&amp; source, long long paise, const std::string&amp; idempotencyKey) = 0;
+};
+
+// Pretend UPI company code: rupee strings, status strings, its own method name.
+// It charges only once per requestId, and it can be told to lose one reply after charging.
+class FakeUpiSdk {
+    Mutex mu_;
+    std::map&lt;std::string, std::string&gt; done_;   // requestId -&gt; payment reference
+    bool dropNextReply_ = false;
+public:
+    struct Timeout : std::runtime_error { Timeout() : std::runtime_error("UPI gateway timeout") {} };
+    void timeoutNextReply() { LockGuard g(mu_); dropNextReply_ = true; }
+    int charges() { LockGuard g(mu_); return (int)done_.size(); }
+    std::string collect(const std::string&amp; vpa, const std::string&amp; rupees, const std::string&amp; requestId) {
+        (void)rupees;
+        if (vpa.find('@') == std::string::npos) return "ERR_INVALID_VPA";
+        LockGuard g(mu_);
+        if (!done_.count(requestId)) done_[requestId] = "upi_" + std::to_string(done_.size() + 1);  // charge once per id
+        if (dropNextReply_) { dropNextReply_ = false; throw Timeout(); }                             // charged, reply lost
+        return "SUCCESS:" + done_[requestId];
+    }
+};
+
+// Pretend card company code: two steps (authorize, then capture), throws on decline.
+class FakeCardSdk {
+public:
+    struct Declined : std::runtime_error { explicit Declined(const std::string&amp; m) : std::runtime_error(m) {} };
+    std::string authorize(const std::string&amp; cardToken, long long cents) {
+        (void)cents;
+        const std::string tail = "declined";
+        if (cardToken.size() &gt;= tail.size() &amp;&amp; cardToken.compare(cardToken.size() - tail.size(), tail.size(), tail) == 0)
+            throw Declined("card declined by issuer");
+        return "auth_" + cardToken;
+    }
+    std::string capture(const std::string&amp; authId) { return "cap_" + authId; }
+};
+
+class UpiAdapter : public PaymentGateway {
+    FakeUpiSdk&amp; sdk_;
+public:
+    explicit UpiAdapter(FakeUpiSdk&amp; sdk) : sdk_(sdk) {}
+    ChargeResult charge(const std::string&amp; vpa, long long paise, const std::string&amp; key) override {
+        std::string r;
+        try { r = sdk_.collect(vpa, fmt(paise), key); }            // paise -&gt; rupee string, our name -&gt; theirs
+        catch (const FakeUpiSdk::Timeout&amp; e) { return ChargeResult::unknownOutcome(e.what()); }
+        if (r.compare(0, 8, "SUCCESS:") == 0) return ChargeResult::success(r.substr(8));
+        return ChargeResult::failed(r);
+    }
+};
+
+class CardAdapter : public PaymentGateway {
+    FakeCardSdk sdk_;
+public:
+    ChargeResult charge(const std::string&amp; token, long long paise, const std::string&amp; key) override {
+        (void)key;
+        try { return ChargeResult::success(sdk_.capture(sdk_.authorize(token, paise))); }    // two calls -&gt; one
+        catch (const FakeCardSdk::Declined&amp; e) { return ChargeResult::failed(e.what()); }      // exception -&gt; result
+    }
+};
+
+// Strategy picker: which gateway for which method, plus a per-payment limit for each method.
+class GatewayRouter {
+    std::map&lt;PaymentMethod, std::shared_ptr&lt;PaymentGateway&gt;&gt; gateways_;
+    std::map&lt;PaymentMethod, long long&gt; maxPerTxn_;
+public:
+    GatewayRouter&amp; add(PaymentMethod m, std::shared_ptr&lt;PaymentGateway&gt; g, long long maxPaise) {
+        gateways_[m] = g; maxPerTxn_[m] = maxPaise; return *this;
+    }
+    PaymentGateway&amp; pick(PaymentMethod m, long long paise) {
+        auto it = gateways_.find(m);
+        if (it == gateways_.end()) throw WalletError(std::string(str(m)) + " not supported");
+        if (paise &gt; maxPerTxn_[m]) throw WalletError(std::string(str(m)) + " limit is " + fmt(maxPerTxn_[m]));
+        return *it-&gt;second;
+    }
+};</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li>The model: enums for type, status, direction and method; <code>Wallet</code> (balance under its own lock), <code>LedgerEntry</code> (one line, never changed) and <code>Transaction</code> (the request and its result).</li>
+    <li>The gateway part: our <code>PaymentGateway</code> interface, two pretend company SDKs, one adapter for each, and <code>GatewayRouter</code>, which picks a gateway by method and refuses amounts above that method's limit.</li>
+    <li>The C++ file starts with a small <code>Mutex</code> switch: a real <code>std::mutex</code> on Linux, an empty stand-in on this Windows compiler (see "How to build and run").</li>
+  </ul>
+  

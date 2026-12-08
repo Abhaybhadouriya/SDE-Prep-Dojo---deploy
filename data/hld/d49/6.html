@@ -1,0 +1,297 @@
+
+        <h2>Deep dives</h2>
+
+        <h3>1. Keeping search fresh without melting the index</h3>
+        <p>Small example first. A shop window shows 100 price tags printed on one big poster. If one price changes, you must reprint the whole poster. If prices change 50 times a day, the printer never stops. The fix is to print the poster without prices and hang small, changeable price cards next to each item.</p>
+        <p>Search indexes have the same problem. The index is built from <b>segments</b> that are never edited. Lucene (inside Elasticsearch and Solr) cannot change one field in place. An update is a <b>delete + re-insert</b> of the whole document. The old copy is really removed only when segments are merged. Elasticsearch makes new writes searchable at each <b>refresh</b>: by default every 1 second (for indexes searched in the last 30 seconds). So a price that changes 50 times a day on 160 million listings means a storm of whole-document rewrites, merges and thrown-away caches.</p>
+        <p>Flipkart hit exactly this. Their 2016 talk lists the costs:</p>
+        <ul>
+          <li>They stored a product with all its listings inside it (a <b>block join</b>). So one price change rewrote the product plus every listing.</li>
+          <li>Every delete + add is sent to every replica.</li>
+          <li>Frequent small saves create many tiny segments and wipe the filter caches.</li>
+        </ul>
+        <p>Their fix was to <b>split the data by how fast it changes</b>:</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 260" role="img" aria-label="Slow-changing text goes to the inverted index; price and stock go to an in-memory fast store fed by Kafka">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <rect class="box kafka" x="20" y="100" width="140" height="60"/>
+            <text class="label" x="90" y="124">Kafka</text>
+            <text class="label small" x="90" y="145">all changes</text>
+            <rect class="box svc" x="220" y="30" width="200" height="60"/>
+            <text class="label" x="320" y="54">Slow lane</text>
+            <text class="label small" x="320" y="75">title, brand: 10-100/s</text>
+            <rect class="box svc" x="220" y="170" width="200" height="60"/>
+            <text class="label" x="320" y="194">Fast lane</text>
+            <text class="label small" x="320" y="215">price, stock: up to 10K/s</text>
+            <rect class="box cache" x="490" y="30" width="290" height="60"/>
+            <text class="label" x="635" y="54">Inverted index (segments)</text>
+            <text class="label small" x="635" y="75">save, copy to replicas, reopen</text>
+            <rect class="box cache" x="490" y="170" width="290" height="60"/>
+            <text class="label" x="635" y="194">In-memory fast store (NRT)</text>
+            <text class="label small" x="635" y="215">doc -&gt; price, in-stock yes/no</text>
+            <path class="arrow" d="M160 120 L212 70"/>
+            <path class="arrow" d="M160 140 L212 195"/>
+            <path class="arrow" d="M420 60 L482 60"/>
+            <path class="arrow" d="M420 200 L482 200"/>
+            <circle class="packet" r="6"><animateMotion dur="4s" repeatCount="indefinite" path="M160 120 L220 60 L420 60 L490 60"/></circle>
+            <circle class="packet alt" r="6"><animateMotion dur="1.2s" repeatCount="indefinite" path="M160 140 L220 200 L420 200 L490 200"/></circle>
+            <text class="label small" x="635" y="130">a search reads both, matched by doc id</text>
+          </svg>
+          <figcaption>Two lanes: slow-changing text is indexed normally, while price and stock sit in a fast in-memory store that is changed in place and read at search time.</figcaption>
+        </figure>
+        <ul>
+          <li><b>Fast lane details (Flipkart):</b> every search machine runs a Kafka <a href="{{BASE}}interview/glossary#consumer"><b>consumer</b></a> (a program that reads messages) that updates its in-memory store. The store lives only in memory, so a machine that starts up first <b>loads it from <a href="{{BASE}}interview/glossary#redis">Redis</a></b> (a fast in-memory key-value store). Then it continues reading Kafka from a saved <a href="{{BASE}}interview/glossary#offset"><b>offset</b></a> (its position in the message stream). Flipkart reported about 50,000 live updates per second across about 150 kinds of signal, and about <b>half as many out-of-stock products shown</b>.</li>
+          <li><b>Lookup speed matters:</b> their first lookup took about 10 s for about 1 million lookups. Mapping Lucene's document numbers to small fast-store numbers cut that to about 100 ms. A broad search can match about 1 million documents at p99, so the cost per match is everything.</li>
+          <li><b>Two ways to filter:</b> a <b>post-filter</b> checks the live value for each result (exact but slower). A cached <b>bitset</b> (a long row of yes/no bits, one per document) per value, such as "in stock = yes", is fast but can be a moment out of date. Offer both and pick per use.</li>
+          <li><b>Order and repeats:</b> Sherlock applies updates in an <a href="{{BASE}}interview/glossary#idempotent"><b>idempotent</b></a> way (applying the same update twice gives the same result as once). Where order matters, it asks the source for the latest value. Our version: every message carries a <code>version</code>; apply it only if it is newer than what we have.</li>
+        </ul>
+        <div class="callout warn"><p><b>Careful:</b> never trust the search index for the final stock decision. The index can be seconds behind. The product page fetches offers live, and checkout holds the stock with the inventory service (<a href="{{BASE}}hld/d11">d11</a>, <a href="{{BASE}}hld/d09">d09</a>).</p></div>
+
+        <h3>2. Scatter-gather, ranking and facets</h3>
+        <p>Small example first. A teacher wants the 3 best essays in a school of 10 classes. She asks each class teacher for their top 3, gets 30 essays, and picks the best 3 from those. That is scatter-gather.</p>
+        <p>A search goes to <b>every shard</b>. Products are split across shards by product id, not by word, so each shard has its own small inverted index. Each shard returns its top K; the coordinator merges them. The cost grows with the number of shards, so keep shards in the 10-50 GB range instead of making hundreds of tiny ones.</p>
+        <ul>
+          <li><b>Ranking in two phases:</b> phase 1 is cheap text scoring (BM25) plus simple boosts, run on every match. Phase 2 is an ML model on the top few hundred, using click-through rate, how often a click turns into a purchase (<b>conversion</b>), how good the price is, and rating. This is how you can afford ML at 40,000 searches per second.</li>
+          <li><b>Facets</b> are counts per attribute value across all matches. Engines count them using <b>doc values</b>, the column-by-column copy of each field. (Hello Interview's Elasticsearch deep dive explains why columns beat rows for counting.) The category schema registry decides which attributes can be facets, so you never count on free text.</li>
+          <li><b>Facets with fresh data:</b> Flipkart wrote its own facet counter so counts like "in stock only" use the fast store.</li>
+          <li><b>Deep pages:</b> page 500 with 20 results per page forces every shard to return 500 x 20 = 10,000 hits. Limit how deep users can go (nobody reads page 500) and use cursors: "search after" the last sort value.</li>
+        </ul>
+
+        <h3>3. Ratings and reviews: CQRS for a 1,000:1 read ratio</h3>
+        <p>Small example first. A school notice board shows each class's average marks. Teachers update the marks book in the staff room (the write side). The board (the read side) is rewritten from the book once a day. Hundreds of students read the board; nobody reads the marks book. That is <a href="{{BASE}}interview/glossary#cqrs"><b>CQRS</b></a> (command query responsibility segregation): one model for writes, other models built only for reads.</p>
+        <p>Flipkart's reviews team describes writes at a few hundred <b>RPS</b> (requests per second) and reads at a few hundred thousand. Reads must take about 10 ms; writes can take about 300 ms.</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 270" role="img" aria-label="Reviews are written to MySQL, checked through Kafka, then turned into ready-to-read views and a rating summary">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <rect class="box client" x="20" y="30" width="120" height="56"/>
+            <text class="label" x="80" y="52">Buyer</text>
+            <text class="label small" x="80" y="72">writes review</text>
+            <rect class="box db" x="180" y="30" width="130" height="56"/>
+            <text class="label" x="245" y="52">MySQL</text>
+            <text class="label small" x="245" y="72">write side</text>
+            <rect class="box kafka" x="350" y="30" width="130" height="56"/>
+            <text class="label" x="415" y="52">Kafka</text>
+            <text class="label small" x="415" y="72">review events</text>
+            <rect class="box svc" x="520" y="30" width="260" height="56"/>
+            <text class="label" x="650" y="52">Checking (ML + people)</text>
+            <text class="label small" x="650" y="72">then ML orders reviews</text>
+            <rect class="box cache" x="350" y="150" width="200" height="70"/>
+            <text class="label" x="450" y="176">Ready-to-read views</text>
+            <text class="label small" x="450" y="198">top 10, sorted pages</text>
+            <rect class="box cache" x="580" y="150" width="200" height="70"/>
+            <text class="label" x="680" y="176">Rating summary</text>
+            <text class="label small" x="680" y="198">count, sum, stars 1..5</text>
+            <rect class="box client" x="20" y="160" width="160" height="56"/>
+            <text class="label" x="100" y="182">Shoppers</text>
+            <text class="label small" x="100" y="202">100K+ reads/s</text>
+            <path class="arrow" d="M140 58 L172 58"/>
+            <path class="arrow" d="M310 58 L342 58"/>
+            <path class="arrow" d="M480 58 L512 58"/>
+            <path class="arrow" d="M600 86 L470 142"/>
+            <path class="arrow" d="M680 86 L680 142"/>
+            <path class="arrow" d="M342 188 L188 188"/>
+            <circle class="packet alt" r="6"><animateMotion dur="2s" repeatCount="indefinite" path="M350 188 L180 188"/></circle>
+          </svg>
+          <figcaption>A review is written once to the database, checked later, and then copied into ready-to-read views that shoppers read.</figcaption>
+        </figure>
+        <p>Flipkart served these reads from <b>Aerospike</b> (a fast key-value database) for review text and Redis for sorted lists. A ready-to-read copy like this is called a <a href="{{BASE}}interview/glossary#materialized-view"><b>materialised view</b></a>. A <b>KV store</b> (key-value store) finds a value by its key, like a dictionary.</p>
+        <ul>
+          <li><b>Rating summary</b> is a tiny row per product: <code>count</code>, <code>sum</code>, and a <b>histogram</b> (how many 1-star, 2-star ... 5-star reviews). Each approved review is an event that adds to it. Average = sum / count, worked out on read. Example: reviews of 5, 4 and 3 stars give count = 3, sum = 12, average = 12 / 3 = 4.0.</li>
+          <li><b>Never count one review twice:</b> use the review id to make the add idempotent. Keep the set of ids already applied (or "applied up to" per product). For a viral product, add up many events in the stream job and write once (see <a href="{{BASE}}hld/d39">Distributed Counter</a>).</li>
+          <li><b>Do not rank by the plain average:</b> a 5.0 from 2 reviews should not beat 4.6 from 20,000. Use a <b>Bayesian average</b>: <code>(C*m + sum) / (C + count)</code>. Here <code>m</code> is the average for the whole category and <code>C</code> is how many "pretend" reviews at that average you add. It pulls products with few reviews towards the category average.</li>
+          <li><b>Sorting and filtering reviews</b> ("most helpful", "newest", by topic like "battery"): Flipkart first used Redis <b>sorted sets</b> (lists kept in score order) per (product, sort order). This grew to about <b>half a terabyte</b>. They then replaced 36-byte text <a href="{{BASE}}interview/glossary#uuid">UUID</a> review ids (long random ids) with a <b>small review number per product</b>. With <b>variable-length encoding</b> (small numbers use fewer bytes) that is about 2 bytes, a 94% cut. They also removed duplicated translated text. The working set dropped under 100 GB and fit in an in-app <b>LFU cache</b> (least frequently used: it throws out the items used least often) called Caffeine, with <b>over 95% hit rate</b> (95 of 100 reads found in the cache) at peak.</li>
+          <li><b>Only verified buyers</b> can review: the write API checks the <code>orderId</code> against orders. A unique key on (user, product) allows one review each, which also makes retries safe.</li>
+        </ul>
+        <p>Here is a tiny rating summary in code. Phone A has two 5-star reviews, and the first one is replayed by mistake after a crash. Phone B has 20 reviews: twelve 5s and eight 4s. Category average m = 4.0, and C = 10 pretend reviews.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.HashSet;
+import java.util.Set;
+
+// One product's rating summary: count, sum and a 1-5 star histogram.
+class RatingSummary {
+    long count = 0;
+    long sum = 0;
+    long[] hist = new long[6];                         // hist[1]..hist[5] (hist[0] unused)
+    private final Set&lt;String&gt; applied = new HashSet&lt;&gt;(); // review ids already counted
+
+    // Add one approved review. A replayed event (same id) changes nothing.
+    boolean apply(String reviewId, int stars) {
+        if (!applied.add(reviewId)) return false;      // seen before: skip (idempotent)
+        count += 1;
+        sum += stars;
+        hist[stars] += 1;
+        return true;
+    }
+
+    double average() {                                 // worked out on read
+        return count == 0 ? 0 : (double) sum / count;
+    }
+
+    // Bayesian average: pretend we also saw c reviews at the category mean m.
+    double bayesian(double m, double c) {
+        return (c * m + sum) / (c + count);
+    }
+}
+
+public class Ratings {
+    public static void main(String[] args) {
+        RatingSummary a = new RatingSummary();         // phone A: 2 reviews
+        System.out.println("A r1 -&gt; " + a.apply("r1", 5));
+        System.out.println("A r2 -&gt; " + a.apply("r2", 5));
+        System.out.println("A r1 again -&gt; " + a.apply("r1", 5)); // replay after a crash
+
+        RatingSummary b = new RatingSummary();         // phone B: 20 reviews
+        for (int i = 1; i &lt;= 20; i++) {
+            b.apply("b" + i, i &lt;= 12 ? 5 : 4);         // 12 fives, 8 fours
+        }
+        System.out.printf("A: count=%d avg=%.2f bayes=%.2f%n", a.count, a.average(), a.bayesian(4.0, 10));
+        System.out.printf("B: count=%d avg=%.2f bayes=%.2f%n", b.count, b.average(), b.bayesian(4.0, 10));
+        System.out.println("B stars: 5-&gt;" + b.hist[5] + " 4-&gt;" + b.hist[4]);
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import "fmt"
+
+// RatingSummary is one product's rating summary: count, sum and a 1-5 star histogram.
+type RatingSummary struct {
+	Count   int64
+	Sum     int64
+	Hist    [6]int64        // Hist[1]..Hist[5] (Hist[0] unused)
+	applied map[string]bool // review ids already counted
+}
+
+func NewRatingSummary() *RatingSummary {
+	return &amp;RatingSummary{applied: map[string]bool{}}
+}
+
+// Apply adds one approved review. A replayed event (same id) changes nothing.
+func (r *RatingSummary) Apply(reviewID string, stars int) bool {
+	if r.applied[reviewID] { // seen before: skip (idempotent)
+		return false
+	}
+	r.applied[reviewID] = true
+	r.Count++
+	r.Sum += int64(stars)
+	r.Hist[stars]++
+	return true
+}
+
+// Average is worked out on read.
+func (r *RatingSummary) Average() float64 {
+	if r.Count == 0 {
+		return 0
+	}
+	return float64(r.Sum) / float64(r.Count)
+}
+
+// Bayesian pretends we also saw c reviews at the category mean m.
+func (r *RatingSummary) Bayesian(m, c float64) float64 {
+	return (c*m + float64(r.Sum)) / (c + float64(r.Count))
+}
+
+func main() {
+	a := NewRatingSummary() // phone A: 2 reviews
+	fmt.Println("A r1 -&gt;", a.Apply("r1", 5))
+	fmt.Println("A r2 -&gt;", a.Apply("r2", 5))
+	fmt.Println("A r1 again -&gt;", a.Apply("r1", 5)) // replay after a crash
+
+	b := NewRatingSummary() // phone B: 20 reviews
+	for i := 1; i &lt;= 20; i++ {
+		stars := 4
+		if i &lt;= 12 {
+			stars = 5 // 12 fives, 8 fours
+		}
+		b.Apply(fmt.Sprintf("b%d", i), stars)
+	}
+	fmt.Printf("A: count=%d avg=%.2f bayes=%.2f\n", a.Count, a.Average(), a.Bayesian(4.0, 10))
+	fmt.Printf("B: count=%d avg=%.2f bayes=%.2f\n", b.Count, b.Average(), b.Bayesian(4.0, 10))
+	fmt.Printf("B stars: 5-&gt;%d 4-&gt;%d\n", b.Hist[5], b.Hist[4])
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;iomanip&gt;
+#include &lt;iostream&gt;
+#include &lt;set&gt;
+#include &lt;string&gt;
+
+// One product's rating summary: count, sum and a 1-5 star histogram.
+class RatingSummary {
+public:
+    long long count = 0;
+    long long sum = 0;
+    long long hist[6] = {0, 0, 0, 0, 0, 0};          // hist[1]..hist[5] (hist[0] unused)
+
+    // Add one approved review. A replayed event (same id) changes nothing.
+    bool apply(const std::string&amp; reviewId, int stars) {
+        if (!applied.insert(reviewId).second) return false; // seen before: skip (idempotent)
+        count += 1;
+        sum += stars;
+        hist[stars] += 1;
+        return true;
+    }
+
+    double average() const {                           // worked out on read
+        return count == 0 ? 0 : (double) sum / count;
+    }
+
+    // Bayesian average: pretend we also saw c reviews at the category mean m.
+    double bayesian(double m, double c) const {
+        double top = c * m + sum;
+        double bottom = c + count;
+        return top / bottom;
+    }
+
+private:
+    std::set&lt;std::string&gt; applied;                     // review ids already counted
+};
+
+int main() {
+    RatingSummary a;                                   // phone A: 2 reviews
+    std::cout &lt;&lt; std::boolalpha;
+    std::cout &lt;&lt; "A r1 -&gt; " &lt;&lt; a.apply("r1", 5) &lt;&lt; "\n";
+    std::cout &lt;&lt; "A r2 -&gt; " &lt;&lt; a.apply("r2", 5) &lt;&lt; "\n";
+    std::cout &lt;&lt; "A r1 again -&gt; " &lt;&lt; a.apply("r1", 5) &lt;&lt; "\n"; // replay after a crash
+
+    RatingSummary b;                                   // phone B: 20 reviews
+    for (int i = 1; i &lt;= 20; i++) {
+        b.apply("b" + std::to_string(i), i &lt;= 12 ? 5 : 4); // 12 fives, 8 fours
+    }
+    std::cout &lt;&lt; std::fixed &lt;&lt; std::setprecision(2);   // 2 digits after the point
+    std::cout &lt;&lt; "A: count=" &lt;&lt; a.count &lt;&lt; " avg=" &lt;&lt; a.average() &lt;&lt; " bayes=" &lt;&lt; a.bayesian(4.0, 10) &lt;&lt; "\n";
+    std::cout &lt;&lt; "B: count=" &lt;&lt; b.count &lt;&lt; " avg=" &lt;&lt; b.average() &lt;&lt; " bayes=" &lt;&lt; b.bayesian(4.0, 10) &lt;&lt; "\n";
+    std::cout &lt;&lt; "B stars: 5-&gt;" &lt;&lt; b.hist[5] &lt;&lt; " 4-&gt;" &lt;&lt; b.hist[4] &lt;&lt; "\n";
+    return 0;
+}</code></pre>
+  </div>
+</div>
+        <p>Output (the same from all three):</p>
+<pre><code class="language-text">A r1 -&gt; true
+A r2 -&gt; true
+A r1 again -&gt; false
+A: count=2 avg=5.00 bayes=4.17
+B: count=20 avg=4.60 bayes=4.40
+B stars: 5-&gt;12 4-&gt;8</code></pre>
+        <ul>
+          <li><code>applied</code> holds review ids already counted. The replayed "r1" is found there, so <code>apply</code> returns false and nothing changes.</li>
+          <li><code>count</code>, <code>sum</code> and <code>hist</code> are the whole summary row. The average is not stored; it is worked out on read.</li>
+          <li>Phone A: plain average = 10 / 2 = 5.00. Bayesian = (10 x 4.0 + 10) / (10 + 2) = 50 / 12 = 4.17.</li>
+          <li>Phone B: sum = 12 x 5 + 8 x 4 = 92, plain average = 92 / 20 = 4.60. Bayesian = (40 + 92) / (10 + 20) = 132 / 30 = 4.40.</li>
+          <li>So B (4.40) now ranks above A (4.17), even though A's plain average is higher.</li>
+        </ul>
+
+        <h3>4. Changing the attribute rules safely</h3>
+        <p>Small example first. A school form adds a new optional box "blood group". Old forms without it are still valid. But changing "age" from a number to a word would break every old form.</p>
+        <p>When the "mobiles" category adds <code>refresh_rate_hz</code>, you raise the category rules' version. Old products stay valid, because the new field is optional. The indexer reads the registry and adds the new attribute as a typed search field (and, if it is a filter, a doc-values field). Adding a field in Elasticsearch is cheap. <b>Changing</b> a field's type is not: you build a new index and switch an <b>alias</b> (a second name that points to the live index) over to it. This is called <a href="{{BASE}}interview/glossary#blue-green"><b>blue/green</b></a> indexing: build the new one beside the old one, then switch. Plan a full rebuild path from the start. Flipkart lists "a robust mechanism to completely refresh/reconcile data" as a key focus, because streaming pipelines slowly <b>drift</b> (the copy slowly stops matching the truth).</p>
+
+        <h3>5. Sale-day traffic</h3>
+        <ul>
+          <li><b>Result cache</b> keyed on the cleaned-up search words + filters, with a TTL of seconds to a minute. Stale stock is fixed by the fast store and live offer checks.</li>
+          <li><b>Product page cache</b> for hot products, with <a href="{{BASE}}interview/glossary#single-flight"><b>request coalescing</b></a> (when many people ask for the same missing item at once, only one request goes to the backend and everyone shares the answer). So 100,000 people opening one phone page cause one backend fetch (<a href="{{BASE}}hld/p04">Scaling Reads</a>).</li>
+          <li><b>Graceful degradation</b> (doing less instead of failing): under overload, drop the ML re-ranking or costly facets before dropping searches.</li>
+          <li><b>Scale up early:</b> add search replicas before Big Billion Days; replicas are what raise search capacity.</li>
+        </ul>
+      

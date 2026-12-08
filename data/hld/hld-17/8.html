@@ -1,0 +1,207 @@
+
+        <h2>Token-based rate limits and fair scheduling</h2>
+        <p><b>Small example first.</b> A buffet limits "3 trips per person". One guest fills a giant tray on each trip and empties the buffet, while another takes one samosa per trip. Counting trips is unfair; counting food is fair. LLM limits count tokens for the same reason.</p>
+        <p>A <b>rate limit</b> caps how much one user may do in a time window. Request counts lie in LLM systems. One request with a 100,000-token document costs thousands of times more GPU work than "hi". So providers limit several things at once. OpenAI's docs list:</p>
+        <ul>
+          <li><b>RPM</b>: requests per minute.</li>
+          <li><b>RPD</b>: requests per day.</li>
+          <li><b>TPM</b>: tokens per minute.</li>
+          <li><b>TPD</b>: tokens per day.</li>
+          <li>Images per minute.</li>
+        </ul>
+        <p>Whichever limit is hit first applies.</p>
+        <h3>The counting problem</h3>
+        <p>You know the input tokens when the request arrives, but the output tokens only when it finishes. OpenAI's docs say the limit is counted from the larger of <code>max_tokens</code> (the most output tokens the caller allows) and an estimate from the request's length. That is why a large <code>max_tokens</code> uses up your budget even if the answer is short. The common design is <b>reserve, then refund</b>:</p>
+        <ol>
+          <li>On arrival, take prompt tokens + <code>max_tokens</code> (the worst case) from a <b>token bucket</b> (<a href="{{BASE}}interview/glossary#token-bucket">glossary</a>: a counter that refills at a steady speed and is spent by each request).</li>
+          <li>If the bucket does not have enough, reject with HTTP status <b>429</b> ("too many requests") and a <code>Retry-After</code> value (how many seconds to wait).</li>
+          <li>When the answer is done, give back the reserved tokens that were not used.</li>
+        </ol>
+        <p>Here is one tenant's bucket. Time is passed in as whole seconds so the demo prints the same thing every run. In production the bucket lives in Redis and each check runs as one atomic Lua script (a small program Redis runs in one step, so two servers cannot both spend the same tokens).</p>
+        <div class="tabs" data-tabs="lang">
+          <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// Token-based rate limit for one tenant: reserve the worst case, refund the unused part.
+public class TokenLimiter {
+    private final long capacity;   // tokens per minute (TPM); the bucket never holds more
+    private final long perSecond;  // refill speed = TPM / 60
+    private long tokens;           // tokens in the bucket right now
+    private long lastRefill;       // time of the last refill, in seconds
+
+    TokenLimiter(long tokensPerMinute) {
+        capacity = tokensPerMinute;
+        perSecond = tokensPerMinute / 60;
+        tokens = tokensPerMinute;  // start full
+        lastRefill = 0;
+    }
+
+    private void refill(long now) {
+        tokens = Math.min(capacity, tokens + (now - lastRefill) * perSecond);
+        lastRefill = now;
+    }
+
+    // Returns 0 if the request may run, else the seconds to wait (the Retry-After value).
+    long admit(long promptTokens, long maxTokens, long now) {
+        refill(now);
+        long estimate = promptTokens + maxTokens;        // worst case: the full max_tokens
+        if (estimate &lt;= tokens) {
+            tokens -= estimate;
+            return 0;
+        }
+        long missing = estimate - tokens;
+        return (missing + perSecond - 1) / perSecond;    // round up to whole seconds
+    }
+
+    // Called when the answer is complete: give back what was reserved but not used.
+    void finish(long maxTokens, long outputTokens, long now) {
+        refill(now);
+        tokens = Math.min(capacity, tokens + (maxTokens - outputTokens));
+    }
+
+    long left() { return tokens; }
+
+    public static void main(String[] args) {
+        TokenLimiter tenant = new TokenLimiter(6000);    // 6,000 TPM = 100 tokens a second
+        long waitA = tenant.admit(1000, 2000, 0);
+        System.out.println("t=0 A asks 1000+2000 -&gt; wait " + waitA + " s, left " + tenant.left());
+        long waitB = tenant.admit(2000, 2000, 0);
+        System.out.println("t=0 B asks 2000+2000 -&gt; wait " + waitB + " s, left " + tenant.left());
+        tenant.finish(2000, 500, 1);
+        System.out.println("t=1 A done, wrote 500 -&gt; left " + tenant.left());
+        long waitB2 = tenant.admit(2000, 2000, 1);
+        System.out.println("t=1 B asks again     -&gt; wait " + waitB2 + " s, left " + tenant.left());
+    }
+}</code></pre>
+          </div>
+          <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import "fmt"
+
+// TokenLimiter is a token-based rate limit for one tenant:
+// reserve the worst case, refund the unused part.
+type TokenLimiter struct {
+	capacity   int64 // tokens per minute (TPM); the bucket never holds more
+	perSecond  int64 // refill speed = TPM / 60
+	tokens     int64 // tokens in the bucket right now
+	lastRefill int64 // time of the last refill, in seconds
+}
+
+func NewTokenLimiter(tokensPerMinute int64) *TokenLimiter {
+	return &amp;TokenLimiter{capacity: tokensPerMinute, perSecond: tokensPerMinute / 60, tokens: tokensPerMinute}
+}
+
+func (l *TokenLimiter) refill(now int64) {
+	l.tokens = min(l.capacity, l.tokens+(now-l.lastRefill)*l.perSecond)
+	l.lastRefill = now
+}
+
+// Admit returns 0 if the request may run, else the seconds to wait (the Retry-After value).
+func (l *TokenLimiter) Admit(promptTokens, maxTokens, now int64) int64 {
+	l.refill(now)
+	estimate := promptTokens + maxTokens // worst case: the full max_tokens
+	if estimate &lt;= l.tokens {
+		l.tokens -= estimate
+		return 0
+	}
+	missing := estimate - l.tokens
+	return (missing + l.perSecond - 1) / l.perSecond // round up to whole seconds
+}
+
+// Finish is called when the answer is complete: give back what was reserved but not used.
+func (l *TokenLimiter) Finish(maxTokens, outputTokens, now int64) {
+	l.refill(now)
+	l.tokens = min(l.capacity, l.tokens+(maxTokens-outputTokens))
+}
+
+func main() {
+	tenant := NewTokenLimiter(6000) // 6,000 TPM = 100 tokens a second
+	waitA := tenant.Admit(1000, 2000, 0)
+	fmt.Printf("t=0 A asks 1000+2000 -&gt; wait %d s, left %d\n", waitA, tenant.tokens)
+	waitB := tenant.Admit(2000, 2000, 0)
+	fmt.Printf("t=0 B asks 2000+2000 -&gt; wait %d s, left %d\n", waitB, tenant.tokens)
+	tenant.Finish(2000, 500, 1)
+	fmt.Printf("t=1 A done, wrote 500 -&gt; left %d\n", tenant.tokens)
+	waitB2 := tenant.Admit(2000, 2000, 1)
+	fmt.Printf("t=1 B asks again     -&gt; wait %d s, left %d\n", waitB2, tenant.tokens)
+}</code></pre>
+          </div>
+          <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;algorithm&gt;
+#include &lt;iostream&gt;
+
+// Token-based rate limit for one tenant: reserve the worst case, refund the unused part.
+class TokenLimiter {
+public:
+    explicit TokenLimiter(long tokensPerMinute)
+        : capacity_(tokensPerMinute), perSecond_(tokensPerMinute / 60),
+          tokens_(tokensPerMinute), lastRefill_(0) {}  // start full
+
+    // Returns 0 if the request may run, else the seconds to wait (the Retry-After value).
+    long admit(long promptTokens, long maxTokens, long now) {
+        refill(now);
+        long estimate = promptTokens + maxTokens;       // worst case: the full max_tokens
+        if (estimate &lt;= tokens_) {
+            tokens_ -= estimate;
+            return 0;
+        }
+        long missing = estimate - tokens_;
+        return (missing + perSecond_ - 1) / perSecond_; // round up to whole seconds
+    }
+
+    // Called when the answer is complete: give back what was reserved but not used.
+    void finish(long maxTokens, long outputTokens, long now) {
+        refill(now);
+        tokens_ = std::min(capacity_, tokens_ + (maxTokens - outputTokens));
+    }
+
+    long left() const { return tokens_; }
+
+private:
+    void refill(long now) {
+        tokens_ = std::min(capacity_, tokens_ + (now - lastRefill_) * perSecond_);
+        lastRefill_ = now;
+    }
+
+    long capacity_;    // tokens per minute (TPM); the bucket never holds more
+    long perSecond_;   // refill speed = TPM / 60
+    long tokens_;      // tokens in the bucket right now
+    long lastRefill_;  // time of the last refill, in seconds
+};
+
+int main() {
+    TokenLimiter tenant(6000);  // 6,000 TPM = 100 tokens a second
+    long waitA = tenant.admit(1000, 2000, 0);
+    std::cout &lt;&lt; "t=0 A asks 1000+2000 -&gt; wait " &lt;&lt; waitA &lt;&lt; " s, left " &lt;&lt; tenant.left() &lt;&lt; "\n";
+    long waitB = tenant.admit(2000, 2000, 0);
+    std::cout &lt;&lt; "t=0 B asks 2000+2000 -&gt; wait " &lt;&lt; waitB &lt;&lt; " s, left " &lt;&lt; tenant.left() &lt;&lt; "\n";
+    tenant.finish(2000, 500, 1);
+    std::cout &lt;&lt; "t=1 A done, wrote 500 -&gt; left " &lt;&lt; tenant.left() &lt;&lt; "\n";
+    long waitB2 = tenant.admit(2000, 2000, 1);
+    std::cout &lt;&lt; "t=1 B asks again     -&gt; wait " &lt;&lt; waitB2 &lt;&lt; " s, left " &lt;&lt; tenant.left() &lt;&lt; "\n";
+    return 0;
+}</code></pre>
+          </div>
+        </div>
+        <p>Output (the same in all three):</p>
+<pre><code class="language-text">t=0 A asks 1000+2000 -&gt; wait 0 s, left 3000
+t=0 B asks 2000+2000 -&gt; wait 10 s, left 3000
+t=1 A done, wrote 500 -&gt; left 4600
+t=1 B asks again     -&gt; wait 0 s, left 600</code></pre>
+        <ul>
+          <li><b>Line 1:</b> A reserves 1,000 + 2,000 = 3,000 tokens. 6,000 - 3,000 = 3,000 left.</li>
+          <li><b>Line 2:</b> B needs 4,000 but only 3,000 are there. Missing 1,000; the bucket refills 6,000 / 60 = 100 a second; 1,000 / 100 = 10 seconds to wait.</li>
+          <li><b>Line 3:</b> one second passed (+100 = 3,100). A wrote only 500 of its 2,000, so 2,000 - 500 = 1,500 come back: 3,100 + 1,500 = 4,600.</li>
+          <li><b>Line 4:</b> B now fits: 4,600 - 4,000 = 600 left. Without the refund, B would still be waiting.</li>
+        </ul>
+        <ul>
+          <li><strong>Tell clients where they stand.</strong> OpenAI returns headers such as <code>x-ratelimit-remaining-tokens</code> and <code>x-ratelimit-reset-tokens</code>, plus <code>Retry-After</code> on a 429.</li>
+          <li><strong>Clients back off with jitter.</strong> <b>Exponential backoff</b> (<a href="{{BASE}}interview/glossary#backoff">glossary</a>) means waiting 1 s, then 2 s, then 4 s, and so on; <b>jitter</b> adds a small random amount so that many clients do not all retry at the same moment. OpenAI's guidance: treat <code>Retry-After</code> as a minimum; otherwise back off with jitter (their examples start at 1 s and stop growing at 60 s). Failed attempts still count toward per-minute limits.</li>
+          <li><strong>Limit concurrency too.</strong> A token bucket controls <em>speed</em>, but GPU memory is used by streams running <em>at the same time</em> (<b>concurrency</b>). Cap the requests in progress per tenant, so one customer cannot fill every KV slot.</li>
+          <li><strong>Tiers and priority.</strong> Paid traffic goes to a higher-priority queue or a reserved pool of GPUs. Free traffic gets a smaller model or waits. Batch jobs (such as embedding a whole document collection) run in a separate low-priority lane that fills idle GPU time.</li>
+          <li><strong>Load shedding.</strong> When the queue wait would break the TTFT target, refuse early with 429 or 503 ("service unavailable") instead of letting requests time out after using GPU time. See <a href="{{BASE}}hld/hld-11">resilience patterns</a>.</li>
+        </ul>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>A prepaid mobile data pack. Before a big download starts, the app "holds" the full file size from your balance. If the download stops halfway, the unused part goes back to your balance. The data pack is the token bucket; the hold is the reservation; the refund is the reconcile step.</p>
+        </div>
+      
