@@ -1,0 +1,431 @@
+
+        <h2>Hot shards: find them, then fix only them</h2>
+        <p><b>Everyday example:</b> a bank has 8 counters and customers pick a counter by the last digit of their account number. On most days every counter has a short queue. Then one big business sends its staff to deposit cash, and all of them have account numbers ending in 3. Counter 3 has a queue out of the door while counters 0-2 and 4-7 sit idle. The bank did nothing wrong in general. One customer is simply much bigger than the rest.</p>
+        <p>That is a <strong>hot shard</strong> (also called a hot partition): one shard gets far more traffic than its share. Rung 2 above showed how to split a hot key. This section is the full playbook around it: where hot keys come from, how you notice one, and how to fix only the keys that need it.</p>
+        <p>The root cause in one line: <code>partition = hash(key) mod N</code> spreads <em>keys</em> evenly, not <em>traffic</em>. A hash function turns a key into a random-looking number, so 1,000 keys land about 125 per partition on 8 partitions. But if one of those keys gets a third of all writes, its partition gets a third of all writes. Adding partitions does not help, because one key always maps to exactly one partition.</p>
+
+        <h3>Where hot keys come from</h3>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Source</th><th>Example</th><th>Why it gets hot</th><th>Usual fix</th></tr></thead>
+            <tbody>
+              <tr><td><b>A popular entity</b></td><td>A celebrity's post, a viral video, a flash-sale product</td><td>Millions of users act on one ID at the same moment</td><td>Salt the key (writes) or cache it (reads)</td></tr>
+              <tr><td><b>A big tenant</b></td><td>In a multi-tenant system (one system shared by many customer companies, called tenants), one customer sends more than all others together</td><td>The table is partitioned by <code>customer_id</code>, so all of that customer's rows share one partition</td><td>Salt that tenant's key, or give it a dedicated cell (below)</td></tr>
+              <tr><td><b>Time as the key</b></td><td>Row keys that start with a date, such as <code>2026-12-14#...</code>, or a timestamp prefix</td><td>Every write made today has the same prefix, so with range partitioning it lands on the newest partition. A classic Bigtable/HBase row-key mistake</td><td>Put a hashed or salted part in front of the date</td></tr>
+              <tr><td><b>A default or null key</b></td><td>Events with no user ID fall back to <code>"unknown"</code>, <code>null</code>, <code>0</code> or <code>"guest"</code></td><td>All of them hash to the same place. Easy to miss until a client bug ships and 20% of traffic has no ID</td><td>Use the event ID as the key for those events, and alert on the share of null keys</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>The first two are about the real world (some things are more popular). The last two are bugs in your key design, and they are the ones to rule out first in an interview: "I will not partition by date, and missing IDs will not share one fallback key."</p>
+
+        <h3>Spotting a hot shard</h3>
+        <p>An average hides a hot shard. If 7 partitions are at 20% and one is at 100%, the average is 30% and the dashboard looks calm while every user on that one partition gets errors. So look at each partition on its own. Four signals:</p>
+        <ol class="steps">
+          <li><b>Max-to-average ratio per partition.</b> Measure requests (or bytes, or CPU) per second on each partition. Divide the busiest by the average. Close to 1 is healthy. Alert when it stays above about 2 for a few minutes (the threshold is a choice you tune, not a standard).</li>
+          <li><b>Consumer lag on one partition.</b> In <a href="{{BASE}}devops/kafka-01">Kafka</a>, each partition is read by one consumer in a group. If one partition's lag (messages waiting) keeps growing while the others stay near zero, that partition gets more than its consumer can handle.</li>
+          <li><b>Throttling while total capacity looks unused.</b> Managed stores limit each partition. DynamoDB, for example, allows about 1,000 write units per second per partition (AWS's documented limit). You see throttled requests (requests the store refused with "slow down") on one key range while the table as a whole uses a small part of what you pay for.</li>
+          <li><b>Top-k keys from sampling.</b> "Top-k" means the k most frequent keys. Sample, say, 1 in 100 requests and count keys in a small table, or use a <a href="{{BASE}}hld/hld-26">count-min sketch</a> (a fixed-size table of counters that estimates how often each key appears, using little memory). The keys at the top are your hot list.</li>
+        </ol>
+
+        <h4>Worked example: reading the signals</h4>
+        <p>An events table has 8 partitions and takes 80,000 writes per second in total.</p>
+        <ol class="steps">
+          <li><b>Average.</b> 80,000 writes/s / 8 partitions = <b>10,000 writes/s per partition</b>.</li>
+          <li><b>Busiest.</b> Partition 3 shows 34,500 writes/s. Ratio = 34,500 / 10,000 = <b>3.45</b>. Well above 2, so it is hot.</li>
+          <li><b>Capacity.</b> If one partition can take 15,000 writes/s, partition 3 is at 34,500 / 15,000 = 2.3 times its limit. About 34,500 - 15,000 = 19,500 writes every second are throttled or queued.</li>
+          <li><b>Which key?</b> The sampler saw 10,000 requests; 3,500 of them had <code>tenant=acme</code>. 3,500 / 10,000 = 35% of all traffic comes from one tenant. 35% of 80,000 = 28,000 writes/s, all on one partition. That is the hot key.</li>
+        </ol>
+
+        <h3>Fix 1: salt only the keys on the hot list</h3>
+        <p><strong>Salting</strong> means adding a small suffix to a key, such as <code>acme#0</code> ... <code>acme#7</code>, so one key becomes N keys that hash to different partitions. Each write picks one suffix at random. Writes spread N ways. The price is on the read side: to get the whole value, a reader must fetch all N keys and add them up.</p>
+        <p>So the question is <em>which</em> keys to salt. Salting every key multiplies every read by N. Salting only the known-hot keys keeps normal reads at 1. Here is the difference in numbers:</p>
+        <ol class="steps">
+          <li><b>The setup.</b> 1,000,000 posts. Readers fetch like counts 200,000 times per second in total. Salt factor N = 16.</li>
+          <li><b>Salt everything.</b> Every read becomes 16 key reads. 200,000 reads/s x 16 = <b>3,200,000 key reads per second</b>. You made the read side 16 times more expensive to fix a problem that maybe 50 posts have.</li>
+          <li><b>Salt only the hot list.</b> Say the 50 hot posts get 20,000 of the 200,000 reads per second. Those become 20,000 x 16 = 320,000 key reads; the other 180,000 stay at 1 each. Total = 320,000 + 180,000 = <b>500,000 key reads per second</b>, about 6 times less than salting everything.</li>
+          <li><b>Add a 1-second cache</b> on the hot totals and it shrinks again: each app server reads each hot post's 16 keys once a second, whatever its traffic.</li>
+        </ol>
+        <p>How the hot list works:</p>
+        <ul>
+          <li><b>Where it comes from:</b> top-k sampling (the signal above), or a known list of big tenants.</li>
+          <li><b>Who reads it:</b> both writers and readers keep it in memory and refresh it every few seconds. A writer checks "is this key hot?" to decide whether to add a suffix. A reader checks the same list to know whether to fan out to all N keys.</li>
+          <li><b>Make the plain key salt number 0.</b> Then turning a key hot needs no data copy: old writes stay in <code>post:42</code>, new ones spread over <code>post:42</code> and <code>post:42#1</code> ... <code>#7</code>, and a reader of a hot key reads all 8.</li>
+          <li><b>Order of rollout:</b> tell readers first, writers a few seconds later. If a writer salts before the readers know, a reader that reads only the plain key misses the salted writes for a moment.</li>
+          <li><b>Cooling down:</b> when a key is no longer hot, do not just drop it from the list (readers would stop seeing the salted keys). Keep reading all N until a background job folds the salted keys back into the plain key.</li>
+        </ul>
+
+        <figure class="diagram">
+          <svg viewBox="0 0 800 330" role="img" aria-label="Load per partition: 40 equal tenants are even; one tenant at 35 percent overloads one partition; salting it into 2, 4 or 8 keys spreads the load until every partition is under capacity">
+            <text class="label small" x="86" y="22">40 equal tenants</text>
+            <text class="label small" x="86" y="42">no salt</text>
+            <rect class="box ok" x="14" y="210.0" width="15" height="40.0"/>
+            <rect class="box ok" x="32" y="210.0" width="15" height="40.0"/>
+            <rect class="box ok" x="50" y="210.0" width="15" height="40.0"/>
+            <rect class="box ok" x="68" y="210.0" width="15" height="40.0"/>
+            <rect class="box ok" x="86" y="210.0" width="15" height="40.0"/>
+            <rect class="box ok" x="104" y="210.0" width="15" height="40.0"/>
+            <rect class="box ok" x="122" y="210.0" width="15" height="40.0"/>
+            <rect class="box ok" x="140" y="210.0" width="15" height="40.0"/>
+            <path class="arrow dashed none" d="M10 190.0 L160 190.0"/>
+            <text class="label small" x="86" y="272">busiest: 10,000/s</text>
+            <text class="label small ok" x="86" y="292">max / avg = 1.00</text>
+            <text class="label small" x="244" y="22">one tenant = 35%</text>
+            <text class="label small" x="244" y="42">no salt</text>
+            <rect class="box fail" x="172" y="112.0" width="15" height="138.0"/>
+            <rect class="box ok" x="190" y="224.0" width="15" height="26.0"/>
+            <rect class="box ok" x="208" y="224.0" width="15" height="26.0"/>
+            <rect class="box ok" x="226" y="224.0" width="15" height="26.0"/>
+            <rect class="box ok" x="244" y="224.0" width="15" height="26.0"/>
+            <rect class="box ok" x="262" y="224.0" width="15" height="26.0"/>
+            <rect class="box ok" x="280" y="224.0" width="15" height="26.0"/>
+            <rect class="box ok" x="298" y="224.0" width="15" height="26.0"/>
+            <path class="arrow dashed none" d="M168 190.0 L318 190.0"/>
+            <text class="label small" x="244" y="272">busiest: 34,500/s</text>
+            <text class="label small bad" x="244" y="292">max / avg = 3.45</text>
+            <text class="label small" x="402" y="22">one tenant = 35%</text>
+            <text class="label small" x="402" y="42">salted into 2</text>
+            <rect class="box fail" x="330" y="168.0" width="15" height="82.0"/>
+            <rect class="box fail" x="348" y="168.0" width="15" height="82.0"/>
+            <rect class="box ok" x="366" y="224.0" width="15" height="26.0"/>
+            <rect class="box ok" x="384" y="224.0" width="15" height="26.0"/>
+            <rect class="box ok" x="402" y="224.0" width="15" height="26.0"/>
+            <rect class="box ok" x="420" y="224.0" width="15" height="26.0"/>
+            <rect class="box ok" x="438" y="224.0" width="15" height="26.0"/>
+            <rect class="box ok" x="456" y="224.0" width="15" height="26.0"/>
+            <path class="arrow dashed none" d="M326 190.0 L476 190.0"/>
+            <text class="label small" x="402" y="272">busiest: 20,500/s</text>
+            <text class="label small bad" x="402" y="292">max / avg = 2.05</text>
+            <text class="label small" x="560" y="22">one tenant = 35%</text>
+            <text class="label small" x="560" y="42">salted into 4</text>
+            <rect class="box warn" x="488" y="196.0" width="15" height="54.0"/>
+            <rect class="box warn" x="506" y="196.0" width="15" height="54.0"/>
+            <rect class="box warn" x="524" y="196.0" width="15" height="54.0"/>
+            <rect class="box warn" x="542" y="196.0" width="15" height="54.0"/>
+            <rect class="box ok" x="560" y="224.0" width="15" height="26.0"/>
+            <rect class="box ok" x="578" y="224.0" width="15" height="26.0"/>
+            <rect class="box ok" x="596" y="224.0" width="15" height="26.0"/>
+            <rect class="box ok" x="614" y="224.0" width="15" height="26.0"/>
+            <path class="arrow dashed none" d="M484 190.0 L634 190.0"/>
+            <text class="label small" x="560" y="272">busiest: 13,500/s</text>
+            <text class="label small ok" x="560" y="292">max / avg = 1.35</text>
+            <text class="label small" x="718" y="22">one tenant = 35%</text>
+            <text class="label small" x="718" y="42">salted into 8</text>
+            <rect class="box ok" x="646" y="210.0" width="15" height="40.0"/>
+            <rect class="box ok" x="664" y="210.0" width="15" height="40.0"/>
+            <rect class="box ok" x="682" y="210.0" width="15" height="40.0"/>
+            <rect class="box ok" x="700" y="210.0" width="15" height="40.0"/>
+            <rect class="box ok" x="718" y="210.0" width="15" height="40.0"/>
+            <rect class="box ok" x="736" y="210.0" width="15" height="40.0"/>
+            <rect class="box ok" x="754" y="210.0" width="15" height="40.0"/>
+            <rect class="box ok" x="772" y="210.0" width="15" height="40.0"/>
+            <path class="arrow dashed none" d="M642 190.0 L792 190.0"/>
+            <text class="label small" x="718" y="272">busiest: 10,000/s</text>
+            <text class="label small ok" x="718" y="292">max / avg = 1.00</text>
+            <text class="label small" x="400" y="320">dashed line = what one partition can take (15,000 events/s); 8 partitions, 80,000 events/s in total</text>
+          </svg>
+          <figcaption>Load on each of 8 partitions: 40 equal tenants spread evenly, one tenant at 35% pushes one partition to 34,500/s (over the 15,000 line), and salting that one tenant into 2, 4 and 8 keys brings the busiest partition down to 20,500, 13,500 and 10,000.</figcaption>
+        </figure>
+        <p>The arithmetic behind the picture (8 partitions, 80,000 events/s, 15,000/s capacity each):</p>
+        <ul>
+          <li><b>40 equal tenants:</b> 80,000 / 40 = 2,000 events/s per tenant; about 5 tenants per partition = 10,000/s each. Even.</li>
+          <li><b>One tenant at 35%:</b> 35% x 80,000 = 28,000/s from the big tenant. The other 52,000/s spread over 8 partitions = 6,500/s each. The big tenant's partition gets 28,000 + 6,500 = <b>34,500/s</b>.</li>
+          <li><b>Salt into 2:</b> 28,000 / 2 = 14,000 per salt, so two partitions get 14,000 + 6,500 = 20,500/s. Still over.</li>
+          <li><b>Salt into 4:</b> 28,000 / 4 = 7,000, so four partitions get 13,500/s. Under 15,000, but at 90%: little room for a burst.</li>
+          <li><b>Salt into 8:</b> 28,000 / 8 = 3,500, so all eight get 10,000/s. Even again.</li>
+        </ul>
+        <p>One honest caveat: the picture assumes the N salted keys land on N different partitions. With a real hash, two salts can collide on one partition, so choose N a bit larger than the arithmetic says (here, 8 rather than 4).</p>
+
+        <h4>The hot list in code</h4>
+        <p>A small program with a fake key-value store. <code>post:7</code> is a normal post. <code>post:42</code> gets 100 likes, then the sampler puts it on the hot list, then it gets 800 more. Watch the key reads.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.*;
+
+public class HotKeySalting {
+    static final int SALTS = 8;
+    static Map&lt;String, Long&gt; store = new TreeMap&lt;&gt;();   // fake key-value store
+    static Set&lt;String&gt; hotList = new HashSet&lt;&gt;();       // known-hot keys (from top-k sampling)
+    static int reads = 0;                               // key reads the store served
+    static int turn = 0;
+
+    static String saltedKey(String key, int salt) {
+        return salt == 0 ? key : key + "#" + salt;      // salt 0 is the plain key
+    }
+
+    static void incr(String key) {
+        int salt = 0;
+        if (hotList.contains(key)) salt = turn++ % SALTS;  // real systems pick a random salt
+        store.merge(saltedKey(key, salt), 1L, Long::sum);
+    }
+
+    static long get(String key) {
+        int n = hotList.contains(key) ? SALTS : 1;      // readers check the list too
+        long sum = 0;
+        for (int s = 0; s &lt; n; s++) {
+            reads++;
+            sum += store.getOrDefault(saltedKey(key, s), 0L);
+        }
+        return sum;
+    }
+
+    public static void main(String[] args) {
+        for (int i = 0; i &lt; 100; i++) incr("post:7");   // a normal post
+        for (int i = 0; i &lt; 100; i++) incr("post:42");  // post:42 before it is hot
+        hotList.add("post:42");                         // the sampler flags it
+        for (int i = 0; i &lt; 800; i++) incr("post:42");  // now spread over 8 keys
+
+        System.out.println("keys in store: " + store);
+        reads = 0;
+        long a = get("post:7");
+        System.out.println("post:7  = " + a + " (key reads: " + reads + ")");
+        reads = 0;
+        long b = get("post:42");
+        System.out.println("post:42 = " + b + " (key reads: " + reads + ")");
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
+const salts = 8
+
+var store = map[string]int64{}  // fake key-value store
+var hotList = map[string]bool{} // known-hot keys (from top-k sampling)
+var reads = 0                   // key reads the store served
+var turn = 0
+
+func saltedKey(key string, salt int) string {
+	if salt == 0 {
+		return key // salt 0 is the plain key
+	}
+	return fmt.Sprintf("%s#%d", key, salt)
+}
+
+func incr(key string) {
+	salt := 0
+	if hotList[key] {
+		salt = turn % salts // real systems pick a random salt
+		turn++
+	}
+	store[saltedKey(key, salt)]++
+}
+
+func get(key string) int64 {
+	n := 1
+	if hotList[key] { // readers check the list too
+		n = salts
+	}
+	var sum int64
+	for s := 0; s &lt; n; s++ {
+		reads++
+		sum += store[saltedKey(key, s)]
+	}
+	return sum
+}
+
+func main() {
+	for i := 0; i &lt; 100; i++ {
+		incr("post:7") // a normal post
+	}
+	for i := 0; i &lt; 100; i++ {
+		incr("post:42") // post:42 before it is hot
+	}
+	hotList["post:42"] = true // the sampler flags it
+	for i := 0; i &lt; 800; i++ {
+		incr("post:42") // now spread over 8 keys
+	}
+
+	keys := make([]string, 0, len(store))
+	for k := range store {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, store[k]))
+	}
+	fmt.Println("keys in store: {" + strings.Join(parts, ", ") + "}")
+	reads = 0
+	a := get("post:7")
+	fmt.Printf("post:7  = %d (key reads: %d)\n", a, reads)
+	reads = 0
+	b := get("post:42")
+	fmt.Printf("post:42 = %d (key reads: %d)\n", b, reads)
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;set&gt;
+#include &lt;string&gt;
+
+const int SALTS = 8;
+std::map&lt;std::string, long&gt; store;   // fake key-value store
+std::set&lt;std::string&gt; hotList;       // known-hot keys (from top-k sampling)
+int reads = 0;                       // key reads the store served
+int turn = 0;
+
+std::string saltedKey(const std::string&amp; key, int salt) {
+    return salt == 0 ? key : key + "#" + std::to_string(salt);  // salt 0 is the plain key
+}
+
+void incr(const std::string&amp; key) {
+    int salt = 0;
+    if (hotList.count(key)) salt = turn++ % SALTS;  // real systems pick a random salt
+    store[saltedKey(key, salt)] += 1;
+}
+
+long get(const std::string&amp; key) {
+    int n = hotList.count(key) ? SALTS : 1;         // readers check the list too
+    long sum = 0;
+    for (int s = 0; s &lt; n; s++) {
+        reads++;
+        auto it = store.find(saltedKey(key, s));
+        if (it != store.end()) sum += it-&gt;second;
+    }
+    return sum;
+}
+
+int main() {
+    for (int i = 0; i &lt; 100; i++) incr("post:7");   // a normal post
+    for (int i = 0; i &lt; 100; i++) incr("post:42");  // post:42 before it is hot
+    hotList.insert("post:42");                      // the sampler flags it
+    for (int i = 0; i &lt; 800; i++) incr("post:42");  // now spread over 8 keys
+
+    std::cout &lt;&lt; "keys in store: {";
+    bool first = true;
+    for (auto&amp; e : store) {
+        std::cout &lt;&lt; (first ? "" : ", ") &lt;&lt; e.first &lt;&lt; "=" &lt;&lt; e.second;
+        first = false;
+    }
+    std::cout &lt;&lt; "}\n";
+    reads = 0;
+    long a = get("post:7");
+    std::cout &lt;&lt; "post:7  = " &lt;&lt; a &lt;&lt; " (key reads: " &lt;&lt; reads &lt;&lt; ")\n";
+    reads = 0;
+    long b = get("post:42");
+    std::cout &lt;&lt; "post:42 = " &lt;&lt; b &lt;&lt; " (key reads: " &lt;&lt; reads &lt;&lt; ")\n";
+    return 0;
+}</code></pre>
+  </div>
+</div>
+        <p>Output (the same in all three languages):</p>
+<pre><code class="language-text">keys in store: {post:42=200, post:42#1=100, post:42#2=100, post:42#3=100, post:42#4=100, post:42#5=100, post:42#6=100, post:42#7=100, post:7=100}
+post:7  = 100 (key reads: 1)
+post:42 = 900 (key reads: 8)</code></pre>
+        <ul>
+          <li><code>saltedKey(key, 0)</code> returns the plain key, so the 100 likes from before the key was hot are still counted (<code>post:42=200</code> holds those 100 plus its share of the 800).</li>
+          <li><code>incr</code> salts only keys on <code>hotList</code>. <code>post:7</code> stays one key.</li>
+          <li><code>get</code> checks the same list: 1 key read for the normal post, 8 for the hot one. That is the read cost you pay only where you must.</li>
+          <li>In a real system the list lives in a config service or a small replicated table, and the counts live in Redis or a database.</li>
+        </ul>
+
+        <h3>Fix 2: aggregate locally before you write</h3>
+        <p><b>Everyday example:</b> a shop cashier does not walk to the safe after every sale. She keeps the notes in her drawer and takes one bundle to the safe every hour.</p>
+        <p>For write-heavy counters, each app server can add up in its own memory and send one combined write per key every second. Redis has a command for exactly this: <code>INCRBY key n</code> adds n in one step (where <code>INCR</code> adds 1).</p>
+        <ol class="steps">
+          <li><b>Traffic.</b> A viral post gets 55,000 likes per second, spread over 40 app servers: 55,000 / 40 = <b>1,375 likes per second per server</b>.</li>
+          <li><b>Without aggregation.</b> Every like is one <code>INCR post:42</code>. The one key gets <b>55,000 writes per second</b>, all on one Redis node, whose commands run on a single thread. That may just fit, but it eats most of one node, and the next, bigger viral post pushes it over.</li>
+          <li><b>With aggregation.</b> Each server keeps <code>pending["post:42"] += 1</code> in memory and once a second sends <code>INCRBY post:42 1375</code>. The key now gets 40 servers x 1 write = <b>40 writes per second</b>. 55,000 / 40 = about 1,375 times fewer.</li>
+          <li><b>The price.</b> The number in the store is up to 1 second behind. And if a server crashes, the likes in its memory are lost: up to 1,375 likes for 1 second. Fine for likes. Never for money; for that, write each event to a durable log first (see <a href="{{BASE}}hld/p11">High-Throughput Ingestion</a> for durable buffers, backpressure and dedup).</li>
+        </ol>
+        <div class="stepper" data-stepper>
+          <svg viewBox="0 0 800 320" role="img" aria-label="Local aggregation: 40 app servers each add up 1,375 likes in memory for one second and then send one INCRBY, so the Redis key gets 40 writes per second instead of 55,000; a crashed server loses its pending likes">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <rect class="box svc" x="20" y="30" width="240" height="50"/><text class="label" x="140" y="50">server 1</text>
+            <rect class="box svc" x="20" y="95" width="240" height="50"/><text class="label" x="140" y="115">server 2</text>
+            <rect class="box svc" x="20" y="160" width="240" height="50"/><text class="label" x="140" y="180">server 3</text>
+            <text class="label small muted" x="140" y="232">... 36 more servers ...</text>
+            <rect class="box svc" x="20" y="245" width="240" height="50"/><text class="label" x="140" y="265">server 40</text>
+            <rect class="box cache" x="540" y="110" width="240" height="100"/>
+            <text class="label" x="660" y="135">Redis key post:42</text>
+
+            <g data-step-only="1">
+              <text class="label small" x="140" y="68">INCR post:42, 1,375 times/s</text>
+              <text class="label small" x="140" y="133">INCR post:42, 1,375 times/s</text>
+              <text class="label small" x="140" y="198">INCR post:42, 1,375 times/s</text>
+              <text class="label small" x="140" y="283">INCR post:42, 1,375 times/s</text>
+              <path class="arrow bad" d="M260 55 L533 150"/>
+              <path class="arrow bad" d="M260 120 L533 155"/>
+              <path class="arrow bad" d="M260 185 L533 165"/>
+              <path class="arrow bad" d="M260 270 L533 175"/>
+              <text class="label small bad" x="400" y="24">40 x 1,375 = 55,000 writes/s</text>
+              <text class="label small bad" x="660" y="160">55,000 writes/s</text>
+              <text class="label small" x="660" y="182">one thread, mostly busy</text>
+            </g>
+            <g data-step-only="2">
+              <text class="label small mono" x="140" y="68">pending[post:42] = 1,375</text>
+              <text class="label small mono" x="140" y="133">pending[post:42] = 1,375</text>
+              <text class="label small mono" x="140" y="198">pending[post:42] = 1,375</text>
+              <text class="label small mono" x="140" y="283">pending[post:42] = 1,375</text>
+              <text class="label small" x="400" y="160">add up in memory for 1 s</text>
+              <text class="label small" x="400" y="180">nothing sent yet</text>
+              <text class="label small" x="660" y="160">0 writes so far</text>
+              <text class="label small" x="660" y="182">this second</text>
+            </g>
+            <g data-step-only="3">
+              <text class="label small mono" x="140" y="68">INCRBY post:42 1375</text>
+              <text class="label small mono" x="140" y="133">INCRBY post:42 1375</text>
+              <text class="label small mono" x="140" y="198">INCRBY post:42 1375</text>
+              <text class="label small mono" x="140" y="283">INCRBY post:42 1375</text>
+              <path class="arrow ok" d="M260 55 L533 150"/>
+              <path class="arrow ok" d="M260 120 L533 155"/>
+              <path class="arrow ok" d="M260 185 L533 165"/>
+              <path class="arrow ok" d="M260 270 L533 175"/>
+              <circle class="packet" r="6"><animateMotion dur="1.6s" repeatCount="indefinite" path="M260 55 L533 150"/></circle>
+              <text class="label small ok" x="400" y="24">40 servers x 1 write = 40 writes/s</text>
+              <text class="label small ok" x="660" y="160">40 writes/s</text>
+              <text class="label small" x="660" y="182">+55,000 a second, up to 1 s late</text>
+            </g>
+            <g data-step-only="4">
+              <text class="label small mono" x="140" y="68">INCRBY post:42 1375</text>
+              <rect class="box fail" x="20" y="95" width="240" height="50"/>
+              <text class="label" x="140" y="115">server 2 crashed</text>
+              <text class="label small bad" x="140" y="133">lost: up to 1,375 likes</text>
+              <text class="label small mono" x="140" y="198">INCRBY post:42 1375</text>
+              <text class="label small mono" x="140" y="283">INCRBY post:42 1375</text>
+              <path class="arrow ok" d="M260 55 L533 150"/>
+              <path class="arrow ok" d="M260 185 L533 165"/>
+              <path class="arrow ok" d="M260 270 L533 175"/>
+              <text class="label small bad" x="400" y="24">pending likes lived only in memory</text>
+              <text class="label small" x="660" y="160">39 writes/s</text>
+              <text class="label small bad" x="660" y="182">count short by up to 1,375</text>
+            </g>
+          </svg>
+          <ol class="stepper-captions">
+            <li><b>No aggregation.</b> Every like is one <code>INCR</code>. 40 servers x 1,375 likes per second = 55,000 writes per second on one Redis key.</li>
+            <li><b>Add up in memory.</b> For one second each server only does <code>pending["post:42"] += 1</code> in its own memory. After 1 second each server holds 1,375. Nothing has gone over the network yet.</li>
+            <li><b>Flush once a second.</b> Each server sends one <code>INCRBY post:42 1375</code> and resets its pending count to 0. The key gets 40 writes per second, about 1,375 times fewer, and still grows by 55,000 a second.</li>
+            <li><b>The price of a crash.</b> Server 2 dies before its flush. Its 1,375 pending likes were only in memory, so they are gone. Fine for likes; for money, write each event to a durable log first.</li>
+          </ol>
+        </div>
+        <p>The same trick works for reads, the other way round: cache the hot value in each app server's memory with a 1-second <a href="{{BASE}}interview/glossary#ttl">TTL</a> (time to live: how long a copy is kept). If 1,000,000 reads per second hit 40 servers, the store sees about 40 reads per second for that key, one per server per second. See <a href="{{BASE}}hld/p04">Scaling Reads</a>.</p>
+
+        <h3>Fix 3: split or move the shard, or give a giant its own cell</h3>
+        <p>Range-partitioned stores (Bigtable, HBase, CockroachDB, and DynamoDB behind the scenes) split a busy key range into two automatically. That fixes a hot <em>range</em> of many keys. It cannot split below a single key: one key always lives in one place.</p>
+        <p>For one huge tenant, a common answer is a <strong>dedicated cell</strong>. A cell is a complete, separate copy of the stack (its own topics, tables or whole cluster) that serves only some customers. Normal tenants share cells; the giant gets its own. Two wins: its load can never slow down other tenants (Shopify's 2016 flash sale took down every shop on the shared shard), and you can size and tune its cell on its own. The cost: one more cell to deploy, watch and upgrade, and a routing table that says which tenant lives in which cell.</p>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>A railway station runs normal ticket windows for everyone, but a separate window for group bookings. A school trip of 300 students goes to that window, so the normal queues keep moving. That separate window is a dedicated cell. And on a festival day, the station opens extra windows only for the busiest route instead of doubling every window: that is salting only the hot list.</p>
+        </div>
+
+        <h3>Which fix when</h3>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Fix</th><th>Best for</th><th>What it costs</th></tr></thead>
+            <tbody>
+              <tr><td>Salt the key (hot list)</td><td>Write-heavy hot keys: counters, event streams</td><td>Reads fan out N ways and add up; order within the key is lost; the hot list is one more moving part</td></tr>
+              <tr><td>Aggregate locally</td><td>Write-heavy counters and metrics</td><td>About 1 second of delay; un-flushed counts are lost if a server crashes</td></tr>
+              <tr><td>Cache in front</td><td>Read-heavy hot keys</td><td>Values are stale for the TTL</td></tr>
+              <tr><td>Split or move the shard</td><td>A hot range of many keys</td><td>Operations work; cannot split a single key</td></tr>
+              <tr><td>Dedicated cell</td><td>One tenant much bigger than the rest</td><td>Another stack to run; a tenant-to-cell routing table</td></tr>
+            </tbody>
+          </table>
+        </div>
+      

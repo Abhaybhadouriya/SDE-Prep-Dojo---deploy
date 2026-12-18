@@ -1,0 +1,64 @@
+
+        <h2>Worked design: a single-node key-value store</h2>
+        <p>Interviewers sometimes ask "design a key-value store that is fast for writes" (one machine first, then distribute it). Put the pieces together. This is roughly the shape of LevelDB and RocksDB. For the distributed version (partitioning, replication, quorums) see <a href="{{BASE}}hld/d32">Distributed key-value store (Dynamo)</a>; for an in-memory one with TTL and transactions see <a href="{{BASE}}lld/lld-case-kv-store">LLD: in-memory key-value store</a>.</p>
+        <h3>Requirements and estimates</h3>
+        <ul>
+          <li>API: <code>PUT(key, value)</code>, <code>GET(key)</code>, <code>DELETE(key)</code>, and a range <code>SCAN(from, to)</code>. Values about 1 KB. Must survive a crash with no acknowledged write lost.</li>
+          <li>Load: 10,000 writes/s and 5,000 reads/s on one server with an NVMe SSD (a fast SSD that plugs straight into the motherboard instead of going through the older SATA disk connection); 500 GB of live data.</li>
+          <li>Write bandwidth: 10,000 x 1 KB = <b>10 MB/s</b> from the app. With leveled compaction at about 23x: 10 x 23 = 230 MB/s of disk writes, which an NVMe SSD can sustain for speed.</li>
+          <li>SSD wear: 230 MB/s x 86,400 s = about <b>19.9 TB written per day</b>. A 3.84 TB drive rated 1 DWPD (one full drive of writes per day) allows only 3.84 TB/day, about 5 times too little. Options: drives rated 3+ DWPD (or several drives sharing the writes), or universal (size-tiered) compaction at about 9x = 90 MB/s = 7.8 TB/day, accepting up to 2x disk (about 1 TB for 500 GB). I would pick leveled on 3 DWPD drives here, because the store also serves 5,000 reads/s and range scans, where leveled's one-file-per-level reads matter; for ingest-only data I would pick universal. (With 500 GB and dynamic level sizing the levels are about 50 MB, 500 MB, 5 GB, 50 GB and 500 GB: still 5 levels below L0, because RocksDB adds a level whenever the next one up would be bigger than <code>max_bytes_for_level_base</code> = 256 MB. So leveled stays near 23x = about 19.9 TB/day: 5 times a 1 DWPD budget.)</li>
+          <li>Keys: 500 GB / 1 KB = about <b>500 million keys</b>.</li>
+          <li>Bloom filters: 500 million x 10 bits = 5 billion bits / 8 = about <b>625 MB of RAM</b>.</li>
+          <li>Sparse index: we set <code>block_size</code> = 16 KB (the default is 4 KB) to make the index 4 times smaller, at the cost of reading 16 KB per lookup. 500 GB / 16 KB = about 30 million blocks x 32 bytes = about <b>1 GB</b>. Index and filters together (about 1.6 GB) stay in the block cache (RAM).</li>
+          <li>Reads: about 1 disk read per GET (filters skip the rest) x 5,000 GET/s = about <b>5,000 random reads/s</b>, easy for an SSD that does hundreds of thousands.</li>
+        </ul>
+        <figure class="diagram">
+          <svg viewBox="0 0 820 320" role="img" aria-label="Single-node LSM key-value store: writes go to the WAL and memtable; a flush thread writes L0 SSTables; compaction threads merge levels; the MANIFEST records which files are live">
+            <rect class="box client" x="20" y="30" width="110" height="44"/>
+            <text class="label small" x="75" y="57">PUT / DELETE</text>
+            <rect class="box client" x="20" y="170" width="110" height="44"/>
+            <text class="label small" x="75" y="197">GET / SCAN</text>
+            <rect class="box queue" x="180" y="16" width="160" height="40"/>
+            <text class="label small" x="260" y="40">WAL segment (disk)</text>
+            <rect class="box cache" x="180" y="70" width="160" height="40"/>
+            <text class="label small" x="260" y="94">active memtable</text>
+            <rect class="box ghost" x="380" y="70" width="160" height="40"/>
+            <text class="label small" x="460" y="94">frozen memtable</text>
+            <path class="arrow" d="M130 46 L176 36"/>
+            <path class="arrow" d="M130 58 L176 86"/>
+            <path class="arrow" d="M340 90 L376 90"/>
+            <rect class="box svc" x="580" y="70" width="210" height="40"/>
+            <text class="label small" x="685" y="94">flush thread</text>
+            <path class="arrow" d="M540 90 L576 90"/>
+            <rect class="box hot" x="180" y="150" width="610" height="40"/>
+            <text class="label small" x="485" y="174">L0 SSTables (each with a sparse index + Bloom filter)</text>
+            <path class="arrow" d="M685 110 L685 146"/>
+            <rect class="box db" x="180" y="210" width="610" height="40"/>
+            <text class="label small" x="485" y="234">L1 ... Ln (sorted, non-overlapping files)</text>
+            <rect class="box svc" x="20" y="230" width="130" height="40"/>
+            <text class="label small" x="85" y="254">compaction threads</text>
+            <path class="arrow both" d="M150 244 L176 236"/>
+            <path class="arrow dashed" d="M130 192 L176 172"/>
+            <rect class="box plain" x="180" y="268" width="610" height="40"/>
+            <text class="label small" x="485" y="292">MANIFEST: which SSTables exist at which level (changed atomically)</text>
+          </svg>
+          <figcaption>The write side only appends and inserts in memory; background threads flush and compact; the MANIFEST is the single source of truth for which files are live.</figcaption>
+        </figure>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Operation</th><th>Steps</th></tr></thead>
+            <tbody>
+              <tr><td><code>PUT k v</code></td><td>Append to the WAL (fsync, or group commit for many writers) -&gt; insert into the memtable -&gt; reply OK.</td></tr>
+              <tr><td><code>DELETE k</code></td><td>Same as PUT, but the value is a tombstone.</td></tr>
+              <tr><td>Memtable full</td><td>Freeze it; start a new memtable and a new WAL segment; flush the frozen one to an L0 SSTable (data blocks, index, Bloom filter, footer); fsync; add the file to the MANIFEST; delete the old WAL segment.</td></tr>
+              <tr><td><code>GET k</code></td><td>Memtable -&gt; frozen memtable -&gt; L0 newest first -&gt; one file per level; Bloom filter before every file read; first hit wins (a tombstone means "not found").</td></tr>
+              <tr><td><code>SCAN a..b</code></td><td>Open an iterator on the memtables, every L0 file and one run per level; merge them in key order (newest version wins, skip tombstones).</td></tr>
+              <tr><td>Compaction</td><td>Pick overlapping files; merge-sort them into new files at the next level; newest version wins; record "add new files, remove inputs" in the MANIFEST in one step; then delete the input files.</td></tr>
+              <tr><td>Crash recovery</td><td>Read the MANIFEST to learn the live SSTables; replay the WAL segments that were not yet flushed to rebuild the memtables; open for traffic.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p><b>Why a MANIFEST?</b> A flush or compaction changes several files at once. If the machine crashes halfway, we must not end up with both the old and new files, or with neither. The MANIFEST is a small log of "version edits" (add file 42 to L1, remove files 7 and 9 from L0). A change counts only when its record is safely in the MANIFEST, so every change is all-or-nothing. Files not listed in the MANIFEST after a crash are leftovers and are deleted.</p>
+        <p><b>Concurrency:</b> one writer at a time appends to the WAL (writers queue up and share a group commit); the memtable is a concurrent skip list; readers take a "snapshot" (a reference-counted list of the current memtables and files), so compaction can swap files without blocking reads, and an old file is deleted only when no reader still uses it.</p>
+        <div class="callout interview"><p><b>How to present it in 60 seconds.</b> "Writes append to a WAL and go into a sorted in-memory memtable, so a write is one sequential append. A full memtable is flushed as an immutable sorted SSTable with a sparse index and a Bloom filter. Reads go newest to oldest, and Bloom filters skip files that cannot hold the key. Background leveled compaction merges files so a read checks at most one file per level. Deletes are tombstones. A MANIFEST records which files are live, and recovery replays the unflushed WAL. Then I would talk about compaction strategy and write stalls."</p></div>
+      

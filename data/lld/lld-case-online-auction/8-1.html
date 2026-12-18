@@ -1,0 +1,1262 @@
+<h3>4. House: the front desk (Mediator) and the timer</h3>
+  <p class="small">Files: <code>java/AuctionHouse.java</code>, <code>go/house.go</code>, <code>cpp/house.h</code></p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Mediator + facade. Buyers and sellers never hold references to each other or to auctions:
+ * every request goes through the house. It checks who is asking, passes the request to the
+ * auction, and then tells the listeners (Observer) what happened.
+ */
+final class AuctionHouse implements AutoCloseable {
+    private final Map&lt;String, Buyer&gt; buyers = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Seller&gt; sellers = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Auction&gt; auctions = new ConcurrentHashMap&lt;&gt;();
+    private final List&lt;AuctionListener&gt; listeners = new CopyOnWriteArrayList&lt;&gt;();
+    private final Clock clock;
+    private final ScheduledExecutorService timer;
+
+    AuctionHouse(Clock clock) {
+        this.clock = clock;
+        this.timer = Executors.newSingleThreadScheduledExecutor(r -&gt; {
+            Thread t = new Thread(r, "auction-timer");
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    void addListener(AuctionListener l) { listeners.add(l); }
+
+    void addBuyer(String name) {
+        if (buyers.putIfAbsent(name, new Buyer(name)) != null) throw new AuctionException("buyer exists: " + name);
+    }
+
+    void addSeller(String name) {
+        if (sellers.putIfAbsent(name, new Seller(name)) != null) throw new AuctionException("seller exists: " + name);
+    }
+
+    /** duration == null means the auction is closed by hand. */
+    Auction createAuction(String id, long low, long high, long cost, String sellerName,
+                          AuctionRules rules, Duration duration) {
+        Seller s = sellers.get(sellerName);
+        if (s == null) throw new AuctionException("unknown seller " + sellerName);
+        Instant endsAt = duration == null ? null : clock.instant().plus(duration);
+        Auction a = new Auction(id, s, low, high, cost, rules, clock, endsAt);
+        if (auctions.putIfAbsent(id, a) != null) throw new AuctionException("auction exists: " + id);
+        if (duration != null)
+            timer.schedule(() -&gt; close(id), duration.toMillis(), TimeUnit.MILLISECONDS);
+        return a;
+    }
+
+    Bid createBid(String buyer, String auctionId, long amount) { return bid(buyer, auctionId, amount, true); }
+    Bid updateBid(String buyer, String auctionId, long amount) { return bid(buyer, auctionId, amount, false); }
+
+    private Bid bid(String buyer, String auctionId, long amount, boolean create) {
+        requireBuyer(buyer);
+        Auction.BidOutcome out = auction(auctionId).bid(buyer, amount, create);
+        for (AuctionListener l : listeners) {                 // outside the auction lock
+            l.onBid(auctionId, out.bid);
+            if (out.outbid != null) l.onOutbid(auctionId, out.outbid, out.bid.amount);
+        }
+        return out.bid;
+    }
+
+    void withdrawBid(String buyer, String auctionId) {
+        requireBuyer(buyer);
+        auction(auctionId).withdraw(buyer);
+        for (AuctionListener l : listeners) l.onWithdraw(auctionId, buyer);
+    }
+
+    /** Manual close or timer close; only the first one wins. Returns the (single) result. */
+    AuctionResult close(String auctionId) {
+        Auction a = auction(auctionId);
+        AuctionResult r = a.close(name -&gt; buyers.get(name).isPreferred());
+        if (r == null) return a.result().get();               // already closed: return the stored result
+        for (String p : a.participants()) buyers.get(p).recordParticipation();
+        for (AuctionListener l : listeners) l.onClosed(r);
+        return r;
+    }
+
+    String profit(String sellerName, String auctionId) {
+        Auction a = auction(auctionId);
+        if (!a.seller.name.equals(sellerName)) throw new AuctionException(sellerName + " does not own " + auctionId);
+        if (!a.result().isPresent()) throw new AuctionException(auctionId + " is still open");
+        return Money.format(a.result().get().sellerProfitPaise);
+    }
+
+    Buyer buyer(String name) { return buyers.get(name); }
+
+    Auction auction(String id) {
+        Auction a = auctions.get(id);
+        if (a == null) throw new AuctionException("unknown auction " + id);
+        return a;
+    }
+
+    private void requireBuyer(String name) {
+        if (!buyers.containsKey(name)) throw new AuctionException("unknown buyer " + name);
+    }
+
+    @Override public void close() { timer.shutdownNow(); }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"sync"
+	"time"
+)
+
+// AuctionHouse is the Mediator + facade. Buyers and sellers never hold references to each other
+// or to auctions: every request goes through the house. It checks who is asking, passes the
+// request to the auction, and then tells the listeners (Observer) what happened.
+type AuctionHouse struct {
+	mu        sync.Mutex // guards the three maps and the listener list
+	buyers    map[string]*Buyer
+	sellers   map[string]*Seller
+	auctions  map[string]*Auction
+	listeners []AuctionListener
+	clock     Clock
+	timers    []*time.Timer
+}
+
+func NewAuctionHouse(clock Clock) *AuctionHouse {
+	return &amp;AuctionHouse{buyers: map[string]*Buyer{}, sellers: map[string]*Seller{},
+		auctions: map[string]*Auction{}, clock: clock}
+}
+
+func (h *AuctionHouse) AddListener(l AuctionListener) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.listeners = append(h.listeners, l)
+}
+
+func (h *AuctionHouse) AddBuyer(name string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.buyers[name]; ok {
+		return fail("buyer exists: %s", name)
+	}
+	h.buyers[name] = &amp;Buyer{Name: name}
+	return nil
+}
+
+func (h *AuctionHouse) AddSeller(name string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.sellers[name]; ok {
+		return fail("seller exists: %s", name)
+	}
+	h.sellers[name] = &amp;Seller{Name: name}
+	return nil
+}
+
+// CreateAuction: duration == 0 means the auction is closed by hand.
+func (h *AuctionHouse) CreateAuction(id string, low, high, cost int64, sellerName string,
+	rules AuctionRules, duration time.Duration) (*Auction, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s, ok := h.sellers[sellerName]
+	if !ok {
+		return nil, fail("unknown seller %s", sellerName)
+	}
+	if _, ok := h.auctions[id]; ok {
+		return nil, fail("auction exists: %s", id)
+	}
+	var endsAt *time.Time
+	if duration &gt; 0 {
+		t := h.clock.Now().Add(duration)
+		endsAt = &amp;t
+	}
+	a, err := NewAuction(id, s, low, high, cost, rules, h.clock, endsAt)
+	if err != nil {
+		return nil, err
+	}
+	h.auctions[id] = a
+	if duration &gt; 0 { // the timer runs Close in its own goroutine when the time is up
+		h.timers = append(h.timers, time.AfterFunc(duration, func() { h.Close(id) }))
+	}
+	return a, nil
+}
+
+func (h *AuctionHouse) CreateBid(buyer, auctionID string, amount int64) (*Bid, error) {
+	return h.bid(buyer, auctionID, amount, true)
+}
+
+func (h *AuctionHouse) UpdateBid(buyer, auctionID string, amount int64) (*Bid, error) {
+	return h.bid(buyer, auctionID, amount, false)
+}
+
+func (h *AuctionHouse) bid(buyer, auctionID string, amount int64, create bool) (*Bid, error) {
+	if _, err := h.buyer(buyer); err != nil {
+		return nil, err
+	}
+	a, err := h.Auction(auctionID)
+	if err != nil {
+		return nil, err
+	}
+	out, err := a.PlaceBid(buyer, amount, create)
+	if err != nil {
+		return nil, err
+	}
+	for _, l := range h.listenerList() { // outside the auction lock
+		l.OnBid(auctionID, out.Bid)
+		if out.Outbid != "" {
+			l.OnOutbid(auctionID, out.Outbid, out.Bid.Amount)
+		}
+	}
+	return out.Bid, nil
+}
+
+func (h *AuctionHouse) WithdrawBid(buyer, auctionID string) error {
+	if _, err := h.buyer(buyer); err != nil {
+		return err
+	}
+	a, err := h.Auction(auctionID)
+	if err != nil {
+		return err
+	}
+	if err := a.Withdraw(buyer); err != nil {
+		return err
+	}
+	for _, l := range h.listenerList() {
+		l.OnWithdraw(auctionID, buyer)
+	}
+	return nil
+}
+
+// Close is a manual close or a timer close; only the first one wins. Returns the (single) result.
+func (h *AuctionHouse) Close(auctionID string) (*AuctionResult, error) {
+	a, err := h.Auction(auctionID)
+	if err != nil {
+		return nil, err
+	}
+	r := a.Close(func(name string) bool {
+		b, _ := h.buyer(name)
+		return b.IsPreferred()
+	})
+	if r == nil {
+		return a.Result(), nil // already closed: return the stored result
+	}
+	for _, p := range a.Participants() {
+		b, _ := h.buyer(p)
+		b.RecordParticipation()
+	}
+	for _, l := range h.listenerList() {
+		l.OnClosed(r)
+	}
+	return r, nil
+}
+
+func (h *AuctionHouse) Profit(sellerName, auctionID string) (string, error) {
+	a, err := h.Auction(auctionID)
+	if err != nil {
+		return "", err
+	}
+	if a.Seller.Name != sellerName {
+		return "", fail("%s does not own %s", sellerName, auctionID)
+	}
+	r := a.Result()
+	if r == nil {
+		return "", fail("%s is still open", auctionID)
+	}
+	return FormatMoney(r.SellerProfitPaise), nil
+}
+
+func (h *AuctionHouse) Auction(id string) (*Auction, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	a, ok := h.auctions[id]
+	if !ok {
+		return nil, fail("unknown auction %s", id)
+	}
+	return a, nil
+}
+
+func (h *AuctionHouse) buyer(name string) (*Buyer, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	b, ok := h.buyers[name]
+	if !ok {
+		return nil, fail("unknown buyer %s", name)
+	}
+	return b, nil
+}
+
+func (h *AuctionHouse) Buyer(name string) *Buyer { b, _ := h.buyer(name); return b }
+
+// listenerList returns a copy, so listeners are called with no lock held.
+func (h *AuctionHouse) listenerList() []AuctionListener {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]AuctionListener(nil), h.listeners...)
+}
+
+// Shutdown stops the timers that have not fired yet.
+func (h *AuctionHouse) Shutdown() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, t := range h.timers {
+		t.Stop()
+	}
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// house.h: the timer and the house (Mediator + facade).
+#pragma once
+#include "auction.h"
+
+// Runs a task after a delay. shutdown() cancels tasks that have not run yet.
+class Timer {
+public:
+    ~Timer() { shutdown(); }
+#ifdef HAVE_STD_MUTEX
+    void schedule(long long ms, std::function&lt;void()&gt; task) {
+        threads_.emplace_back([this, ms, task] {
+            std::unique_lock&lt;std::mutex&gt; lk(m_);
+            if (cv_.wait_for(lk, std::chrono::milliseconds(ms), [this] { return stopped_; })) return;
+            lk.unlock();
+            task();
+        });
+    }
+    void shutdown() {
+        { std::lock_guard&lt;std::mutex&gt; lk(m_); stopped_ = true; }
+        cv_.notify_all();
+        for (auto&amp; t : threads_) if (t.joinable()) t.join();
+        threads_.clear();
+    }
+    // Wait (at most maxMs) until done() is true; the timer threads do the work.
+    bool waitUntil(const std::function&lt;bool()&gt;&amp; done, long long maxMs) {
+        SystemClock c;
+        long long end = c.nowMs() + maxMs;
+        while (!done() &amp;&amp; c.nowMs() &lt; end) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return done();
+    }
+private:
+    std::mutex m_;
+    std::condition_variable cv_;
+    bool stopped_ = false;
+    std::vector&lt;std::thread&gt; threads_;
+#else
+    void schedule(long long ms, std::function&lt;void()&gt; task) { tasks_.push_back(Task{clock_.nowMs() + ms, task}); }
+    void shutdown() { tasks_.clear(); }
+    // No threads here: wait (at most maxMs) and run each task when its time comes.
+    bool waitUntil(const std::function&lt;bool()&gt;&amp; done, long long maxMs) {
+        long long end = clock_.nowMs() + maxMs;
+        while (!done() &amp;&amp; clock_.nowMs() &lt; end) {
+            for (Task&amp; t : tasks_)
+                if (t.task &amp;&amp; clock_.nowMs() &gt;= t.dueMs) { std::function&lt;void()&gt; f = t.task; t.task = nullptr; f(); }
+        }
+        return done();
+    }
+private:
+    struct Task { long long dueMs; std::function&lt;void()&gt; task; };
+    SystemClock clock_;
+    std::vector&lt;Task&gt; tasks_;
+#endif
+};
+
+// Buyers and sellers never hold references to each other or to auctions: every request goes
+// through the house. It checks who is asking, passes the request to the auction, and then
+// tells the listeners (Observer) what happened.
+// Lock order: an auction lock may take the house lock (the preferred-buyer lookup in close()),
+// so the house never calls into an auction while holding its own lock mu_.
+class AuctionHouse {
+public:
+    explicit AuctionHouse(const Clock&amp; clock) : clock_(clock) {}
+
+    void addListener(AuctionListener* l) { LockGuard g(mu_); listeners_.push_back(l); }   // not owned
+
+    void addBuyer(const std::string&amp; name) {
+        LockGuard g(mu_);
+        if (buyers_.count(name)) throw AuctionError("buyer exists: " + name);
+        buyers_[name].reset(new Buyer(name));
+    }
+
+    void addSeller(const std::string&amp; name) {
+        LockGuard g(mu_);
+        if (sellers_.count(name)) throw AuctionError("seller exists: " + name);
+        sellers_[name] = Seller{name};
+    }
+
+    // durationMs &lt; 0 means the auction is closed by hand.
+    Auction&amp; createAuction(const std::string&amp; id, long long low, long long high, long long cost,
+                           const std::string&amp; sellerName, std::shared_ptr&lt;const AuctionRules&gt; rules,
+                           long long durationMs) {
+        Auction* a = nullptr;
+        {
+            LockGuard g(mu_);
+            auto s = sellers_.find(sellerName);
+            if (s == sellers_.end()) throw AuctionError("unknown seller " + sellerName);
+            if (auctions_.count(id)) throw AuctionError("auction exists: " + id);
+            long long endsAt = durationMs &lt; 0 ? -1 : clock_.nowMs() + durationMs;
+            auctions_[id].reset(new Auction(id, s-&gt;second, low, high, cost, std::move(rules), clock_, endsAt));
+            a = auctions_[id].get();
+        }
+        if (durationMs &gt;= 0) timer_.schedule(durationMs, [this, id] { close(id); });
+        return *a;
+    }
+
+    BidPtr createBid(const std::string&amp; buyer, const std::string&amp; auctionId, long long amount) {
+        return bid(buyer, auctionId, amount, true);
+    }
+    BidPtr updateBid(const std::string&amp; buyer, const std::string&amp; auctionId, long long amount) {
+        return bid(buyer, auctionId, amount, false);
+    }
+
+    void withdrawBid(const std::string&amp; buyer, const std::string&amp; auctionId) {
+        requireBuyer(buyer);
+        auction(auctionId).withdraw(buyer);
+        for (AuctionListener* l : listenerList()) l-&gt;onWithdraw(auctionId, buyer);
+    }
+
+    // Manual close or timer close; only the first one wins. Returns the (single) result.
+    ResultPtr close(const std::string&amp; auctionId) {
+        Auction&amp; a = auction(auctionId);
+        ResultPtr r = a.close([this](const std::string&amp; name) { return buyer(name).isPreferred(); });
+        if (!r) return a.result();                     // already closed: return the stored result
+        for (const std::string&amp; p : a.participants()) buyer(p).recordParticipation();
+        for (AuctionListener* l : listenerList()) l-&gt;onClosed(*r);
+        return r;
+    }
+
+    std::string profit(const std::string&amp; sellerName, const std::string&amp; auctionId) {
+        Auction&amp; a = auction(auctionId);
+        if (a.seller.name != sellerName) throw AuctionError(sellerName + " does not own " + auctionId);
+        ResultPtr r = a.result();
+        if (!r) throw AuctionError(auctionId + " is still open");
+        return formatMoney(r-&gt;sellerProfitPaise);
+    }
+
+    Buyer&amp; buyer(const std::string&amp; name) {
+        LockGuard g(mu_);
+        auto it = buyers_.find(name);
+        if (it == buyers_.end()) throw AuctionError("unknown buyer " + name);
+        return *it-&gt;second;
+    }
+
+    Auction&amp; auction(const std::string&amp; id) {
+        LockGuard g(mu_);
+        auto it = auctions_.find(id);
+        if (it == auctions_.end()) throw AuctionError("unknown auction " + id);
+        return *it-&gt;second;
+    }
+
+    Timer&amp; timer() { return timer_; }
+    void shutdown() { timer_.shutdown(); }
+
+private:
+    BidPtr bid(const std::string&amp; buyerName, const std::string&amp; auctionId, long long amount, bool create) {
+        requireBuyer(buyerName);
+        BidOutcome out = auction(auctionId).bid(buyerName, amount, create);
+        for (AuctionListener* l : listenerList()) {    // outside the auction lock
+            l-&gt;onBid(auctionId, out.bid);
+            if (!out.outbid.empty()) l-&gt;onOutbid(auctionId, out.outbid, out.bid-&gt;amount);
+        }
+        return out.bid;
+    }
+    void requireBuyer(const std::string&amp; name) { buyer(name); }
+    std::vector&lt;AuctionListener*&gt; listenerList() { LockGuard g(mu_); return listeners_; }   // a copy
+
+    const Clock&amp; clock_;
+    Mutex mu_;                                         // guards the maps and the listener list
+    std::unordered_map&lt;std::string, std::unique_ptr&lt;Buyer&gt;&gt; buyers_;
+    std::unordered_map&lt;std::string, Seller&gt; sellers_;
+    std::unordered_map&lt;std::string, std::unique_ptr&lt;Auction&gt;&gt; auctions_;
+    std::vector&lt;AuctionListener*&gt; listeners_;
+    Timer timer_;                                      // declared last: destroyed (and stopped) first
+};</code></pre>
+    </div>
+  </div>
+  <h3>5. Main: the demo and the checks</h3>
+  <p class="small">Files: <code>java/Main.java</code>, <code>go/main.go</code>, <code>cpp/main.cpp</code></p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/** Demo driver + checks. Run: javac -d out *.java &amp;&amp; java -cp out Main */
+public class Main {
+    static int passed = 0;
+
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError("FAILED: " + what);
+        passed++;
+    }
+
+    static void expectError(Runnable r, String what) {
+        try { r.run(); } catch (AuctionException e) { System.out.println("  rejected: " + e.getMessage()); passed++; return; }
+        throw new AssertionError("FAILED (no error): " + what);
+    }
+
+    /** A clock the test moves by hand, so deadlines are deterministic. */
+    static final class ManualClock extends Clock {
+        private volatile Instant now;
+        ManualClock(Instant start) { now = start; }
+        void advance(Duration d) { now = now.plus(d); }
+        @Override public Instant instant() { return now; }
+        @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+        @Override public Clock withZone(ZoneId z) { return this; }
+    }
+
+    /** Observer that prints results and keeps a per-buyer inbox of "you were outbid" messages. */
+    static final class Notifier implements AuctionListener {
+        final List&lt;String&gt; inbox = new ArrayList&lt;&gt;();
+        final AtomicInteger closedEvents = new AtomicInteger();
+        @Override public synchronized void onOutbid(String a, String buyer, long newHighest) {
+            inbox.add(buyer + ": outbid on " + a + " (now " + newHighest + ")");
+        }
+        @Override public void onClosed(AuctionResult r) {
+            closedEvents.incrementAndGet();
+            System.out.println("  [notify] " + r);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        ManualClock clock = new ManualClock(Instant.parse("2026-11-24T10:00:00Z"));
+        AuctionHouse house = new AuctionHouse(clock);
+        Notifier notifier = new Notifier();
+        house.addListener(notifier);
+        AuctionRules unique = new HighestUniqueBidRules();
+
+        System.out.println("== Test case 1 (Flipkart statement) ==");
+        for (String b : new String[] {"buyer1", "buyer2", "buyer3"}) house.addBuyer(b);
+        house.addSeller("seller1");
+        house.createAuction("A1", 10, 50, 1, "seller1", unique, null);
+        house.createBid("buyer1", "A1", 17);
+        house.createBid("buyer2", "A1", 15);
+        house.updateBid("buyer2", "A1", 19);
+        house.createBid("buyer3", "A1", 19);
+        AuctionResult r1 = house.close("A1");
+        check(r1.winner.get().buyer.equals("buyer1"), "A1 winner is buyer1 (19 is not unique)");
+        check(house.profit("seller1", "A1").equals("-12.40"), "A1 profit 17 + 3*0.2*1 - 30 = -12.40");
+        System.out.println("  profit(seller1, A1) = " + house.profit("seller1", "A1"));
+
+        System.out.println("== Test case 2 ==");
+        house.addSeller("seller2");
+        house.createAuction("A2", 5, 20, 2, "seller2", unique, null);
+        expectError(() -&gt; house.createBid("buyer3", "A2", 25), "25 is above the highest limit 20");
+        house.createBid("buyer2", "A2", 5);
+        house.withdrawBid("buyer2", "A2");
+        AuctionResult r2 = house.close("A2");
+        check(!r2.winner.isPresent(), "A2 has no winner");
+        check(house.profit("seller2", "A2").equals("0.40"), "A2 profit only from participation: 1*0.2*2");
+        System.out.println("  profit(seller2, A2) = " + house.profit("seller2", "A2"));
+
+        System.out.println("== Bonus: preferred buyer breaks a tie ==");
+        house.addBuyer("pat"); house.addBuyer("quinn"); house.addBuyer("rae");
+        for (int i = 3; i &lt;= 5; i++) {                     // pat takes part in 3 auctions
+            house.createAuction("A" + i, 10, 100, 1, "seller1", unique, null);
+            house.createBid("pat", "A" + i, 10 + i);
+            house.close("A" + i);
+        }
+        check(house.buyer("pat").isPreferred(), "pat has 3 past auctions -&gt; preferred");
+        house.createAuction("A6", 10, 100, 1, "seller1", unique, null);
+        house.createBid("pat", "A6", 40);
+        house.createBid("quinn", "A6", 40);
+        house.createBid("rae", "A6", 30);
+        check(house.close("A6").winner.get().buyer.equals("pat"), "tie at 40 goes to the only preferred buyer");
+
+        System.out.println("== English auction: outbid notifications, binding bids ==");
+        house.createAuction("E1", 100, 200, 0, "seller2", new EnglishAuctionRules(10), Duration.ofHours(1));
+        house.createBid("quinn", "E1", 100);
+        house.createBid("rae", "E1", 150);
+        expectError(() -&gt; house.updateBid("quinn", "E1", 155), "must beat 150 by the increment 10");
+        house.updateBid("quinn", "E1", 160);
+        expectError(() -&gt; house.withdrawBid("quinn", "E1"), "English bids are binding");
+        check(notifier.inbox.size() == 2, "two outbid messages: " + notifier.inbox);
+        for (String m : notifier.inbox) System.out.println("  inbox " + m);
+
+        System.out.println("== Deadline: a late bid fails even before the timer fires ==");
+        clock.advance(Duration.ofMinutes(61));
+        expectError(() -&gt; house.updateBid("rae", "E1", 200), "E1 ended at 11:00");   // the timer has not run yet
+        AuctionResult e1 = house.close("E1");
+        check(e1.winner.get().buyer.equals("quinn") &amp;&amp; e1.winner.get().amount == 160, "E1 won by quinn at 160");
+        check(house.close("E1") == e1, "close is idempotent: same result object");
+        int closedBefore = notifier.closedEvents.get();
+        house.close("E1");
+        check(notifier.closedEvents.get() == closedBefore, "second close does not notify again");
+
+        System.out.println("== Errors ==");
+        expectError(() -&gt; house.createBid("mallory", "A1", 20), "unknown buyer");
+        expectError(() -&gt; house.createBid("rae", "A1", 20), "A1 is closed");
+        house.createAuction("A7", 10, 50, 1, "seller1", unique, null);
+        expectError(() -&gt; house.updateBid("rae", "A7", 20), "update before create");
+        house.createBid("rae", "A7", 20);
+        expectError(() -&gt; house.createBid("rae", "A7", 21), "create twice");
+        expectError(() -&gt; house.profit("seller2", "A7"), "seller2 does not own A7");
+        expectError(() -&gt; house.profit("seller1", "A7"), "A7 still open");
+        house.close();
+
+        System.out.println("== Timer closes the auction ==");
+        try (AuctionHouse live = new AuctionHouse(Clock.systemUTC())) {
+            CountDownLatch closed = new CountDownLatch(1);
+            live.addListener(new AuctionListener() {
+                @Override public void onClosed(AuctionResult r) { System.out.println("  [timer] " + r); closed.countDown(); }
+            });
+            live.addSeller("s"); live.addBuyer("x"); live.addBuyer("y");
+            live.createAuction("T1", 10, 100, 5, "s", unique, Duration.ofMillis(150));
+            live.createBid("x", "T1", 30);
+            live.createBid("y", "T1", 40);
+            check(closed.await(2, TimeUnit.SECONDS), "timer closed T1");
+            check(live.auction("T1").status() == AuctionStatus.CLOSED, "T1 status CLOSED");
+            check(live.profit("s", "T1").equals("-13.00"), "T1 profit 40 + 2*0.2*5 - (10+100)/2 = -13.00");
+        }
+
+        System.out.println("== Concurrency: 8 threads race on one English auction ==");
+        try (AuctionHouse h = new AuctionHouse(Clock.systemUTC())) {
+            h.addSeller("s");
+            Auction race = h.createAuction("R1", 1, 1_000_000, 0, "s", new EnglishAuctionRules(5), null);
+            AtomicInteger accepted = new AtomicInteger();
+            CountDownLatch start = new CountDownLatch(1);      // a start gun: all threads begin together
+            List&lt;Thread&gt; threads = new ArrayList&lt;&gt;();
+            for (int t = 0; t &lt; 8; t++) {
+                String name = "bot" + t;
+                h.addBuyer(name);
+                threads.add(new Thread(() -&gt; {
+                    try { start.await(); } catch (InterruptedException e) { return; }
+                    boolean hasBid = false;
+                    for (int i = 0; i &lt; 500; i++) {
+                        long next = 1;                         // read the best bid, then try to beat it by 5
+                        if (race.best().isPresent()) next = race.best().get().amount + 5;
+                        try {
+                            if (hasBid) h.updateBid(name, "R1", next);
+                            else h.createBid(name, "R1", next);
+                            hasBid = true;
+                            accepted.incrementAndGet();
+                        } catch (AuctionException e) {
+                            // someone else bid first: our view was stale, so the bid is rejected
+                        }
+                    }
+                }));
+            }
+            for (Thread t : threads) t.start();
+            start.countDown();
+            for (Thread t : threads) t.join();
+            List&lt;Bid&gt; log = race.history();
+            boolean increasing = true;
+            for (int i = 1; i &lt; log.size(); i++)
+                if (log.get(i).amount &lt; log.get(i - 1).amount + 5) increasing = false;
+            AuctionResult rr = h.close("R1");
+            boolean once = log.size() == accepted.get();
+            boolean lastWins = rr.winner.get().amount == log.get(log.size() - 1).amount;
+            System.out.println("  every accepted bid is in the log once: " + once);
+            System.out.println("  each bid beats the one before by at least 5: " + increasing);
+            System.out.println("  the winner is the last accepted bid: " + lastWins);
+            check(once &amp;&amp; increasing &amp;&amp; lastWins, "no lost update under the race");
+        }
+        System.out.println("checks passed: " + passed);
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// Demo driver + checks. Run: go run .
+package main
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+var passed = 0
+
+func check(ok bool, what string) {
+	if !ok {
+		panic("FAILED: " + what)
+	}
+	passed++
+}
+
+// must stops the demo if a step that should work returns an error.
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic("unexpected error: " + err.Error())
+	}
+	return v
+}
+
+// mustOK is must for calls that return only an error.
+func mustOK(err error) {
+	if err != nil {
+		panic("unexpected error: " + err.Error())
+	}
+}
+
+func expectError(err error, what string) {
+	if err == nil {
+		panic("FAILED (no error): " + what)
+	}
+	fmt.Println("  rejected: " + err.Error())
+	passed++
+}
+
+// ManualClock is a clock the test moves by hand, so deadlines are deterministic.
+type ManualClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *ManualClock) Now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.now }
+func (c *ManualClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+type SystemClock struct{}
+
+func (SystemClock) Now() time.Time { return time.Now() }
+
+// Notifier prints results and keeps an inbox of "you were outbid" messages.
+type Notifier struct {
+	BaseListener // the methods we do not write do nothing
+	mu           sync.Mutex
+	inbox        []string
+	closedEvents atomic.Int64
+}
+
+func (n *Notifier) OnOutbid(a, buyer string, newHighest int64) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.inbox = append(n.inbox, fmt.Sprintf("%s: outbid on %s (now %d)", buyer, a, newHighest))
+}
+
+func (n *Notifier) OnClosed(r *AuctionResult) {
+	n.closedEvents.Add(1)
+	fmt.Println("  [notify] " + r.String())
+}
+
+// timerListener tells main when the timer has closed an auction.
+type timerListener struct {
+	BaseListener
+	closed chan bool
+}
+
+func (t *timerListener) OnClosed(r *AuctionResult) {
+	fmt.Println("  [timer] " + r.String())
+	t.closed &lt;- true
+}
+
+func main() {
+	clock := &amp;ManualClock{now: time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)}
+	house := NewAuctionHouse(clock)
+	notifier := &amp;Notifier{}
+	house.AddListener(notifier)
+	unique := HighestUniqueBidRules{}
+
+	fmt.Println("== Test case 1 (Flipkart statement) ==")
+	for _, b := range []string{"buyer1", "buyer2", "buyer3"} {
+		house.AddBuyer(b)
+	}
+	house.AddSeller("seller1")
+	must(house.CreateAuction("A1", 10, 50, 1, "seller1", unique, 0))
+	must(house.CreateBid("buyer1", "A1", 17))
+	must(house.CreateBid("buyer2", "A1", 15))
+	must(house.UpdateBid("buyer2", "A1", 19))
+	must(house.CreateBid("buyer3", "A1", 19))
+	r1 := must(house.Close("A1"))
+	check(r1.Winner.Buyer == "buyer1", "A1 winner is buyer1 (19 is not unique)")
+	check(must(house.Profit("seller1", "A1")) == "-12.40", "A1 profit 17 + 3*0.2*1 - 30 = -12.40")
+	fmt.Println("  profit(seller1, A1) = " + must(house.Profit("seller1", "A1")))
+
+	fmt.Println("== Test case 2 ==")
+	house.AddSeller("seller2")
+	must(house.CreateAuction("A2", 5, 20, 2, "seller2", unique, 0))
+	_, err := house.CreateBid("buyer3", "A2", 25)
+	expectError(err, "25 is above the highest limit 20")
+	must(house.CreateBid("buyer2", "A2", 5))
+	mustOK(house.WithdrawBid("buyer2", "A2"))
+	r2 := must(house.Close("A2"))
+	check(r2.Winner == nil, "A2 has no winner")
+	check(must(house.Profit("seller2", "A2")) == "0.40", "A2 profit only from participation: 1*0.2*2")
+	fmt.Println("  profit(seller2, A2) = " + must(house.Profit("seller2", "A2")))
+
+	fmt.Println("== Bonus: preferred buyer breaks a tie ==")
+	house.AddBuyer("pat")
+	house.AddBuyer("quinn")
+	house.AddBuyer("rae")
+	for i := int64(3); i &lt;= 5; i++ { // pat takes part in 3 auctions
+		id := fmt.Sprintf("A%d", i)
+		must(house.CreateAuction(id, 10, 100, 1, "seller1", unique, 0))
+		must(house.CreateBid("pat", id, 10+i))
+		must(house.Close(id))
+	}
+	check(house.Buyer("pat").IsPreferred(), "pat has 3 past auctions -&gt; preferred")
+	must(house.CreateAuction("A6", 10, 100, 1, "seller1", unique, 0))
+	must(house.CreateBid("pat", "A6", 40))
+	must(house.CreateBid("quinn", "A6", 40))
+	must(house.CreateBid("rae", "A6", 30))
+	check(must(house.Close("A6")).Winner.Buyer == "pat", "tie at 40 goes to the only preferred buyer")
+
+	fmt.Println("== English auction: outbid notifications, binding bids ==")
+	must(house.CreateAuction("E1", 100, 200, 0, "seller2", EnglishAuctionRules{MinIncrement: 10}, time.Hour))
+	must(house.CreateBid("quinn", "E1", 100))
+	must(house.CreateBid("rae", "E1", 150))
+	_, err = house.UpdateBid("quinn", "E1", 155)
+	expectError(err, "must beat 150 by the increment 10")
+	must(house.UpdateBid("quinn", "E1", 160))
+	expectError(house.WithdrawBid("quinn", "E1"), "English bids are binding")
+	check(len(notifier.inbox) == 2, "two outbid messages")
+	for _, m := range notifier.inbox {
+		fmt.Println("  inbox " + m)
+	}
+
+	fmt.Println("== Deadline: a late bid fails even before the timer fires ==")
+	clock.Advance(61 * time.Minute)
+	_, err = house.UpdateBid("rae", "E1", 200) // the timer has not run yet
+	expectError(err, "E1 ended at 11:00")
+	e1 := must(house.Close("E1"))
+	check(e1.Winner.Buyer == "quinn" &amp;&amp; e1.Winner.Amount == 160, "E1 won by quinn at 160")
+	check(must(house.Close("E1")) == e1, "close is idempotent: same result object")
+	closedBefore := notifier.closedEvents.Load()
+	must(house.Close("E1"))
+	check(notifier.closedEvents.Load() == closedBefore, "second close does not notify again")
+
+	fmt.Println("== Errors ==")
+	_, err = house.CreateBid("mallory", "A1", 20)
+	expectError(err, "unknown buyer")
+	_, err = house.CreateBid("rae", "A1", 20)
+	expectError(err, "A1 is closed")
+	must(house.CreateAuction("A7", 10, 50, 1, "seller1", unique, 0))
+	_, err = house.UpdateBid("rae", "A7", 20)
+	expectError(err, "update before create")
+	must(house.CreateBid("rae", "A7", 20))
+	_, err = house.CreateBid("rae", "A7", 21)
+	expectError(err, "create twice")
+	_, err = house.Profit("seller2", "A7")
+	expectError(err, "seller2 does not own A7")
+	_, err = house.Profit("seller1", "A7")
+	expectError(err, "A7 still open")
+	house.Shutdown() // E1's one-hour timer is no longer needed
+
+	fmt.Println("== Timer closes the auction ==")
+	{
+		live := NewAuctionHouse(SystemClock{})
+		tl := &amp;timerListener{closed: make(chan bool, 1)}
+		live.AddListener(tl)
+		live.AddSeller("s")
+		live.AddBuyer("x")
+		live.AddBuyer("y")
+		must(live.CreateAuction("T1", 10, 100, 5, "s", unique, 150*time.Millisecond))
+		must(live.CreateBid("x", "T1", 30))
+		must(live.CreateBid("y", "T1", 40))
+		fired := false
+		select {
+		case &lt;-tl.closed:
+			fired = true
+		case &lt;-time.After(2 * time.Second):
+		}
+		check(fired, "timer closed T1")
+		check(must(live.Auction("T1")).Status() == Closed, "T1 status CLOSED")
+		check(must(live.Profit("s", "T1")) == "-13.00", "T1 profit 40 + 2*0.2*5 - (10+100)/2 = -13.00")
+		live.Shutdown()
+	}
+
+	fmt.Println("== Concurrency: 8 threads race on one English auction ==")
+	{
+		h := NewAuctionHouse(SystemClock{})
+		h.AddSeller("s")
+		race := must(h.CreateAuction("R1", 1, 1_000_000, 0, "s", EnglishAuctionRules{MinIncrement: 5}, 0))
+		var accepted atomic.Int64
+		var wg sync.WaitGroup
+		start := make(chan struct{}) // a start gun: closing it lets all goroutines begin together
+		for t := 0; t &lt; 8; t++ {
+			name := fmt.Sprintf("bot%d", t)
+			h.AddBuyer(name)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				&lt;-start
+				hasBid := false
+				for i := 0; i &lt; 500; i++ {
+					next := int64(1) // read the best bid, then try to beat it by 5
+					if best := race.Best(); best != nil {
+						next = best.Amount + 5
+					}
+					var err error
+					if hasBid {
+						_, err = h.UpdateBid(name, "R1", next)
+					} else {
+						_, err = h.CreateBid(name, "R1", next)
+					}
+					if err == nil {
+						hasBid = true
+						accepted.Add(1)
+					}
+					// an error means someone else bid first: our view was stale, so the bid is rejected
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		log := race.History()
+		increasing := true
+		for i := 1; i &lt; len(log); i++ {
+			if log[i].Amount &lt; log[i-1].Amount+5 {
+				increasing = false
+			}
+		}
+		rr := must(h.Close("R1"))
+		once := int64(len(log)) == accepted.Load()
+		lastWins := rr.Winner.Amount == log[len(log)-1].Amount
+		fmt.Printf("  every accepted bid is in the log once: %v\n", once)
+		fmt.Printf("  each bid beats the one before by at least 5: %v\n", increasing)
+		fmt.Printf("  the winner is the last accepted bid: %v\n", lastWins)
+		check(once &amp;&amp; increasing &amp;&amp; lastWins, "no lost update under the race")
+	}
+	fmt.Printf("checks passed: %d\n", passed)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Online auction in C++14: the same design as the Java and Go versions (rules = Strategy,
+// house = Mediator, listeners = Observer). Same steps, same output.
+// Files: model.h, rules.h, auction.h, house.h, and this main.cpp (demo driver + checks).
+// Windows (MinGW g++ 6.3): g++ -std=c++14 -Wall -Wextra main.cpp -o auction
+// Linux:                   g++ -std=c++14 -Wall -Wextra -pthread -DHAVE_STD_MUTEX main.cpp -o auction
+#include "house.h"
+
+int passed = 0;
+
+void check(bool ok, const char* what) {
+    if (!ok) { std::printf("FAILED: %s\n", what); std::exit(1); }
+    passed++;
+}
+
+template &lt;class F&gt; void expectError(F f, const char* what) {
+    try { f(); } catch (const AuctionError&amp; e) { std::printf("  rejected: %s\n", e.what()); passed++; return; }
+    std::printf("FAILED (no error): %s\n", what);
+    std::exit(1);
+}
+
+// A clock the test moves by hand, so deadlines are deterministic.
+struct ManualClock : Clock {
+    std::atomic&lt;long long&gt; now;
+    explicit ManualClock(long long start) : now(start) {}
+    void advanceMs(long long ms) { now += ms; }
+    long long nowMs() const override { return now; }
+};
+
+// Observer that prints results and keeps an inbox of "you were outbid" messages.
+struct Notifier : AuctionListener {
+    Mutex mu;
+    std::vector&lt;std::string&gt; inbox;
+    std::atomic&lt;int&gt; closedEvents{0};
+    void onOutbid(const std::string&amp; a, const std::string&amp; buyer, long long newHighest) override {
+        LockGuard g(mu);
+        inbox.push_back(buyer + ": outbid on " + a + " (now " + std::to_string(newHighest) + ")");
+    }
+    void onClosed(const AuctionResult&amp; r) override {
+        ++closedEvents;
+        std::printf("  [notify] %s\n", r.str().c_str());
+    }
+};
+
+// Tells main when the timer has closed an auction.
+struct TimerListener : AuctionListener {
+    std::atomic&lt;bool&gt; closed{false};
+    void onClosed(const AuctionResult&amp; r) override {
+        std::printf("  [timer] %s\n", r.str().c_str());
+        closed = true;
+    }
+};
+
+// Starts all jobs at the same moment (real threads), or one after another (no threads).
+void runTogether(const std::vector&lt;std::function&lt;void()&gt;&gt;&amp; jobs) {
+#ifdef HAVE_STD_MUTEX
+    std::atomic&lt;bool&gt; go{false};                       // a start gun
+    std::vector&lt;std::thread&gt; ts;
+    for (const auto&amp; job : jobs) ts.emplace_back([&amp;go, job] { while (!go) {} job(); });
+    go = true;
+    for (auto&amp; t : ts) t.join();
+#else
+    for (const auto&amp; job : jobs) job();
+#endif
+}
+
+int main() {
+    const long long MIN = 60 * 1000;                   // one minute in milliseconds
+    ManualClock clock(0);
+    AuctionHouse house(clock);
+    Notifier notifier;
+    house.addListener(&amp;notifier);
+    auto unique = std::make_shared&lt;const HighestUniqueBidRules&gt;();
+
+    std::puts("== Test case 1 (Flipkart statement) ==");
+    for (const char* b : {"buyer1", "buyer2", "buyer3"}) house.addBuyer(b);
+    house.addSeller("seller1");
+    house.createAuction("A1", 10, 50, 1, "seller1", unique, -1);
+    house.createBid("buyer1", "A1", 17);
+    house.createBid("buyer2", "A1", 15);
+    house.updateBid("buyer2", "A1", 19);
+    house.createBid("buyer3", "A1", 19);
+    ResultPtr r1 = house.close("A1");
+    check(r1-&gt;winner-&gt;buyer == "buyer1", "A1 winner is buyer1 (19 is not unique)");
+    check(house.profit("seller1", "A1") == "-12.40", "A1 profit 17 + 3*0.2*1 - 30 = -12.40");
+    std::printf("  profit(seller1, A1) = %s\n", house.profit("seller1", "A1").c_str());
+
+    std::puts("== Test case 2 ==");
+    house.addSeller("seller2");
+    house.createAuction("A2", 5, 20, 2, "seller2", unique, -1);
+    expectError([&amp;] { house.createBid("buyer3", "A2", 25); }, "25 is above the highest limit 20");
+    house.createBid("buyer2", "A2", 5);
+    house.withdrawBid("buyer2", "A2");
+    ResultPtr r2 = house.close("A2");
+    check(!r2-&gt;winner, "A2 has no winner");
+    check(house.profit("seller2", "A2") == "0.40", "A2 profit only from participation: 1*0.2*2");
+    std::printf("  profit(seller2, A2) = %s\n", house.profit("seller2", "A2").c_str());
+
+    std::puts("== Bonus: preferred buyer breaks a tie ==");
+    house.addBuyer("pat"); house.addBuyer("quinn"); house.addBuyer("rae");
+    for (int i = 3; i &lt;= 5; i++) {                     // pat takes part in 3 auctions
+        std::string id = "A" + std::to_string(i);
+        house.createAuction(id, 10, 100, 1, "seller1", unique, -1);
+        house.createBid("pat", id, 10 + i);
+        house.close(id);
+    }
+    check(house.buyer("pat").isPreferred(), "pat has 3 past auctions -&gt; preferred");
+    house.createAuction("A6", 10, 100, 1, "seller1", unique, -1);
+    house.createBid("pat", "A6", 40);
+    house.createBid("quinn", "A6", 40);
+    house.createBid("rae", "A6", 30);
+    check(house.close("A6")-&gt;winner-&gt;buyer == "pat", "tie at 40 goes to the only preferred buyer");
+
+    std::puts("== English auction: outbid notifications, binding bids ==");
+    house.createAuction("E1", 100, 200, 0, "seller2", std::make_shared&lt;const EnglishAuctionRules&gt;(10), 60 * MIN);
+    house.createBid("quinn", "E1", 100);
+    house.createBid("rae", "E1", 150);
+    expectError([&amp;] { house.updateBid("quinn", "E1", 155); }, "must beat 150 by the increment 10");
+    house.updateBid("quinn", "E1", 160);
+    expectError([&amp;] { house.withdrawBid("quinn", "E1"); }, "English bids are binding");
+    check(notifier.inbox.size() == 2, "two outbid messages");
+    for (const std::string&amp; m : notifier.inbox) std::printf("  inbox %s\n", m.c_str());
+
+    std::puts("== Deadline: a late bid fails even before the timer fires ==");
+    clock.advanceMs(61 * MIN);
+    expectError([&amp;] { house.updateBid("rae", "E1", 200); }, "E1 ended at 11:00");   // the timer has not run yet
+    ResultPtr e1 = house.close("E1");
+    check(e1-&gt;winner-&gt;buyer == "quinn" &amp;&amp; e1-&gt;winner-&gt;amount == 160, "E1 won by quinn at 160");
+    check(house.close("E1") == e1, "close is idempotent: same result object");
+    int closedBefore = notifier.closedEvents;
+    house.close("E1");
+    check(notifier.closedEvents == closedBefore, "second close does not notify again");
+
+    std::puts("== Errors ==");
+    expectError([&amp;] { house.createBid("mallory", "A1", 20); }, "unknown buyer");
+    expectError([&amp;] { house.createBid("rae", "A1", 20); }, "A1 is closed");
+    house.createAuction("A7", 10, 50, 1, "seller1", unique, -1);
+    expectError([&amp;] { house.updateBid("rae", "A7", 20); }, "update before create");
+    house.createBid("rae", "A7", 20);
+    expectError([&amp;] { house.createBid("rae", "A7", 21); }, "create twice");
+    expectError([&amp;] { house.profit("seller2", "A7"); }, "seller2 does not own A7");
+    expectError([&amp;] { house.profit("seller1", "A7"); }, "A7 still open");
+    house.shutdown();                                  // E1's one-hour timer is no longer needed
+
+    std::puts("== Timer closes the auction ==");
+    {
+        SystemClock realClock;
+        AuctionHouse live(realClock);
+        TimerListener tl;
+        live.addListener(&amp;tl);
+        live.addSeller("s"); live.addBuyer("x"); live.addBuyer("y");
+        live.createAuction("T1", 10, 100, 5, "s", unique, 150);
+        live.createBid("x", "T1", 30);
+        live.createBid("y", "T1", 40);
+        check(live.timer().waitUntil([&amp;] { return tl.closed.load(); }, 2000), "timer closed T1");
+        check(live.auction("T1").status() == AuctionStatus::CLOSED, "T1 status CLOSED");
+        check(live.profit("s", "T1") == "-13.00", "T1 profit 40 + 2*0.2*5 - (10+100)/2 = -13.00");
+    }
+
+    std::puts("== Concurrency: 8 threads race on one English auction ==");
+    {
+        SystemClock realClock;
+        AuctionHouse h(realClock);
+        h.addSeller("s");
+        Auction&amp; race = h.createAuction("R1", 1, 1000000, 0, "s", std::make_shared&lt;const EnglishAuctionRules&gt;(5), -1);
+        std::atomic&lt;int&gt; accepted{0};
+        std::vector&lt;std::function&lt;void()&gt;&gt; bots;
+        for (int t = 0; t &lt; 8; t++) {
+            std::string name = "bot" + std::to_string(t);
+            h.addBuyer(name);
+            bots.push_back([&amp;h, &amp;race, &amp;accepted, name] {
+                bool hasBid = false;
+                for (int i = 0; i &lt; 500; i++) {
+                    long long next = 1;                // read the best bid, then try to beat it by 5
+                    BidPtr best = race.best();
+                    if (best) next = best-&gt;amount + 5;
+                    try {
+                        if (hasBid) h.updateBid(name, "R1", next);
+                        else h.createBid(name, "R1", next);
+                        hasBid = true;
+                        ++accepted;
+                    } catch (const AuctionError&amp;) {
+                        // someone else bid first: our view was stale, so the bid is rejected
+                    }
+                }
+            });
+        }
+        runTogether(bots);
+        std::vector&lt;BidPtr&gt; log = race.history();
+        bool increasing = true;
+        for (size_t i = 1; i &lt; log.size(); i++)
+            if (log[i]-&gt;amount &lt; log[i - 1]-&gt;amount + 5) increasing = false;
+        ResultPtr rr = h.close("R1");
+        bool once = (int)log.size() == accepted.load();
+        bool lastWins = rr-&gt;winner-&gt;amount == log.back()-&gt;amount;
+        std::printf("  every accepted bid is in the log once: %s\n", once ? "true" : "false");
+        std::printf("  each bid beats the one before by at least 5: %s\n", increasing ? "true" : "false");
+        std::printf("  the winner is the last accepted bid: %s\n", lastWins ? "true" : "false");
+        check(once &amp;&amp; increasing &amp;&amp; lastWins, "no lost update under the race");
+    }
+    std::printf("checks passed: %d\n", passed);
+    return 0;
+}</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li><b>Test case 1 and 2</b> replay the Flipkart samples line by line and check the winners and the profits (-12.40 and 0.40).</li>
+    <li><b>Bonus</b>: pat takes part in three auctions, becomes preferred, and then wins a tie at 40 against quinn.</li>
+    <li><b>English auction</b>: a bid below "best + 10" is rejected, open bids cannot be withdrawn, and two "you were outbid" messages reach the listener.</li>
+    <li><b>Deadline</b>: the test clock is moved 61 minutes forward. A bid is rejected even though the one-hour timer has not run, and closing twice gives the same result with one message.</li>
+    <li><b>Timer</b>: a second house with a real clock closes T1 by itself after 150 milliseconds.</li>
+    <li><b>Race</b>: 8 bots each try 500 times to beat the current best by 5. Many tries are rejected because someone else bid first. The program checks that no accepted bid is lost and that every bid in the log beats the one before it.</li>
+  </ul>
+  <h3>How to build and run</h3>
+  <p>C++ note: this machine has g++ 6.3 (MinGW, for Windows), which has no <code>std::mutex</code> or <code>std::thread</code>. So by default the file uses a do-nothing lock, the timer runs inside <code>waitUntil()</code>, and the 8 bots run one after another. On Linux, add <code>-pthread -DHAVE_STD_MUTEX</code>: the same auction code then uses a real <code>std::mutex</code>, a real timer thread and 8 real threads. Both builds were run. The Linux one (g++ 13.3) was also run under ThreadSanitizer, a tool that reports unsafe sharing between threads; it found none. Both print the same lines as Java and Go.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre class="terminal"><code>$ javac -d out *.java &amp;&amp; java -cp out Main
+== Test case 1 (Flipkart statement) ==
+  [notify] A1: winner buyer1 at 17, seller profit -12.40
+  profit(seller1, A1) = -12.40
+== Test case 2 ==
+  rejected: bid 25 outside limits [5, 20]
+  [notify] A2: no winner, seller profit 0.40
+  profit(seller2, A2) = 0.40
+== Bonus: preferred buyer breaks a tie ==
+  [notify] A3: winner pat at 13, seller profit -41.80
+  [notify] A4: winner pat at 14, seller profit -40.80
+  [notify] A5: winner pat at 15, seller profit -39.80
+  [notify] A6: winner pat at 40, seller profit -14.40
+== English auction: outbid notifications, binding bids ==
+  rejected: bid 155 must be at least 160
+  rejected: english+10 bids cannot be withdrawn
+  inbox quinn: outbid on E1 (now 150)
+  inbox rae: outbid on E1 (now 160)
+== Deadline: a late bid fails even before the timer fires ==
+  rejected: auction E1 has ended
+  [notify] E1: winner quinn at 160, seller profit 10.00
+== Errors ==
+  rejected: unknown buyer mallory
+  rejected: auction A1 is closed
+  rejected: rae has no bid on A7 to update
+  rejected: rae already bid on A7; use update
+  rejected: seller2 does not own A7
+  rejected: A7 is still open
+== Timer closes the auction ==
+  [timer] T1: winner y at 40, seller profit -13.00
+== Concurrency: 8 threads race on one English auction ==
+  every accepted bid is in the log once: true
+  each bid beats the one before by at least 5: true
+  the winner is the last accepted bid: true
+checks passed: 24</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre class="terminal"><code>$ go run .
+== Test case 1 (Flipkart statement) ==
+  [notify] A1: winner buyer1 at 17, seller profit -12.40
+  profit(seller1, A1) = -12.40
+== Test case 2 ==
+  rejected: bid 25 outside limits [5, 20]
+  [notify] A2: no winner, seller profit 0.40
+  profit(seller2, A2) = 0.40
+== Bonus: preferred buyer breaks a tie ==
+  [notify] A3: winner pat at 13, seller profit -41.80
+  [notify] A4: winner pat at 14, seller profit -40.80
+  [notify] A5: winner pat at 15, seller profit -39.80
+  [notify] A6: winner pat at 40, seller profit -14.40
+== English auction: outbid notifications, binding bids ==
+  rejected: bid 155 must be at least 160
+  rejected: english+10 bids cannot be withdrawn
+  inbox quinn: outbid on E1 (now 150)
+  inbox rae: outbid on E1 (now 160)
+== Deadline: a late bid fails even before the timer fires ==
+  rejected: auction E1 has ended
+  [notify] E1: winner quinn at 160, seller profit 10.00
+== Errors ==
+  rejected: unknown buyer mallory
+  rejected: auction A1 is closed
+  rejected: rae has no bid on A7 to update
+  rejected: rae already bid on A7; use update
+  rejected: seller2 does not own A7
+  rejected: A7 is still open
+== Timer closes the auction ==
+  [timer] T1: winner y at 40, seller profit -13.00
+== Concurrency: 8 threads race on one English auction ==
+  every accepted bid is in the log once: true
+  each bid beats the one before by at least 5: true
+  the winner is the last accepted bid: true
+checks passed: 24</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre class="terminal"><code>$ g++ -std=c++14 -Wall -Wextra main.cpp -o auction &amp;&amp; ./auction      # Windows, MinGW g++ 6.3 (no threads)
+$ g++ -std=c++14 -Wall -Wextra -pthread -DHAVE_STD_MUTEX main.cpp -o auction &amp;&amp; ./auction   # Linux, real threads
+(both print the same lines)
+== Test case 1 (Flipkart statement) ==
+  [notify] A1: winner buyer1 at 17, seller profit -12.40
+  profit(seller1, A1) = -12.40
+== Test case 2 ==
+  rejected: bid 25 outside limits [5, 20]
+  [notify] A2: no winner, seller profit 0.40
+  profit(seller2, A2) = 0.40
+== Bonus: preferred buyer breaks a tie ==
+  [notify] A3: winner pat at 13, seller profit -41.80
+  [notify] A4: winner pat at 14, seller profit -40.80
+  [notify] A5: winner pat at 15, seller profit -39.80
+  [notify] A6: winner pat at 40, seller profit -14.40
+== English auction: outbid notifications, binding bids ==
+  rejected: bid 155 must be at least 160
+  rejected: english+10 bids cannot be withdrawn
+  inbox quinn: outbid on E1 (now 150)
+  inbox rae: outbid on E1 (now 160)
+== Deadline: a late bid fails even before the timer fires ==
+  rejected: auction E1 has ended
+  [notify] E1: winner quinn at 160, seller profit 10.00
+== Errors ==
+  rejected: unknown buyer mallory
+  rejected: auction A1 is closed
+  rejected: rae has no bid on A7 to update
+  rejected: rae already bid on A7; use update
+  rejected: seller2 does not own A7
+  rejected: A7 is still open
+== Timer closes the auction ==
+  [timer] T1: winner y at 40, seller profit -13.00
+== Concurrency: 8 threads race on one English auction ==
+  every accepted bid is in the log once: true
+  each bid beats the one before by at least 5: true
+  the winner is the last accepted bid: true
+checks passed: 24</code></pre>
+    </div>
+  </div>
+  <div class="callout note"><p>Check the numbers. Sample 1: 17 + 3 x 0.2 x 1 - (10 + 50) / 2 = 17 + 0.6 - 30 = -12.40. Sample 2: no winner, 1 bidder who paid 2, so 1 x 0.2 x 2 = 0.40. T1: 40 + 2 x 0.2 x 5 - (10 + 100) / 2 = 40 + 2 - 55 = -13.00. E1 has no participation cost: 160 - (100 + 200) / 2 = 10.00.</p></div>
+  <p>In the C++ version a <code>Bid</code> is shared through <code>std::shared_ptr&lt;const Bid&gt;</code> (a pointer that counts its owners). The history, the live map and a listener can all hold the same bid, and it is freed when the last owner lets go. Because it is <code>const</code> (cannot be changed), sharing it between threads needs no lock.</p>

@@ -1,0 +1,1106 @@
+
+  <h2>The code, run</h2>
+  <p>One program per language runs all three drills and checks the invariants at the end:</p>
+  <ul>
+    <li>The one-lock and sharded LRUs stay consistent and never grow past capacity 100.</li>
+    <li>The read-lock LRU breaks its list.</li>
+    <li>800 requests at once get exactly 10 tokens, then exactly 5 after one second of fake time.</li>
+    <li>Plain <code>count++</code> loses updates, while the lock, atomic and striped counters are exact.</li>
+    <li>The 60-second window forgets old hits.</li>
+  </ul>
+  <p>Only the timing line changes between runs and languages. Files: <code>lld-code/lld-conc-drills/</code> (<code>java/</code>, <code>go/</code>, <code>cpp/</code>). C++ is built with <code>g++ -std=c++14 -pthread</code>.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+import java.util.concurrent.locks.*;
+import java.util.function.LongSupplier;
+
+// Drill 1: thread-safe LRU cache (one lock, shards, and the broken read-lock version)
+// Drill 2: per-user token-bucket rate limiter
+// Drill 3: counters (lost updates, lock, atomic, LongAdder) and a sliding-window hit counter
+public class ConcurrencyDrills {
+
+    static int plain = 0;                  // shared and NOT protected (on purpose)
+    static long locked = 0;
+
+    public static void main(String[] args) throws Exception {
+        System.out.println("Drill 1: LRU, 8 threads x 200000 ops, 300 keys");
+        LockedLru one = new LockedLru(100);
+        long msOne = hammer(one);
+        System.out.println("  one lock, capacity 100  : size=" + one.size() + " consistent=" + one.consistent());
+        ShardedLru sharded = new ShardedLru(100, 8);
+        long msShards = hammer(sharded);
+        System.out.println("  8 shards, capacity 100  : size=" + sharded.size() + " consistent=" + sharded.consistent());
+        ReadLockLru broken = new ReadLockLru(300);  // room for all keys, so nothing is ever evicted
+        hammer(broken);
+        System.out.println("  read lock on get, cap 300: "
+                + (broken.consistent() ? "no damage this run (still a bug)" : "CORRUPTED, consistent=false"));
+        System.out.println("  time: one lock " + msOne + " ms, 8 shards " + msShards + " ms (changes every run)");
+
+        System.out.println("Drill 2: token bucket, capacity 10, 5 tokens per second, fake clock");
+        long[] nanos = {0};
+        RateLimiter limiter = new RateLimiter(10, 5, () -&gt; nanos[0]);
+        AtomicInteger allowed = new AtomicInteger();
+        runThreads(8, () -&gt; { for (int i = 0; i &lt; 100; i++) if (limiter.allow("user42")) allowed.incrementAndGet(); });
+        System.out.println("  t=0s: 800 tries at once -&gt; allowed " + allowed.get() + " (expected 10)");
+        nanos[0] = 1_000_000_000L;         // move the fake clock 1 second forward
+        allowed.set(0);
+        runThreads(8, () -&gt; { for (int i = 0; i &lt; 100; i++) if (limiter.allow("user42")) allowed.incrementAndGet(); });
+        System.out.println("  t=1s: 800 tries at once -&gt; allowed " + allowed.get() + " (expected 5)");
+        System.out.println("  t=1s: user7 has its own bucket -&gt; " + limiter.allow("user7"));
+
+        System.out.println("Drill 3: counters, 8 threads x 200000 increments (expected 1600000)");
+        Object lock = new Object();
+        AtomicLong atomic = new AtomicLong();
+        LongAdder adder = new LongAdder();
+        runThreads(8, () -&gt; {
+            for (int i = 0; i &lt; 200_000; i++) {
+                plain++;                                   // read, add, write: three steps, NOT safe
+                synchronized (lock) { locked++; }          // one thread at a time
+                atomic.incrementAndGet();                  // one hardware step (CAS)
+                adder.increment();                         // each thread adds to its own cell
+            }
+        });
+        System.out.println("  plain count++ : " + (plain &lt; 1_600_000 ? "LOST updates (less than 1600000)" : "1600000 this run (still a bug)"));
+        System.out.println("  lock          : " + locked);
+        System.out.println("  atomic        : " + atomic.get());
+        System.out.println("  striped       : " + adder.sum());
+
+        long[] sec = {100};
+        SlidingWindowCounter w = new SlidingWindowCounter(60, () -&gt; sec[0]);
+        runThreads(4, () -&gt; { for (int i = 0; i &lt; 250; i++) w.hit(); });  // 1000 hits at t=100
+        sec[0] = 130;
+        runThreads(4, () -&gt; { for (int i = 0; i &lt; 100; i++) w.hit(); });  // 400 hits at t=130
+        System.out.println("  60s window at t=130: " + w.total() + " (1000 + 400)");
+        sec[0] = 165;
+        System.out.println("  60s window at t=165: " + w.total() + " (the t=100 hits are too old)");
+        sec[0] = 200;
+        System.out.println("  60s window at t=200: " + w.total());
+    }
+
+    interface Cache {
+        int get(int key);            // -1 when the key is missing
+        void put(int key, int value);
+        int size();
+    }
+
+    // Plain LRU: a HashMap finds a node fast, a doubly linked list keeps the order
+    // (most recent at the front). NOT thread-safe on its own.
+    static final class Lru implements Cache {
+        static final class Node {
+            int key, value;
+            Node prev, next;
+            Node(int key, int value) { this.key = key; this.value = value; }
+        }
+        private final int capacity;
+        private final Map&lt;Integer, Node&gt; map = new HashMap&lt;&gt;();
+        private final Node head = new Node(0, 0), tail = new Node(0, 0); // fake end nodes
+
+        Lru(int capacity) { this.capacity = capacity; head.next = tail; tail.prev = head; }
+
+        private void unlink(Node n) { n.prev.next = n.next; n.next.prev = n.prev; }
+        private void addFront(Node n) { n.next = head.next; n.prev = head; head.next.prev = n; head.next = n; }
+
+        public int get(int key) {          // looks like a read, but it MOVES the node
+            Node n = map.get(key);
+            if (n == null) return -1;
+            unlink(n);
+            addFront(n);
+            return n.value;
+        }
+
+        public void put(int key, int value) {
+            Node n = map.get(key);
+            if (n != null) { n.value = value; unlink(n); addFront(n); return; }
+            if (map.size() == capacity) {  // full: drop the least recently used (last) node
+                Node last = tail.prev;
+                unlink(last);
+                map.remove(last.key);
+            }
+            n = new Node(key, value);
+            map.put(key, n);
+            addFront(n);
+        }
+
+        public int size() { return map.size(); }
+
+        int listLength() {                 // walks the list; stops early if the list is broken
+            int count = 0;
+            for (Node n = head.next; n != tail &amp;&amp; count &lt;= capacity + 5; n = n.next) count++;
+            return count;
+        }
+    }
+
+    // One lock around every method. Correct and simple: say this first.
+    static final class LockedLru implements Cache {
+        private final Lru lru;
+        private final ReentrantLock lock = new ReentrantLock();
+
+        LockedLru(int capacity) { lru = new Lru(capacity); }
+
+        public int get(int key) {
+            lock.lock();
+            try { return lru.get(key); } finally { lock.unlock(); }
+        }
+        public void put(int key, int value) {
+            lock.lock();
+            try { lru.put(key, value); } finally { lock.unlock(); }
+        }
+        public int size() {
+            lock.lock();
+            try { return lru.size(); } finally { lock.unlock(); }
+        }
+        boolean consistent() {             // map size must equal list length
+            lock.lock();
+            try { return lru.size() == lru.listLength(); } finally { lock.unlock(); }
+        }
+    }
+
+    // BROKEN: get() takes only the shared read lock, so many threads move nodes at once.
+    static final class ReadLockLru implements Cache {
+        private final Lru lru;
+        private final ReentrantReadWriteLock rw = new ReentrantReadWriteLock();
+
+        ReadLockLru(int capacity) { lru = new Lru(capacity); }
+
+        public int get(int key) {
+            rw.readLock().lock();          // many readers at the same time...
+            try { return lru.get(key); } finally { rw.readLock().unlock(); }
+        }
+        public void put(int key, int value) {
+            rw.writeLock().lock();
+            try { lru.put(key, value); } finally { rw.writeLock().unlock(); }
+        }
+        public int size() {
+            rw.readLock().lock();
+            try { return lru.size(); } finally { rw.readLock().unlock(); }
+        }
+        boolean consistent() {
+            rw.writeLock().lock();
+            try { return lru.size() == lru.listLength(); } finally { rw.writeLock().unlock(); }
+        }
+    }
+
+    // N separate locked caches. A key always goes to the same shard.
+    // Up to N threads work at once, but each shard evicts on its own (LRU per shard).
+    static final class ShardedLru implements Cache {
+        private final LockedLru[] shards;
+
+        ShardedLru(int capacity, int n) {  // the first capacity % n shards get one extra slot
+            shards = new LockedLru[n];
+            for (int i = 0; i &lt; n; i++) shards[i] = new LockedLru(capacity / n + (i &lt; capacity % n ? 1 : 0));
+        }
+        private LockedLru shard(int key) { return shards[Math.floorMod(key, shards.length)]; }
+
+        public int get(int key) { return shard(key).get(key); }
+        public void put(int key, int value) { shard(key).put(key, value); }
+        public int size() {
+            int total = 0;
+            for (LockedLru s : shards) total += s.size();
+            return total;
+        }
+        boolean consistent() {
+            for (LockedLru s : shards) if (!s.consistent()) return false;
+            return true;
+        }
+    }
+
+    // 8 threads, 200,000 random operations each, 80% get and 20% put, on keys 0..299
+    static long hammer(Cache c) throws InterruptedException {
+        Thread[] ts = new Thread[8];
+        long start = System.nanoTime();
+        for (int t = 0; t &lt; ts.length; t++) {
+            final int seed = t;
+            ts[t] = new Thread(() -&gt; {
+                Random r = new Random(seed);
+                for (int i = 0; i &lt; 200_000; i++) {
+                    int key = r.nextInt(300);
+                    if (r.nextInt(10) &lt; 8) c.get(key); else c.put(key, i);
+                }
+            });
+            ts[t].start();
+        }
+        for (Thread t : ts) t.join();
+        return (System.nanoTime() - start) / 1_000_000;
+    }
+
+    // A token bucket for one user. Refill, check and take happen as ONE locked step.
+    static final class TokenBucket {
+        private final double capacity, tokensPerNano;
+        private final LongSupplier clock;  // returns "now" in nanoseconds (fake in tests)
+        private double tokens;
+        private long last;
+
+        TokenBucket(double capacity, double perSecond, LongSupplier clock) {
+            this.capacity = capacity;
+            this.tokensPerNano = perSecond / 1e9;
+            this.clock = clock;
+            this.tokens = capacity;        // start full
+            this.last = clock.getAsLong();
+        }
+
+        synchronized boolean tryAcquire() {
+            long now = clock.getAsLong();
+            tokens = Math.min(capacity, tokens + (now - last) * tokensPerNano); // refill from time passed
+            last = now;
+            if (tokens &gt;= 1) { tokens -= 1; return true; }
+            return false;
+        }
+    }
+
+    // One bucket per user. computeIfAbsent creates exactly one bucket per key, even in a race.
+    static final class RateLimiter {
+        private final ConcurrentHashMap&lt;String, TokenBucket&gt; buckets = new ConcurrentHashMap&lt;&gt;();
+        private final double capacity, perSecond;
+        private final LongSupplier clock;
+
+        RateLimiter(double capacity, double perSecond, LongSupplier clock) {
+            this.capacity = capacity; this.perSecond = perSecond; this.clock = clock;
+        }
+
+        boolean allow(String user) {
+            return buckets.computeIfAbsent(user, u -&gt; new TokenBucket(capacity, perSecond, clock)).tryAcquire();
+        }
+    }
+
+    // Hits in the last W seconds. One slot per second: slot = second % W.
+    static final class SlidingWindowCounter {
+        private final long[] second, count;
+        private final LongSupplier secondsClock;
+
+        SlidingWindowCounter(int w, LongSupplier secondsClock) {
+            second = new long[w];
+            count = new long[w];
+            Arrays.fill(second, -1);       // -1 = never used
+            this.secondsClock = secondsClock;
+        }
+
+        synchronized void hit() {
+            long now = secondsClock.getAsLong();
+            int i = (int) (now % second.length);
+            if (second[i] != now) { second[i] = now; count[i] = 0; } // old slot: reuse it
+            count[i]++;
+        }
+
+        synchronized long total() {
+            long now = secondsClock.getAsLong(), sum = 0;
+            for (int i = 0; i &lt; second.length; i++)
+                if (now - second[i] &lt; second.length) sum += count[i];  // only fresh slots
+            return sum;
+        }
+    }
+
+    // starts n threads running the same job and waits for all of them
+    static void runThreads(int n, Runnable job) throws InterruptedException {
+        Thread[] ts = new Thread[n];
+        for (int i = 0; i &lt; n; i++) { ts[i] = new Thread(job); ts[i].start(); }
+        for (Thread t : ts) t.join();
+    }
+
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// Drill 1: thread-safe LRU cache (one lock, shards, and the broken read-lock version)
+// Drill 2: per-user token-bucket rate limiter
+// Drill 3: counters (lost updates, lock, atomic, striped) and a sliding-window hit counter
+package main
+
+import (
+	"fmt"
+	"math/rand"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type Cache interface {
+	Get(key int) int // -1 when the key is missing
+	Put(key, value int)
+	Size() int
+}
+
+
+// Plain LRU: a map finds a node fast, a doubly linked list keeps the order
+// (most recent at the front). NOT safe for goroutines on its own.
+type node struct {
+	key, value int
+	prev, next *node
+}
+
+type Lru struct {
+	capacity   int
+	items      map[int]*node
+	head, tail *node // fake end nodes
+}
+
+func NewLru(capacity int) *Lru {
+	l := &amp;Lru{capacity: capacity, items: map[int]*node{}, head: &amp;node{}, tail: &amp;node{}}
+	l.head.next = l.tail
+	l.tail.prev = l.head
+	return l
+}
+
+func (l *Lru) unlink(n *node) { n.prev.next = n.next; n.next.prev = n.prev }
+func (l *Lru) addFront(n *node) {
+	n.next = l.head.next
+	n.prev = l.head
+	l.head.next.prev = n
+	l.head.next = n
+}
+
+func (l *Lru) Get(key int) int { // looks like a read, but it MOVES the node
+	n, ok := l.items[key]
+	if !ok {
+		return -1
+	}
+	l.unlink(n)
+	l.addFront(n)
+	return n.value
+}
+
+func (l *Lru) Put(key, value int) {
+	if n, ok := l.items[key]; ok {
+		n.value = value
+		l.unlink(n)
+		l.addFront(n)
+		return
+	}
+	if len(l.items) == l.capacity { // full: drop the least recently used (last) node
+		last := l.tail.prev
+		l.unlink(last)
+		delete(l.items, last.key)
+	}
+	n := &amp;node{key: key, value: value}
+	l.items[key] = n
+	l.addFront(n)
+}
+
+func (l *Lru) Size() int { return len(l.items) }
+
+func (l *Lru) listLength() int { // walks the list; stops early if the list is broken
+	count := 0
+	for n := l.head.next; n != l.tail &amp;&amp; count &lt;= l.capacity+5; n = n.next {
+		count++
+	}
+	return count
+}
+
+
+// One lock around every method. Correct and simple: say this first.
+type LockedLru struct {
+	mu  sync.Mutex
+	lru *Lru
+}
+
+func NewLockedLru(capacity int) *LockedLru { return &amp;LockedLru{lru: NewLru(capacity)} }
+
+func (c *LockedLru) Get(key int) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lru.Get(key)
+}
+
+func (c *LockedLru) Put(key, value int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lru.Put(key, value)
+}
+
+func (c *LockedLru) Size() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lru.Size()
+}
+
+func (c *LockedLru) Consistent() bool { // map size must equal list length
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lru.Size() == c.lru.listLength()
+}
+
+
+// BROKEN: Get takes only the shared read lock, so many goroutines move nodes at once.
+type ReadLockLru struct {
+	rw  sync.RWMutex
+	lru *Lru
+}
+
+func NewReadLockLru(capacity int) *ReadLockLru { return &amp;ReadLockLru{lru: NewLru(capacity)} }
+
+func (c *ReadLockLru) Get(key int) int {
+	c.rw.RLock() // many readers at the same time...
+	defer c.rw.RUnlock()
+	return c.lru.Get(key)
+}
+
+func (c *ReadLockLru) Put(key, value int) {
+	c.rw.Lock()
+	defer c.rw.Unlock()
+	c.lru.Put(key, value)
+}
+
+func (c *ReadLockLru) Size() int {
+	c.rw.RLock()
+	defer c.rw.RUnlock()
+	return c.lru.Size()
+}
+
+func (c *ReadLockLru) Consistent() bool {
+	c.rw.Lock()
+	defer c.rw.Unlock()
+	return c.lru.Size() == c.lru.listLength()
+}
+
+
+// N separate locked caches. A key always goes to the same shard.
+// Up to N goroutines work at once, but each shard evicts on its own (LRU per shard).
+type ShardedLru struct {
+	shards []*LockedLru
+}
+
+func NewShardedLru(capacity, n int) *ShardedLru { // the first capacity % n shards get one extra slot
+	s := &amp;ShardedLru{}
+	for i := 0; i &lt; n; i++ {
+		extra := 0
+		if i &lt; capacity%n {
+			extra = 1
+		}
+		s.shards = append(s.shards, NewLockedLru(capacity/n+extra))
+	}
+	return s
+}
+
+func (s *ShardedLru) shard(key int) *LockedLru {
+	i := key % len(s.shards)
+	if i &lt; 0 {
+		i += len(s.shards)
+	}
+	return s.shards[i]
+}
+
+func (s *ShardedLru) Get(key int) int    { return s.shard(key).Get(key) }
+func (s *ShardedLru) Put(key, value int) { s.shard(key).Put(key, value) }
+
+func (s *ShardedLru) Size() int {
+	total := 0
+	for _, sh := range s.shards {
+		total += sh.Size()
+	}
+	return total
+}
+
+func (s *ShardedLru) Consistent() bool {
+	for _, sh := range s.shards {
+		if !sh.Consistent() {
+			return false
+		}
+	}
+	return true
+}
+
+
+// 8 goroutines, 200,000 random operations each, 80% get and 20% put, on keys 0..299
+func hammer(c Cache) int64 {
+	start := time.Now()
+	var wg sync.WaitGroup
+	for t := 0; t &lt; 8; t++ {
+		wg.Add(1)
+		go func(seed int64) {
+			defer wg.Done()
+			r := rand.New(rand.NewSource(seed))
+			for i := 0; i &lt; 200000; i++ {
+				key := r.Intn(300)
+				if r.Intn(10) &lt; 8 {
+					c.Get(key)
+				} else {
+					c.Put(key, i)
+				}
+			}
+		}(int64(t))
+	}
+	wg.Wait()
+	return time.Since(start).Milliseconds()
+}
+
+// A token bucket for one user. Refill, check and take happen as ONE locked step.
+type TokenBucket struct {
+	mu            sync.Mutex
+	capacity      float64
+	tokensPerNano float64
+	clock         func() int64 // returns "now" in nanoseconds (fake in tests)
+	tokens        float64
+	last          int64
+}
+
+func NewTokenBucket(capacity, perSecond float64, clock func() int64) *TokenBucket {
+	return &amp;TokenBucket{capacity: capacity, tokensPerNano: perSecond / 1e9, clock: clock,
+		tokens: capacity, last: clock()} // start full
+}
+
+func (b *TokenBucket) TryAcquire() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.clock()
+	b.tokens = min(b.capacity, b.tokens+float64(now-b.last)*b.tokensPerNano) // refill from time passed
+	b.last = now
+	if b.tokens &gt;= 1 {
+		b.tokens--
+		return true
+	}
+	return false
+}
+
+
+// One bucket per user. The map lock makes "find or create" one step, so each user gets exactly one bucket.
+type RateLimiter struct {
+	mu        sync.Mutex
+	buckets   map[string]*TokenBucket
+	capacity  float64
+	perSecond float64
+	clock     func() int64
+}
+
+func NewRateLimiter(capacity, perSecond float64, clock func() int64) *RateLimiter {
+	return &amp;RateLimiter{buckets: map[string]*TokenBucket{}, capacity: capacity, perSecond: perSecond, clock: clock}
+}
+
+func (r *RateLimiter) Allow(user string) bool {
+	r.mu.Lock()
+	b, ok := r.buckets[user]
+	if !ok {
+		b = NewTokenBucket(r.capacity, r.perSecond, r.clock)
+		r.buckets[user] = b
+	}
+	r.mu.Unlock() // let other users go; this user waits only on its own bucket
+	return b.TryAcquire()
+}
+
+
+// Hits in the last W seconds. One slot per second: slot = second % W.
+type SlidingWindowCounter struct {
+	mu           sync.Mutex
+	second       []int64
+	count        []int64
+	secondsClock func() int64
+}
+
+func NewSlidingWindowCounter(w int, secondsClock func() int64) *SlidingWindowCounter {
+	c := &amp;SlidingWindowCounter{second: make([]int64, w), count: make([]int64, w), secondsClock: secondsClock}
+	for i := range c.second {
+		c.second[i] = -1 // -1 = never used
+	}
+	return c
+}
+
+func (c *SlidingWindowCounter) Hit() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.secondsClock()
+	i := now % int64(len(c.second))
+	if c.second[i] != now { // old slot: reuse it
+		c.second[i] = now
+		c.count[i] = 0
+	}
+	c.count[i]++
+}
+
+func (c *SlidingWindowCounter) Total() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now, sum := c.secondsClock(), int64(0)
+	for i := range c.second {
+		if now-c.second[i] &lt; int64(len(c.second)) { // only fresh slots
+			sum += c.count[i]
+		}
+	}
+	return sum
+}
+
+
+// Go has no LongAdder. A striped counter is the same idea: each goroutine adds to its own cell,
+// and Sum adds the cells. The padding keeps cells on different CPU cache lines.
+type StripedCounter struct {
+	cells [8]struct {
+		n atomic.Int64
+		_ [56]byte
+	}
+}
+
+func (s *StripedCounter) Add(cell int) { s.cells[cell%8].n.Add(1) }
+func (s *StripedCounter) Sum() int64 {
+	var total int64
+	for i := range s.cells {
+		total += s.cells[i].n.Load()
+	}
+	return total
+}
+
+
+// starts n goroutines running the same job and waits for all of them
+func runThreads(n int, job func(id int)) {
+	var wg sync.WaitGroup
+	for i := 0; i &lt; n; i++ {
+		wg.Add(1)
+		go func(id int) { defer wg.Done(); job(id) }(i)
+	}
+	wg.Wait()
+}
+
+func main() {
+	fmt.Println("Drill 1: LRU, 8 threads x 200000 ops, 300 keys")
+	one := NewLockedLru(100)
+	msOne := hammer(one)
+	fmt.Printf("  one lock, capacity 100  : size=%d consistent=%v\n", one.Size(), one.Consistent())
+	sharded := NewShardedLru(100, 8)
+	msShards := hammer(sharded)
+	fmt.Printf("  8 shards, capacity 100  : size=%d consistent=%v\n", sharded.Size(), sharded.Consistent())
+	broken := NewReadLockLru(300) // room for all keys, so nothing is ever evicted
+	hammer(broken)
+	if broken.Consistent() {
+		fmt.Println("  read lock on get, cap 300: no damage this run (still a bug)")
+	} else {
+		fmt.Println("  read lock on get, cap 300: CORRUPTED, consistent=false")
+	}
+	fmt.Printf("  time: one lock %d ms, 8 shards %d ms (changes every run)\n", msOne, msShards)
+
+	fmt.Println("Drill 2: token bucket, capacity 10, 5 tokens per second, fake clock")
+	var nanos int64
+	limiter := NewRateLimiter(10, 5, func() int64 { return nanos })
+	var allowed atomic.Int64
+	tries := func(int) {
+		for i := 0; i &lt; 100; i++ {
+			if limiter.Allow("user42") {
+				allowed.Add(1)
+			}
+		}
+	}
+	runThreads(8, tries)
+	fmt.Printf("  t=0s: 800 tries at once -&gt; allowed %d (expected 10)\n", allowed.Load())
+	nanos = 1000000000 // move the fake clock 1 second forward
+	allowed.Store(0)
+	runThreads(8, tries)
+	fmt.Printf("  t=1s: 800 tries at once -&gt; allowed %d (expected 5)\n", allowed.Load())
+	fmt.Printf("  t=1s: user7 has its own bucket -&gt; %v\n", limiter.Allow("user7"))
+
+	fmt.Println("Drill 3: counters, 8 threads x 200000 increments (expected 1600000)")
+	var plain, locked int64 // plain is shared and NOT protected (on purpose)
+	var mu sync.Mutex
+	var atomicCount atomic.Int64
+	var striped StripedCounter
+	runThreads(8, func(id int) {
+		for i := 0; i &lt; 200000; i++ {
+			plain++ // read, add, write: three steps, NOT safe
+			mu.Lock()
+			locked++ // one goroutine at a time
+			mu.Unlock()
+			atomicCount.Add(1) // one hardware step
+			striped.Add(id)    // each goroutine adds to its own cell
+		}
+	})
+	if plain &lt; 1600000 {
+		fmt.Println("  plain count++ : LOST updates (less than 1600000)")
+	} else {
+		fmt.Println("  plain count++ : 1600000 this run (still a bug)")
+	}
+	fmt.Println("  lock          :", locked)
+	fmt.Println("  atomic        :", atomicCount.Load())
+	fmt.Println("  striped       :", striped.Sum())
+
+	var sec int64 = 100
+	w := NewSlidingWindowCounter(60, func() int64 { return sec })
+	runThreads(4, func(int) {
+		for i := 0; i &lt; 250; i++ {
+			w.Hit() // 1000 hits at t=100
+		}
+	})
+	sec = 130
+	runThreads(4, func(int) {
+		for i := 0; i &lt; 100; i++ {
+			w.Hit() // 400 hits at t=130
+		}
+	})
+	fmt.Printf("  60s window at t=130: %d (1000 + 400)\n", w.Total())
+	sec = 165
+	fmt.Printf("  60s window at t=165: %d (the t=100 hits are too old)\n", w.Total())
+	sec = 200
+	fmt.Printf("  60s window at t=200: %d\n", w.Total())
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Drill 1: thread-safe LRU cache (one lock, shards, and the broken read-lock version)
+// Drill 2: per-user token-bucket rate limiter
+// Drill 3: counters (lost updates, lock, atomic, striped) and a sliding-window hit counter
+// C++14. Note: the plain counter and the read-lock LRU are data races ("undefined behaviour").
+// They are here only to show the bug.
+#include &lt;algorithm&gt;
+#include &lt;atomic&gt;
+#include &lt;chrono&gt;
+#include &lt;cstdio&gt;
+#include &lt;functional&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;mutex&gt;
+#include &lt;random&gt;
+#include &lt;shared_mutex&gt;
+#include &lt;string&gt;
+#include &lt;thread&gt;
+#include &lt;unordered_map&gt;
+#include &lt;vector&gt;
+
+struct Cache {
+    virtual int get(int key) = 0;  // -1 when the key is missing
+    virtual void put(int key, int value) = 0;
+    virtual int size() = 0;
+    virtual ~Cache() {}
+};
+
+// Plain LRU: a hash map finds a node fast, a doubly linked list keeps the order
+// (most recent at the front). NOT thread-safe on its own.
+class Lru : public Cache {
+    struct Node {
+        int key, value;
+        Node *prev, *next;
+    };
+    int capacity_;
+    std::unordered_map&lt;int, Node*&gt; map_;
+    Node head_{0, 0, nullptr, nullptr}, tail_{0, 0, nullptr, nullptr};  // fake end nodes
+
+    void unlink(Node* n) { n-&gt;prev-&gt;next = n-&gt;next; n-&gt;next-&gt;prev = n-&gt;prev; }
+    void addFront(Node* n) { n-&gt;next = head_.next; n-&gt;prev = &amp;head_; head_.next-&gt;prev = n; head_.next = n; }
+
+public:
+    explicit Lru(int capacity) : capacity_(capacity) { head_.next = &amp;tail_; tail_.prev = &amp;head_; }
+    ~Lru() { for (auto&amp; kv : map_) delete kv.second; }
+
+    int get(int key) override {  // looks like a read, but it MOVES the node
+        auto it = map_.find(key);
+        if (it == map_.end()) return -1;
+        unlink(it-&gt;second);
+        addFront(it-&gt;second);
+        return it-&gt;second-&gt;value;
+    }
+
+    void put(int key, int value) override {
+        auto it = map_.find(key);
+        if (it != map_.end()) { it-&gt;second-&gt;value = value; unlink(it-&gt;second); addFront(it-&gt;second); return; }
+        if ((int)map_.size() == capacity_) {  // full: drop the least recently used (last) node
+            Node* last = tail_.prev;
+            unlink(last);
+            map_.erase(last-&gt;key);
+            delete last;
+        }
+        Node* n = new Node{key, value, nullptr, nullptr};
+        map_[key] = n;
+        addFront(n);
+    }
+
+    int size() override { return (int)map_.size(); }
+
+    int listLength() {  // walks the list; stops early if the list is broken
+        int count = 0;
+        for (Node* n = head_.next; n != &amp;tail_ &amp;&amp; count &lt;= capacity_ + 5; n = n-&gt;next) count++;
+        return count;
+    }
+};
+
+// One lock around every method. Correct and simple: say this first.
+class LockedLru : public Cache {
+    Lru lru_;
+    std::mutex mu_;
+
+public:
+    explicit LockedLru(int capacity) : lru_(capacity) {}
+    int get(int key) override { std::lock_guard&lt;std::mutex&gt; g(mu_); return lru_.get(key); }
+    void put(int key, int value) override { std::lock_guard&lt;std::mutex&gt; g(mu_); lru_.put(key, value); }
+    int size() override { std::lock_guard&lt;std::mutex&gt; g(mu_); return lru_.size(); }
+    bool consistent() {  // map size must equal list length
+        std::lock_guard&lt;std::mutex&gt; g(mu_);
+        return lru_.size() == lru_.listLength();
+    }
+};
+
+// BROKEN: get() takes only the shared read lock, so many threads move nodes at once.
+class ReadLockLru : public Cache {
+    Lru lru_;
+    std::shared_timed_mutex rw_;  // C++14 read-write lock
+
+public:
+    explicit ReadLockLru(int capacity) : lru_(capacity) {}
+    int get(int key) override {
+        std::shared_lock&lt;std::shared_timed_mutex&gt; g(rw_);  // many readers at the same time...
+        return lru_.get(key);
+    }
+    void put(int key, int value) override { std::unique_lock&lt;std::shared_timed_mutex&gt; g(rw_); lru_.put(key, value); }
+    int size() override { std::shared_lock&lt;std::shared_timed_mutex&gt; g(rw_); return lru_.size(); }
+    bool consistent() {
+        std::unique_lock&lt;std::shared_timed_mutex&gt; g(rw_);
+        return lru_.size() == lru_.listLength();
+    }
+};
+
+// N separate locked caches. A key always goes to the same shard.
+// Up to N threads work at once, but each shard evicts on its own (LRU per shard).
+class ShardedLru : public Cache {
+    std::vector&lt;std::unique_ptr&lt;LockedLru&gt;&gt; shards_;
+    LockedLru&amp; shard(int key) {
+        int n = (int)shards_.size();
+        return *shards_[((key % n) + n) % n];
+    }
+
+public:
+    ShardedLru(int capacity, int n) {  // the first capacity % n shards get one extra slot
+        for (int i = 0; i &lt; n; i++)
+            shards_.emplace_back(new LockedLru(capacity / n + (i &lt; capacity % n ? 1 : 0)));
+    }
+    int get(int key) override { return shard(key).get(key); }
+    void put(int key, int value) override { shard(key).put(key, value); }
+    int size() override {
+        int total = 0;
+        for (auto&amp; s : shards_) total += s-&gt;size();
+        return total;
+    }
+    bool consistent() {
+        for (auto&amp; s : shards_)
+            if (!s-&gt;consistent()) return false;
+        return true;
+    }
+};
+
+// starts n threads running the same job and waits for all of them
+void runThreads(int n, std::function&lt;void(int)&gt; job) {
+    std::vector&lt;std::thread&gt; ts;
+    for (int i = 0; i &lt; n; i++) ts.emplace_back(job, i);
+    for (auto&amp; t : ts) t.join();
+}
+
+// 8 threads, 200,000 random operations each, 80% get and 20% put, on keys 0..299
+long long hammer(Cache&amp; c) {
+    auto start = std::chrono::steady_clock::now();
+    runThreads(8, [&amp;c](int seed) {
+        std::mt19937 r(seed);
+        for (int i = 0; i &lt; 200000; i++) {
+            int key = (int)(r() % 300);
+            if (r() % 10 &lt; 8) c.get(key); else c.put(key, i);
+        }
+    });
+    auto took = std::chrono::steady_clock::now() - start;
+    return std::chrono::duration_cast&lt;std::chrono::milliseconds&gt;(took).count();
+}
+
+// A token bucket for one user. Refill, check and take happen as ONE locked step.
+class TokenBucket {
+    std::mutex mu_;
+    double capacity_, tokensPerNano_;
+    std::function&lt;long long()&gt; clock_;  // returns "now" in nanoseconds (fake in tests)
+    double tokens_;
+    long long last_;
+
+public:
+    TokenBucket(double capacity, double perSecond, std::function&lt;long long()&gt; clock)
+        : capacity_(capacity), tokensPerNano_(perSecond / 1e9), clock_(clock),
+          tokens_(capacity), last_(clock()) {}  // start full
+
+    bool tryAcquire() {
+        std::lock_guard&lt;std::mutex&gt; g(mu_);
+        long long now = clock_();
+        tokens_ = std::min(capacity_, tokens_ + (now - last_) * tokensPerNano_);  // refill from time passed
+        last_ = now;
+        if (tokens_ &gt;= 1) { tokens_ -= 1; return true; }
+        return false;
+    }
+};
+
+// One bucket per user. The map lock makes "find or create" one step, so each user gets exactly one bucket.
+class RateLimiter {
+    std::mutex mu_;
+    std::map&lt;std::string, std::unique_ptr&lt;TokenBucket&gt;&gt; buckets_;
+    double capacity_, perSecond_;
+    std::function&lt;long long()&gt; clock_;
+
+public:
+    RateLimiter(double capacity, double perSecond, std::function&lt;long long()&gt; clock)
+        : capacity_(capacity), perSecond_(perSecond), clock_(clock) {}
+
+    bool allow(const std::string&amp; user) {
+        TokenBucket* b;
+        {
+            std::lock_guard&lt;std::mutex&gt; g(mu_);
+            std::unique_ptr&lt;TokenBucket&gt;&amp; slot = buckets_[user];
+            if (!slot) slot.reset(new TokenBucket(capacity_, perSecond_, clock_));
+            b = slot.get();
+        }  // let other users go; this user waits only on its own bucket
+        return b-&gt;tryAcquire();
+    }
+};
+
+// Hits in the last W seconds. One slot per second: slot = second % W.
+class SlidingWindowCounter {
+    std::mutex mu_;
+    std::vector&lt;long long&gt; second_, count_;
+    std::function&lt;long long()&gt; secondsClock_;
+
+public:
+    SlidingWindowCounter(int w, std::function&lt;long long()&gt; secondsClock)
+        : second_(w, -1), count_(w, 0), secondsClock_(secondsClock) {}  // -1 = never used
+
+    void hit() {
+        std::lock_guard&lt;std::mutex&gt; g(mu_);
+        long long now = secondsClock_();
+        int i = (int)(now % (long long)second_.size());
+        if (second_[i] != now) { second_[i] = now; count_[i] = 0; }  // old slot: reuse it
+        count_[i]++;
+    }
+
+    long long total() {
+        std::lock_guard&lt;std::mutex&gt; g(mu_);
+        long long now = secondsClock_(), sum = 0;
+        for (size_t i = 0; i &lt; second_.size(); i++)
+            if (now - second_[i] &lt; (long long)second_.size()) sum += count_[i];  // only fresh slots
+        return sum;
+    }
+};
+
+// C++ has no LongAdder. A striped counter is the same idea: each thread adds to its own cell,
+// and sum() adds the cells. alignas(64) keeps cells on different CPU cache lines.
+class StripedCounter {
+    struct alignas(64) Cell { std::atomic&lt;long long&gt; n{0}; };
+    Cell cells_[8];
+
+public:
+    void add(int cell) { cells_[cell % 8].n++; }
+    long long sum() {
+        long long total = 0;
+        for (auto&amp; c : cells_) total += c.n.load();
+        return total;
+    }
+};
+
+int plain = 0;  // shared and NOT protected (on purpose)
+
+int main() {
+    std::printf("Drill 1: LRU, 8 threads x 200000 ops, 300 keys\n");
+    LockedLru one(100);
+    long long msOne = hammer(one);
+    std::printf("  one lock, capacity 100  : size=%d consistent=%s\n", one.size(), one.consistent() ? "true" : "false");
+    ShardedLru sharded(100, 8);
+    long long msShards = hammer(sharded);
+    std::printf("  8 shards, capacity 100  : size=%d consistent=%s\n", sharded.size(), sharded.consistent() ? "true" : "false");
+    ReadLockLru broken(300);  // room for all keys, so nothing is ever evicted
+    hammer(broken);
+    std::printf("  read lock on get, cap 300: %s\n",
+                broken.consistent() ? "no damage this run (still a bug)" : "CORRUPTED, consistent=false");
+    std::printf("  time: one lock %lld ms, 8 shards %lld ms (changes every run)\n", msOne, msShards);
+
+    std::printf("Drill 2: token bucket, capacity 10, 5 tokens per second, fake clock\n");
+    long long nanos = 0;
+    RateLimiter limiter(10, 5, [&amp;nanos] { return nanos; });
+    std::atomic&lt;int&gt; allowed{0};
+    auto tries = [&amp;](int) {
+        for (int i = 0; i &lt; 100; i++)
+            if (limiter.allow("user42")) allowed++;
+    };
+    runThreads(8, tries);
+    std::printf("  t=0s: 800 tries at once -&gt; allowed %d (expected 10)\n", allowed.load());
+    nanos = 1000000000LL;  // move the fake clock 1 second forward
+    allowed = 0;
+    runThreads(8, tries);
+    std::printf("  t=1s: 800 tries at once -&gt; allowed %d (expected 5)\n", allowed.load());
+    std::printf("  t=1s: user7 has its own bucket -&gt; %s\n", limiter.allow("user7") ? "true" : "false");
+
+    std::printf("Drill 3: counters, 8 threads x 200000 increments (expected 1600000)\n");
+    long long locked = 0;
+    std::mutex mu;
+    std::atomic&lt;long long&gt; atomicCount{0};
+    StripedCounter striped;
+    runThreads(8, [&amp;](int id) {
+        for (int i = 0; i &lt; 200000; i++) {
+            plain++;  // read, add, write: three steps, NOT safe
+            {
+                std::lock_guard&lt;std::mutex&gt; g(mu);
+                locked++;  // one thread at a time
+            }
+            atomicCount++;    // one hardware step
+            striped.add(id);  // each thread adds to its own cell
+        }
+    });
+    std::printf("  plain count++ : %s\n",
+                plain &lt; 1600000 ? "LOST updates (less than 1600000)" : "1600000 this run (still a bug)");
+    std::printf("  lock          : %lld\n", locked);
+    std::printf("  atomic        : %lld\n", atomicCount.load());
+    std::printf("  striped       : %lld\n", striped.sum());
+
+    long long sec = 100;
+    SlidingWindowCounter w(60, [&amp;sec] { return sec; });
+    runThreads(4, [&amp;w](int) { for (int i = 0; i &lt; 250; i++) w.hit(); });  // 1000 hits at t=100
+    sec = 130;
+    runThreads(4, [&amp;w](int) { for (int i = 0; i &lt; 100; i++) w.hit(); });  // 400 hits at t=130
+    std::printf("  60s window at t=130: %lld (1000 + 400)\n", w.total());
+    sec = 165;
+    std::printf("  60s window at t=165: %lld (the t=100 hits are too old)\n", w.total());
+    sec = 200;
+    std::printf("  60s window at t=200: %lld\n", w.total());
+}</code></pre>
+  </div>
+</div>
+  <p>Output of our runs:</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre class="terminal"><code>Drill 1: LRU, 8 threads x 200000 ops, 300 keys
+  one lock, capacity 100  : size=100 consistent=true
+  8 shards, capacity 100  : size=100 consistent=true
+  read lock on get, cap 300: CORRUPTED, consistent=false
+  time: one lock 393 ms, 8 shards 428 ms (changes every run)
+Drill 2: token bucket, capacity 10, 5 tokens per second, fake clock
+  t=0s: 800 tries at once -&gt; allowed 10 (expected 10)
+  t=1s: 800 tries at once -&gt; allowed 5 (expected 5)
+  t=1s: user7 has its own bucket -&gt; true
+Drill 3: counters, 8 threads x 200000 increments (expected 1600000)
+  plain count++ : LOST updates (less than 1600000)
+  lock          : 1600000
+  atomic        : 1600000
+  striped       : 1600000
+  60s window at t=130: 1400 (1000 + 400)
+  60s window at t=165: 400 (the t=100 hits are too old)
+  60s window at t=200: 0</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre class="terminal"><code>Drill 1: LRU, 8 threads x 200000 ops, 300 keys
+  one lock, capacity 100  : size=100 consistent=true
+  8 shards, capacity 100  : size=100 consistent=true
+  read lock on get, cap 300: CORRUPTED, consistent=false
+  time: one lock 235 ms, 8 shards 166 ms (changes every run)
+Drill 2: token bucket, capacity 10, 5 tokens per second, fake clock
+  t=0s: 800 tries at once -&gt; allowed 10 (expected 10)
+  t=1s: 800 tries at once -&gt; allowed 5 (expected 5)
+  t=1s: user7 has its own bucket -&gt; true
+Drill 3: counters, 8 threads x 200000 increments (expected 1600000)
+  plain count++ : LOST updates (less than 1600000)
+  lock          : 1600000
+  atomic        : 1600000
+  striped       : 1600000
+  60s window at t=130: 1400 (1000 + 400)
+  60s window at t=165: 400 (the t=100 hits are too old)
+  60s window at t=200: 0</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre class="terminal"><code>Drill 1: LRU, 8 threads x 200000 ops, 300 keys
+  one lock, capacity 100  : size=100 consistent=true
+  8 shards, capacity 100  : size=100 consistent=true
+  read lock on get, cap 300: CORRUPTED, consistent=false
+  time: one lock 293 ms, 8 shards 171 ms (changes every run)
+Drill 2: token bucket, capacity 10, 5 tokens per second, fake clock
+  t=0s: 800 tries at once -&gt; allowed 10 (expected 10)
+  t=1s: 800 tries at once -&gt; allowed 5 (expected 5)
+  t=1s: user7 has its own bucket -&gt; true
+Drill 3: counters, 8 threads x 200000 increments (expected 1600000)
+  plain count++ : LOST updates (less than 1600000)
+  lock          : 1600000
+  atomic        : 1600000
+  striped       : 1600000
+  60s window at t=130: 1400 (1000 + 400)
+  60s window at t=165: 400 (the t=100 hits are too old)
+  60s window at t=200: 0</code></pre>
+    </div>
+  </div>

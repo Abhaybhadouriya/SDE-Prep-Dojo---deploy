@@ -1,0 +1,1273 @@
+<h3>Part 3: the service and the demo</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p><b>BookingService.java</b> - the catalogue and the hold / pay / cancel service.</p>
+<pre><code class="language-java">import java.time.Clock;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicLong;
+
+// Search side: which shows play where. Read-mostly, so a concurrent map is plenty.
+final class ShowCatalog {
+    private final Map&lt;String, Show&gt; shows = new ConcurrentHashMap&lt;&gt;();
+
+    void add(Show show) { shows.put(show.id(), show); }
+
+    Show get(String showId) {
+        Show s = shows.get(showId);
+        if (s == null) throw new IllegalArgumentException("unknown show " + showId);
+        return s;
+    }
+
+    List&lt;Show&gt; find(String city, String title) {
+        List&lt;Show&gt; out = new ArrayList&lt;&gt;();
+        for (Show s : shows.values())
+            if (s.screen().city().equalsIgnoreCase(city) &amp;&amp; s.movie().title().equalsIgnoreCase(title)) out.add(s);
+        out.sort((a, b) -&gt; a.start().compareTo(b.start()));
+        return out;
+    }
+}
+
+// Booking side: hold -&gt; pay -&gt; confirm, or expire / fail / cancel.
+final class BookingService {
+    private final ShowCatalog catalog;
+    private final SeatInventory inventory;
+    private final Clock clock;
+    private volatile PricingStrategy pricing;
+    private final Map&lt;String, Booking&gt; bookings = new ConcurrentHashMap&lt;&gt;();
+    private final AtomicLong seq = new AtomicLong();
+    private final List&lt;BookingListener&gt; listeners = new CopyOnWriteArrayList&lt;&gt;();
+
+    BookingService(ShowCatalog catalog, SeatInventory inventory, PricingStrategy pricing, Clock clock) {
+        this.catalog = catalog; this.inventory = inventory; this.pricing = pricing; this.clock = clock;
+    }
+
+    void setPricing(PricingStrategy p) { this.pricing = p; }
+    void addListener(BookingListener l) { listeners.add(l); }
+
+    void addShow(Show show) { catalog.add(show); inventory.register(show); }
+
+    // Step 1: hold the seats for the TTL and quote a price. No money moves yet.
+    Booking start(String userId, String showId, List&lt;String&gt; seatIds) {
+        Show show = catalog.get(showId);
+        double occupancy = inventory.occupancy(show);      // price on what the user saw
+        SeatHold hold = inventory.hold(show, seatIds, userId);
+        long amount = 0;
+        for (String id : hold.seatIds()) amount += pricing.price(show, seat(show, id), occupancy);
+        Booking b = new Booking("B" + seq.incrementAndGet(), userId, show, hold, amount);
+        bookings.put(b.id(), b);
+        return b;
+    }
+
+    // Step 2: pay, then turn the hold into a booking. Expired holds never charge the user.
+    Booking pay(String bookingId, PaymentStrategy payment) {
+        Booking b = get(bookingId);
+        synchronized (b) {                                   // one payment attempt per booking at a time
+            if (b.status() != BookingStatus.PENDING)
+                throw new IllegalStateException("booking " + bookingId + " is " + b.status());
+            if (!clock.instant().isBefore(b.hold().expiresAt())) {   // check BEFORE charging the user
+                inventory.release(b.hold());
+                b.moveTo(BookingStatus.EXPIRED);
+                publish(b);
+                throw new HoldExpiredException("hold expired for " + bookingId);
+            }
+            if (!payment.pay(b.id(), b.amount())) {
+                inventory.release(b.hold());
+                b.moveTo(BookingStatus.FAILED);
+                publish(b);
+                return b;
+            }
+            try {
+                inventory.confirm(b.hold(), b.id());
+            } catch (HoldExpiredException e) {
+                // money was taken but the seats are gone: refund (out of scope here) and report
+                b.moveTo(BookingStatus.EXPIRED);
+                publish(b);
+                throw e;
+            }
+            b.moveTo(BookingStatus.CONFIRMED);
+            publish(b);
+            return b;
+        }
+    }
+
+    Booking cancel(String bookingId) {
+        Booking b = get(bookingId);
+        synchronized (b) {
+            b.moveTo(BookingStatus.CANCELLED);               // throws unless CONFIRMED
+            inventory.cancel(b.show(), b.seatIds(), b.id());
+            publish(b);
+            return b;
+        }
+    }
+
+    // user closed the page: give the seats back now instead of waiting for the TTL
+    void abandon(String bookingId) {
+        Booking b = get(bookingId);
+        synchronized (b) {
+            if (b.status() == BookingStatus.PENDING) {
+                inventory.release(b.hold());
+                b.moveTo(BookingStatus.EXPIRED);
+                publish(b);
+            }
+        }
+    }
+
+    List&lt;String&gt; availableSeats(String showId) { return new ArrayList&lt;&gt;(inventory.available(catalog.get(showId))); }
+
+    Booking get(String bookingId) {
+        Booking b = bookings.get(bookingId);
+        if (b == null) throw new IllegalArgumentException("unknown booking " + bookingId);
+        return b;
+    }
+
+    private static Seat seat(Show show, String id) {
+        for (Seat s : show.screen().seats()) if (s.id().equals(id)) return s;
+        throw new IllegalArgumentException("no seat " + id);
+    }
+
+    private void publish(Booking b) { listeners.forEach(l -&gt; l.onBookingChanged(b)); }
+}</code></pre>
+      <p><b>Main.java</b> - the demo with 48 checks and the two race tests.</p>
+<pre><code class="language-java">import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.TreeMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class Main {
+    static int checks = 0;
+
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError("FAILED: " + what);
+        checks++;
+    }
+
+    static void expectThrows(Class&lt;? extends RuntimeException&gt; type, Runnable r, String what) {
+        try {
+            r.run();
+        } catch (RuntimeException e) {
+            check(type.isInstance(e), what + " (got " + e.getClass().getSimpleName() + ")");
+            System.out.println("  rejected as expected: " + e.getMessage());
+            return;
+        }
+        throw new AssertionError("FAILED: expected " + type.getSimpleName() + " for " + what);
+    }
+
+    static Screen screen() {
+        List&lt;Seat&gt; seats = new ArrayList&lt;&gt;();
+        for (int i = 1; i &lt;= 4; i++) seats.add(new Seat("A" + i, SeatType.REGULAR));
+        for (int i = 1; i &lt;= 4; i++) seats.add(new Seat("B" + i, SeatType.PREMIUM));
+        return new Screen("S1", "Dojo Cinemas", "Bengaluru", seats);
+    }
+
+    static final Map&lt;SeatType, Long&gt; BASE = Map.of(SeatType.REGULAR, 200L, SeatType.PREMIUM, 350L, SeatType.RECLINER, 600L);
+
+    public static void main(String[] args) throws Exception {
+        for (String mode : List.of("pessimistic", "optimistic")) {
+            ManualClock clock = new ManualClock(Instant.parse("2026-11-23T12:00:00Z"));
+            SeatInventory inv = mode.equals("pessimistic")
+                    ? new PessimisticSeatInventory(clock, Duration.ofMinutes(5))
+                    : new OptimisticSeatInventory(clock, Duration.ofMinutes(5));
+            System.out.println("######## inventory: " + inv.name() + " ########");
+            scenario(clock, inv);
+            race(inv);
+        }
+        System.out.println("All " + checks + " checks passed");
+    }
+
+    static void scenario(ManualClock clock, SeatInventory inv) {
+        BookingService svc = new BookingService(new ShowCatalog(), inv, new SeatTypePricing(BASE), clock);
+        NotificationService notifier = new NotificationService();
+        svc.addListener(notifier);
+        Movie movie = new Movie("M1", "Packet Storm", 128);
+        svc.addShow(new Show("SH1", movie, screen(), LocalDateTime.of(2026, 11, 23, 18, 30)));
+
+        System.out.println("== 1. two users, overlapping seats ==");
+        Booking alice = svc.start("alice", "SH1", List.of("A1", "A2"));
+        System.out.println("  " + alice);
+        check(alice.amount() == 400, "2 regular seats = 400");
+        expectThrows(SeatUnavailableException.class, () -&gt; svc.start("bob", "SH1", List.of("A2", "A3")), "A2 is held by alice");
+        check(svc.availableSeats("SH1").contains("A3"), "a failed multi-seat hold leaves no seat behind");
+        Booking bob = svc.start("bob", "SH1", List.of("A3", "A4"));
+        System.out.println("  " + bob);
+
+        System.out.println("== 2. alice pays within the hold ==");
+        svc.pay(alice.id(), new UpiPayment("alice@upi"));
+        System.out.println("  " + alice + " | free now: " + svc.availableSeats("SH1"));
+        check(alice.status() == BookingStatus.CONFIRMED, "alice confirmed");
+        check(notifier.wasSent(alice.id(), BookingStatus.CONFIRMED), "confirmation notified");
+        expectThrows(IllegalStateException.class, () -&gt; svc.pay(alice.id(), new UpiPayment("alice@upi")), "paying twice");
+
+        System.out.println("== 3. bob waits 6 minutes (TTL is 5) ==");
+        clock.advanceSeconds(6 * 60);
+        check(svc.availableSeats("SH1").containsAll(List.of("A3", "A4")), "expired hold counts as free, no sweeper needed");
+        expectThrows(HoldExpiredException.class, () -&gt; svc.pay(bob.id(), new CardPayment(false)), "late payment");
+        check(bob.status() == BookingStatus.EXPIRED, "bob expired");
+        Booking carol = svc.start("carol", "SH1", List.of("A3"));
+        System.out.println("  carol takes A3 after bob's hold expired: " + carol);
+
+        System.out.println("== 4. payment declined releases the seats ==");
+        Booking dave = svc.start("dave", "SH1", List.of("B1", "B2"));
+        svc.pay(dave.id(), new CardPayment(true));
+        System.out.println("  " + dave);
+        check(dave.status() == BookingStatus.FAILED, "declined card -&gt; FAILED");
+        check(svc.availableSeats("SH1").containsAll(List.of("B1", "B2")), "seats back after failure");
+
+        System.out.println("== 5. cancel a confirmed booking ==");
+        svc.cancel(alice.id());
+        System.out.println("  " + alice + " | free now: " + svc.availableSeats("SH1"));
+        check(alice.status() == BookingStatus.CANCELLED, "alice cancelled");
+        check(svc.availableSeats("SH1").containsAll(List.of("A1", "A2")), "cancel frees seats");
+        expectThrows(IllegalStateException.class, () -&gt; svc.cancel(bob.id()), "cancel an expired booking");
+
+        System.out.println("== 6. demand pricing: +20% once 50% of seats are taken ==");
+        svc.setPricing(new DemandPricing(new SeatTypePricing(BASE), 0.5, 20));
+        Booking e1 = svc.start("erin", "SH1", List.of("A1", "A2", "A4"));   // occupancy before: 1/8
+        svc.pay(e1.id(), new UpiPayment("erin@upi"));
+        Booking f1 = svc.start("frank", "SH1", List.of("B3"));              // occupancy before: 4/8 = 50%
+        System.out.println("  " + e1 + "\n  " + f1);
+        check(e1.amount() == 600, "3 x 200 before the threshold");
+        check(f1.amount() == 420, "350 + 20% at 50% full");
+        expectThrows(IllegalArgumentException.class, () -&gt; svc.start("gina", "SH1", List.of("B4", "Z9")), "unknown seat");
+        check(svc.availableSeats("SH1").contains("B4"), "a bad request leaves B4 free");
+        expectThrows(IllegalArgumentException.class, () -&gt; svc.start("gina", "SH1", List.of("B4", "B4")), "duplicate seat");
+    }
+
+    // 100 users want B2 and B3 at the same instant; 200 more grab random pairs. No seat may be sold twice.
+    static void race(SeatInventory inv) throws Exception {
+        ManualClock clock = new ManualClock(Instant.parse("2026-11-23T12:00:00Z"));
+        SeatInventory fresh = inv instanceof PessimisticSeatInventory
+                ? new PessimisticSeatInventory(clock, Duration.ofMinutes(5))
+                : new OptimisticSeatInventory(clock, Duration.ofMinutes(5));
+        BookingService svc = new BookingService(new ShowCatalog(), fresh, new SeatTypePricing(BASE), clock);
+        svc.addShow(new Show("SH2", new Movie("M1", "Packet Storm", 128), screen(), LocalDateTime.of(2026, 11, 23, 21, 0)));
+
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        CountDownLatch go = new CountDownLatch(1);
+        AtomicInteger won = new AtomicInteger(), lost = new AtomicInteger();
+        for (int i = 0; i &lt; 100; i++) {
+            final String user = "u" + i;
+            pool.submit(() -&gt; {
+                try {
+                    go.await();
+                    Booking b = svc.start(user, "SH2", List.of("B2", "B3"));
+                    svc.pay(b.id(), new UpiPayment(user + "@upi"));
+                    won.incrementAndGet();
+                } catch (SeatUnavailableException e) {
+                    lost.incrementAndGet();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+        }
+        go.countDown();
+        pool.shutdown();
+        check(pool.awaitTermination(10, TimeUnit.SECONDS), "race finished");
+        System.out.println("== race on B2+B3: winners=" + won.get() + " losers=" + lost.get() + " ==");
+        check(won.get() == 1 &amp;&amp; lost.get() == 99, "exactly one user gets B2+B3");
+
+        // random overlapping pairs: count how many times each seat is confirmed
+        String[] ids = {"A1", "A2", "A3", "A4", "B1", "B4"};
+        ExecutorService pool2 = Executors.newFixedThreadPool(8);
+        ConcurrentLinkedQueue&lt;Booking&gt; confirmed = new ConcurrentLinkedQueue&lt;&gt;();
+        for (int i = 0; i &lt; 200; i++) {
+            final int n = i;
+            pool2.submit(() -&gt; {
+                String a = ids[n % ids.length], b = ids[(n * 7 + 3) % ids.length];
+                if (a.equals(b)) return;
+                try {
+                    Booking bk = svc.start("r" + n, "SH2", List.of(a, b));
+                    if (svc.pay(bk.id(), new UpiPayment("r@upi")).status() == BookingStatus.CONFIRMED) confirmed.add(bk);
+                } catch (SeatUnavailableException ignored) {
+                }
+            });
+        }
+        pool2.shutdown();
+        check(pool2.awaitTermination(10, TimeUnit.SECONDS), "pairs finished");
+        Map&lt;String, Integer&gt; sold = new TreeMap&lt;&gt;();
+        for (Booking b : confirmed) for (String s : b.seatIds()) sold.merge(s, 1, Integer::sum);
+        boolean once = true;
+        for (int count : sold.values()) if (count != 1) once = false;
+        // which pairs win depends on thread timing, so print only what must always be true
+        System.out.println("== random pairs: every seat sold at most once: " + once + " ==");
+        check(once, "no seat sold twice");
+        check(svc.availableSeats("SH2").size() == 8 - 2 - sold.size(), "inventory agrees with bookings");
+    }
+}</code></pre>
+      <p>Build and run: <code>javac -d out *.java &amp;&amp; java -cp out Main</code></p>
+<pre class="terminal"><code>######## inventory: pessimistic (lock per show) ########
+== 1. two users, overlapping seats ==
+  B1 alice [A1, A2] Rs 400 PENDING
+  rejected as expected: seat A2 is not available
+  B2 bob [A3, A4] Rs 400 PENDING
+== 2. alice pays within the hold ==
+  B1 alice [A1, A2] Rs 400 CONFIRMED | free now: [B1, B2, B3, B4]
+  rejected as expected: booking B1 is CONFIRMED
+== 3. bob waits 6 minutes (TTL is 5) ==
+  rejected as expected: hold expired for B2
+  carol takes A3 after bob's hold expired: B3 carol [A3] Rs 200 PENDING
+== 4. payment declined releases the seats ==
+  B4 dave [B1, B2] Rs 700 FAILED
+== 5. cancel a confirmed booking ==
+  B1 alice [A1, A2] Rs 400 CANCELLED | free now: [A1, A2, A4, B1, B2, B3, B4]
+  rejected as expected: booking B2: EXPIRED -&gt; CANCELLED not allowed
+== 6. demand pricing: +20% once 50% of seats are taken ==
+  B5 erin [A1, A2, A4] Rs 600 CONFIRMED
+  B6 frank [B3] Rs 420 PENDING
+  rejected as expected: no seat Z9
+  rejected as expected: duplicate seat in request
+== race on B2+B3: winners=1 losers=99 ==
+== random pairs: every seat sold at most once: true ==
+######## inventory: optimistic (CAS per seat) ########
+== 1. two users, overlapping seats ==
+  B1 alice [A1, A2] Rs 400 PENDING
+  rejected as expected: seat A2 is not available
+  B2 bob [A3, A4] Rs 400 PENDING
+== 2. alice pays within the hold ==
+  B1 alice [A1, A2] Rs 400 CONFIRMED | free now: [B1, B2, B3, B4]
+  rejected as expected: booking B1 is CONFIRMED
+== 3. bob waits 6 minutes (TTL is 5) ==
+  rejected as expected: hold expired for B2
+  carol takes A3 after bob's hold expired: B3 carol [A3] Rs 200 PENDING
+== 4. payment declined releases the seats ==
+  B4 dave [B1, B2] Rs 700 FAILED
+== 5. cancel a confirmed booking ==
+  B1 alice [A1, A2] Rs 400 CANCELLED | free now: [A1, A2, A4, B1, B2, B3, B4]
+  rejected as expected: booking B2: EXPIRED -&gt; CANCELLED not allowed
+== 6. demand pricing: +20% once 50% of seats are taken ==
+  B5 erin [A1, A2, A4] Rs 600 CONFIRMED
+  B6 frank [B3] Rs 420 PENDING
+  rejected as expected: no seat Z9
+  rejected as expected: duplicate seat in request
+== race on B2+B3: winners=1 losers=99 ==
+== random pairs: every seat sold at most once: true ==
+All 48 checks passed</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p><b>service.go</b> - the catalogue and the hold / pay / cancel service. Each booking has its own <code>payMu</code> lock, so a double click on "Pay" is handled one at a time.</p>
+<pre><code class="language-go">// service.go: the catalogue and the hold / pay / cancel service.
+package main
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+// Search side: which shows play where. Read-mostly, so a read-write lock is plenty.
+type ShowCatalog struct {
+	mu    sync.RWMutex
+	shows map[string]*Show
+}
+
+func NewShowCatalog() *ShowCatalog { return &amp;ShowCatalog{shows: map[string]*Show{}} }
+
+func (c *ShowCatalog) Add(show *Show) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.shows[show.ID] = show
+}
+
+func (c *ShowCatalog) Get(showID string) (*Show, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	s, ok := c.shows[showID]
+	if !ok {
+		return nil, newErr(ErrBadInput, "unknown show "+showID)
+	}
+	return s, nil
+}
+
+func (c *ShowCatalog) Find(city, title string) []*Show {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := []*Show{}
+	for _, s := range c.shows {
+		if strings.EqualFold(s.Screen.City, city) &amp;&amp; strings.EqualFold(s.Movie.Title, title) {
+			out = append(out, s)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Start.Before(out[j].Start) })
+	return out
+}
+
+// Booking side: hold -&gt; pay -&gt; confirm, or expire / fail / cancel.
+type BookingService struct {
+	catalog   *ShowCatalog
+	inventory SeatInventory
+	clock     Clock
+
+	pricingMu sync.Mutex // guards pricing (it can be swapped while bookings run)
+	pricing   PricingStrategy
+
+	mu        sync.Mutex // guards bookings and listeners
+	bookings  map[string]*Booking
+	listeners []BookingListener
+	seq       atomic.Int64
+}
+
+func NewBookingService(catalog *ShowCatalog, inventory SeatInventory, pricing PricingStrategy, clock Clock) *BookingService {
+	return &amp;BookingService{catalog: catalog, inventory: inventory, pricing: pricing, clock: clock, bookings: map[string]*Booking{}}
+}
+
+func (s *BookingService) SetPricing(p PricingStrategy) {
+	s.pricingMu.Lock()
+	defer s.pricingMu.Unlock()
+	s.pricing = p
+}
+
+func (s *BookingService) currentPricing() PricingStrategy {
+	s.pricingMu.Lock()
+	defer s.pricingMu.Unlock()
+	return s.pricing
+}
+
+func (s *BookingService) AddListener(l BookingListener) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.listeners = append(s.listeners, l)
+}
+
+func (s *BookingService) AddShow(show *Show) {
+	s.catalog.Add(show)
+	s.inventory.Register(show)
+}
+
+// Step 1: hold the seats for the TTL and quote a price. No money moves yet.
+func (s *BookingService) Start(userID, showID string, seatIDs []string) (*Booking, error) {
+	show, err := s.catalog.Get(showID)
+	if err != nil {
+		return nil, err
+	}
+	occupancy := s.inventory.Occupancy(show) // price on what the user saw
+	hold, err := s.inventory.Hold(show, seatIDs, userID)
+	if err != nil {
+		return nil, err
+	}
+	pricing := s.currentPricing()
+	var amount int64
+	for _, id := range hold.SeatIDs {
+		amount += pricing.Price(show, seatOf(show, id), occupancy)
+	}
+	b := &amp;Booking{ID: fmt.Sprintf("B%d", s.seq.Add(1)), UserID: userID, Show: show, Hold: hold, Amount: amount, status: Pending}
+	s.mu.Lock()
+	s.bookings[b.ID] = b
+	s.mu.Unlock()
+	return b, nil
+}
+
+// Step 2: pay, then turn the hold into a booking. Expired holds never charge the user.
+func (s *BookingService) Pay(bookingID string, payment PaymentStrategy) (*Booking, error) {
+	b, err := s.Get(bookingID)
+	if err != nil {
+		return nil, err
+	}
+	b.payMu.Lock() // one payment attempt per booking at a time
+	defer b.payMu.Unlock()
+	if b.Status() != Pending {
+		return b, newErr(ErrNotAllowed, fmt.Sprintf("booking %s is %s", bookingID, b.Status()))
+	}
+	if !s.clock.Now().Before(b.Hold.ExpiresAt) { // check BEFORE charging the user
+		s.inventory.Release(b.Hold)
+		b.MoveTo(Expired)
+		s.publish(b)
+		return b, newErr(ErrHoldExpired, "hold expired for "+bookingID)
+	}
+	if !payment.Pay(b.ID, b.Amount) {
+		s.inventory.Release(b.Hold)
+		b.MoveTo(Failed)
+		s.publish(b)
+		return b, nil
+	}
+	if err := s.inventory.Confirm(b.Hold, b.ID); err != nil {
+		// money was taken but the seats are gone: refund (out of scope here) and report
+		b.MoveTo(Expired)
+		s.publish(b)
+		return b, err
+	}
+	b.MoveTo(Confirmed)
+	s.publish(b)
+	return b, nil
+}
+
+func (s *BookingService) Cancel(bookingID string) (*Booking, error) {
+	b, err := s.Get(bookingID)
+	if err != nil {
+		return nil, err
+	}
+	b.payMu.Lock()
+	defer b.payMu.Unlock()
+	if err := b.MoveTo(Cancelled); err != nil { // fails unless CONFIRMED
+		return b, err
+	}
+	s.inventory.Cancel(b.Show, b.SeatIDs(), b.ID)
+	s.publish(b)
+	return b, nil
+}
+
+// user closed the page: give the seats back now instead of waiting for the TTL
+func (s *BookingService) Abandon(bookingID string) {
+	b, err := s.Get(bookingID)
+	if err != nil {
+		return
+	}
+	b.payMu.Lock()
+	defer b.payMu.Unlock()
+	if b.Status() == Pending {
+		s.inventory.Release(b.Hold)
+		b.MoveTo(Expired)
+		s.publish(b)
+	}
+}
+
+func (s *BookingService) AvailableSeats(showID string) []string {
+	show, err := s.catalog.Get(showID)
+	if err != nil {
+		return nil
+	}
+	return s.inventory.Available(show)
+}
+
+func (s *BookingService) Get(bookingID string) (*Booking, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.bookings[bookingID]
+	if !ok {
+		return nil, newErr(ErrBadInput, "unknown booking "+bookingID)
+	}
+	return b, nil
+}
+
+func seatOf(show *Show, id string) Seat {
+	for _, seat := range show.Screen.Seats {
+		if seat.ID == id {
+			return seat
+		}
+	}
+	return Seat{} // cannot happen: Hold already checked every id
+}
+
+func (s *BookingService) publish(b *Booking) {
+	s.mu.Lock()
+	ls := append([]BookingListener(nil), s.listeners...)
+	s.mu.Unlock()
+	for _, l := range ls {
+		l.OnBookingChanged(b)
+	}
+}</code></pre>
+      <p><b>main.go</b> - the demo with 48 checks. The race tests start 100 (then 200) goroutines and release them all at once by closing a channel.</p>
+<pre><code class="language-go">// main.go: demo driver with checks, run once per inventory, plus two race tests.
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+var checks = 0
+
+func check(ok bool, what string) {
+	if !ok {
+		fmt.Println("FAILED: " + what)
+		os.Exit(1)
+	}
+	checks++
+}
+
+// expectErr: the call must fail with this kind of error
+func expectErr(kind ErrKind, err error, what string) {
+	var be *BookingError
+	if !errors.As(err, &amp;be) {
+		fmt.Println("FAILED: expected an error for " + what)
+		os.Exit(1)
+	}
+	check(be.Kind == kind, what)
+	fmt.Println("  rejected as expected: " + be.Msg)
+}
+
+func screen() *Screen {
+	seats := []Seat{}
+	for i := 1; i &lt;= 4; i++ {
+		seats = append(seats, Seat{ID: fmt.Sprintf("A%d", i), Type: Regular})
+	}
+	for i := 1; i &lt;= 4; i++ {
+		seats = append(seats, Seat{ID: fmt.Sprintf("B%d", i), Type: Premium})
+	}
+	return &amp;Screen{ID: "S1", Theatre: "Dojo Cinemas", City: "Bengaluru", Seats: seats}
+}
+
+var base = map[SeatType]int64{Regular: 200, Premium: 350, Recliner: 600}
+
+func newInventory(mode string, clock Clock) SeatInventory {
+	if mode == "pessimistic" {
+		return NewPessimisticSeatInventory(clock, 5*time.Minute)
+	}
+	return NewOptimisticSeatInventory(clock, 5*time.Minute)
+}
+
+func startTime() time.Time { return time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC) }
+
+func main() {
+	for _, mode := range []string{"pessimistic", "optimistic"} {
+		clock := NewManualClock(startTime())
+		inv := newInventory(mode, clock)
+		fmt.Println("######## inventory: " + inv.Name() + " ########")
+		scenario(clock, inv)
+		race(mode)
+	}
+	fmt.Printf("All %d checks passed\n", checks)
+}
+
+func contains(list []string, want ...string) bool {
+	for _, w := range want {
+		found := false
+		for _, x := range list {
+			if x == w {
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func must(b *Booking, err error) *Booking {
+	if err != nil {
+		fmt.Println("FAILED: unexpected error: " + err.Error())
+		os.Exit(1)
+	}
+	return b
+}
+
+func scenario(clock *ManualClock, inv SeatInventory) {
+	svc := NewBookingService(NewShowCatalog(), inv, SeatTypePricing{Base: base}, clock)
+	notifier := NewNotificationService()
+	svc.AddListener(notifier)
+	movie := Movie{ID: "M1", Title: "Packet Storm", Minutes: 128}
+	svc.AddShow(&amp;Show{ID: "SH1", Movie: movie, Screen: screen(), Start: time.Date(2026, 11, 23, 18, 30, 0, 0, time.UTC)})
+
+	fmt.Println("== 1. two users, overlapping seats ==")
+	alice := must(svc.Start("alice", "SH1", []string{"A1", "A2"}))
+	fmt.Println("  " + alice.String())
+	check(alice.Amount == 400, "2 regular seats = 400")
+	_, err := svc.Start("bob", "SH1", []string{"A2", "A3"})
+	expectErr(ErrSeatUnavailable, err, "A2 is held by alice")
+	check(contains(svc.AvailableSeats("SH1"), "A3"), "a failed multi-seat hold leaves no seat behind")
+	bob := must(svc.Start("bob", "SH1", []string{"A3", "A4"}))
+	fmt.Println("  " + bob.String())
+
+	fmt.Println("== 2. alice pays within the hold ==")
+	must(svc.Pay(alice.ID, UpiPayment{VPA: "alice@upi"}))
+	fmt.Println("  " + alice.String() + " | free now: " + listString(svc.AvailableSeats("SH1")))
+	check(alice.Status() == Confirmed, "alice confirmed")
+	check(notifier.WasSent(alice.ID, Confirmed), "confirmation notified")
+	_, err = svc.Pay(alice.ID, UpiPayment{VPA: "alice@upi"})
+	expectErr(ErrNotAllowed, err, "paying twice")
+
+	fmt.Println("== 3. bob waits 6 minutes (TTL is 5) ==")
+	clock.AdvanceSeconds(6 * 60)
+	check(contains(svc.AvailableSeats("SH1"), "A3", "A4"), "expired hold counts as free, no sweeper needed")
+	_, err = svc.Pay(bob.ID, CardPayment{Declined: false})
+	expectErr(ErrHoldExpired, err, "late payment")
+	check(bob.Status() == Expired, "bob expired")
+	carol := must(svc.Start("carol", "SH1", []string{"A3"}))
+	fmt.Println("  carol takes A3 after bob's hold expired: " + carol.String())
+
+	fmt.Println("== 4. payment declined releases the seats ==")
+	dave := must(svc.Start("dave", "SH1", []string{"B1", "B2"}))
+	must(svc.Pay(dave.ID, CardPayment{Declined: true}))
+	fmt.Println("  " + dave.String())
+	check(dave.Status() == Failed, "declined card -&gt; FAILED")
+	check(contains(svc.AvailableSeats("SH1"), "B1", "B2"), "seats back after failure")
+
+	fmt.Println("== 5. cancel a confirmed booking ==")
+	must(svc.Cancel(alice.ID))
+	fmt.Println("  " + alice.String() + " | free now: " + listString(svc.AvailableSeats("SH1")))
+	check(alice.Status() == Cancelled, "alice cancelled")
+	check(contains(svc.AvailableSeats("SH1"), "A1", "A2"), "cancel frees seats")
+	_, err = svc.Cancel(bob.ID)
+	expectErr(ErrNotAllowed, err, "cancel an expired booking")
+
+	fmt.Println("== 6. demand pricing: +20% once 50% of seats are taken ==")
+	svc.SetPricing(DemandPricing{Inner: SeatTypePricing{Base: base}, Threshold: 0.5, SurchargePercent: 20})
+	e1 := must(svc.Start("erin", "SH1", []string{"A1", "A2", "A4"})) // occupancy before: 1/8
+	must(svc.Pay(e1.ID, UpiPayment{VPA: "erin@upi"}))
+	f1 := must(svc.Start("frank", "SH1", []string{"B3"})) // occupancy before: 4/8 = 50%
+	fmt.Println("  " + e1.String() + "\n  " + f1.String())
+	check(e1.Amount == 600, "3 x 200 before the threshold")
+	check(f1.Amount == 420, "350 + 20% at 50% full")
+	_, err = svc.Start("gina", "SH1", []string{"B4", "Z9"})
+	expectErr(ErrBadInput, err, "unknown seat")
+	check(contains(svc.AvailableSeats("SH1"), "B4"), "a bad request leaves B4 free")
+	_, err = svc.Start("gina", "SH1", []string{"B4", "B4"})
+	expectErr(ErrBadInput, err, "duplicate seat")
+}
+
+// waitFor waits for the goroutines, but gives up after 10 seconds (like Java's awaitTermination)
+func waitFor(wg *sync.WaitGroup) bool {
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case &lt;-done:
+		return true
+	case &lt;-time.After(10 * time.Second):
+		return false
+	}
+}
+
+// 100 users want B2 and B3 at the same instant; 200 more grab random pairs. No seat may be sold twice.
+func race(mode string) {
+	clock := NewManualClock(startTime())
+	svc := NewBookingService(NewShowCatalog(), newInventory(mode, clock), SeatTypePricing{Base: base}, clock)
+	svc.AddShow(&amp;Show{ID: "SH2", Movie: Movie{ID: "M1", Title: "Packet Storm", Minutes: 128}, Screen: screen(),
+		Start: time.Date(2026, 11, 23, 21, 0, 0, 0, time.UTC)})
+
+	gate := make(chan struct{}) // closed = "go!" for every goroutine at once
+	var wg sync.WaitGroup
+	var won, lost atomic.Int32
+	for i := 0; i &lt; 100; i++ {
+		wg.Add(1)
+		go func(user string) {
+			defer wg.Done()
+			&lt;-gate
+			b, err := svc.Start(user, "SH2", []string{"B2", "B3"})
+			if err != nil {
+				lost.Add(1)
+				return
+			}
+			svc.Pay(b.ID, UpiPayment{VPA: user + "@upi"})
+			won.Add(1)
+		}(fmt.Sprintf("u%d", i))
+	}
+	close(gate)
+	check(waitFor(&amp;wg), "race finished")
+	fmt.Printf("== race on B2+B3: winners=%d losers=%d ==\n", won.Load(), lost.Load())
+	check(won.Load() == 1 &amp;&amp; lost.Load() == 99, "exactly one user gets B2+B3")
+
+	// random overlapping pairs: count how many times each seat is confirmed
+	ids := []string{"A1", "A2", "A3", "A4", "B1", "B4"}
+	var mu sync.Mutex
+	confirmed := []*Booking{}
+	var wg2 sync.WaitGroup
+	for i := 0; i &lt; 200; i++ {
+		a, b := ids[i%len(ids)], ids[(i*7+3)%len(ids)]
+		if a == b {
+			continue
+		}
+		wg2.Add(1)
+		go func(n int, a, b string) {
+			defer wg2.Done()
+			bk, err := svc.Start(fmt.Sprintf("r%d", n), "SH2", []string{a, b})
+			if err != nil {
+				return
+			}
+			if paid, err := svc.Pay(bk.ID, UpiPayment{VPA: "r@upi"}); err == nil &amp;&amp; paid.Status() == Confirmed {
+				mu.Lock()
+				confirmed = append(confirmed, bk)
+				mu.Unlock()
+			}
+		}(i, a, b)
+	}
+	check(waitFor(&amp;wg2), "pairs finished")
+	sold := map[string]int{}
+	for _, b := range confirmed {
+		for _, s := range b.SeatIDs() {
+			sold[s]++
+		}
+	}
+	once := true
+	for _, count := range sold {
+		if count != 1 {
+			once = false
+		}
+	}
+	// which pairs win depends on goroutine timing, so print only what must always be true
+	fmt.Printf("== random pairs: every seat sold at most once: %v ==\n", once)
+	check(once, "no seat sold twice")
+	check(len(svc.AvailableSeats("SH2")) == 8-2-len(sold), "inventory agrees with bookings")
+}</code></pre>
+      <p>Run: <code>go run .</code></p>
+<pre class="terminal"><code>######## inventory: pessimistic (lock per show) ########
+== 1. two users, overlapping seats ==
+  B1 alice [A1, A2] Rs 400 PENDING
+  rejected as expected: seat A2 is not available
+  B2 bob [A3, A4] Rs 400 PENDING
+== 2. alice pays within the hold ==
+  B1 alice [A1, A2] Rs 400 CONFIRMED | free now: [B1, B2, B3, B4]
+  rejected as expected: booking B1 is CONFIRMED
+== 3. bob waits 6 minutes (TTL is 5) ==
+  rejected as expected: hold expired for B2
+  carol takes A3 after bob's hold expired: B3 carol [A3] Rs 200 PENDING
+== 4. payment declined releases the seats ==
+  B4 dave [B1, B2] Rs 700 FAILED
+== 5. cancel a confirmed booking ==
+  B1 alice [A1, A2] Rs 400 CANCELLED | free now: [A1, A2, A4, B1, B2, B3, B4]
+  rejected as expected: booking B2: EXPIRED -&gt; CANCELLED not allowed
+== 6. demand pricing: +20% once 50% of seats are taken ==
+  B5 erin [A1, A2, A4] Rs 600 CONFIRMED
+  B6 frank [B3] Rs 420 PENDING
+  rejected as expected: no seat Z9
+  rejected as expected: duplicate seat in request
+== race on B2+B3: winners=1 losers=99 ==
+== random pairs: every seat sold at most once: true ==
+######## inventory: optimistic (CAS per seat) ########
+== 1. two users, overlapping seats ==
+  B1 alice [A1, A2] Rs 400 PENDING
+  rejected as expected: seat A2 is not available
+  B2 bob [A3, A4] Rs 400 PENDING
+== 2. alice pays within the hold ==
+  B1 alice [A1, A2] Rs 400 CONFIRMED | free now: [B1, B2, B3, B4]
+  rejected as expected: booking B1 is CONFIRMED
+== 3. bob waits 6 minutes (TTL is 5) ==
+  rejected as expected: hold expired for B2
+  carol takes A3 after bob's hold expired: B3 carol [A3] Rs 200 PENDING
+== 4. payment declined releases the seats ==
+  B4 dave [B1, B2] Rs 700 FAILED
+== 5. cancel a confirmed booking ==
+  B1 alice [A1, A2] Rs 400 CANCELLED | free now: [A1, A2, A4, B1, B2, B3, B4]
+  rejected as expected: booking B2: EXPIRED -&gt; CANCELLED not allowed
+== 6. demand pricing: +20% once 50% of seats are taken ==
+  B5 erin [A1, A2, A4] Rs 600 CONFIRMED
+  B6 frank [B3] Rs 420 PENDING
+  rejected as expected: no seat Z9
+  rejected as expected: duplicate seat in request
+== race on B2+B3: winners=1 losers=99 ==
+== random pairs: every seat sold at most once: true ==
+All 48 checks passed</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p><b>booking_service.h</b> - the catalogue and the hold / pay / cancel service.</p>
+<pre><code class="language-cpp">// booking_service.h: the catalogue and the hold / pay / cancel service.
+#pragma once
+#include &lt;algorithm&gt;
+#include &lt;atomic&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+#include "inventory.h"
+#include "model.h"
+#include "strategies.h"
+
+// Search side: which shows play where. Read-mostly.
+class ShowCatalog {
+    Mutex mu_;
+    std::map&lt;std::string, std::shared_ptr&lt;Show&gt;&gt; shows_;
+public:
+    void add(std::shared_ptr&lt;Show&gt; show) { Lock l(mu_); shows_[show-&gt;id] = show; }
+
+    std::shared_ptr&lt;Show&gt; get(const std::string&amp; showId) {
+        Lock l(mu_);
+        auto it = shows_.find(showId);
+        if (it == shows_.end()) throw std::invalid_argument("unknown show " + showId);
+        return it-&gt;second;
+    }
+
+    std::vector&lt;std::shared_ptr&lt;Show&gt;&gt; find(const std::string&amp; city, const std::string&amp; title) {
+        Lock l(mu_);
+        std::vector&lt;std::shared_ptr&lt;Show&gt;&gt; out;
+        for (auto&amp; kv : shows_)
+            if (kv.second-&gt;screen.city == city &amp;&amp; kv.second-&gt;movie.title == title) out.push_back(kv.second);
+        std::sort(out.begin(), out.end(), [](const std::shared_ptr&lt;Show&gt;&amp; a, const std::shared_ptr&lt;Show&gt;&amp; b) {
+            return a-&gt;start &lt; b-&gt;start;    // "2026-11-23 18:30" strings sort by time
+        });
+        return out;
+    }
+};
+
+// Booking side: hold -&gt; pay -&gt; confirm, or expire / fail / cancel.
+class BookingService {
+    ShowCatalog&amp; catalog_;
+    SeatInventory&amp; inventory_;
+    const Clock&amp; clock_;
+    Mutex pricingMu_;                                    // guards pricing_ (it can be swapped while bookings run)
+    std::shared_ptr&lt;PricingStrategy&gt; pricing_;
+    Mutex mu_;                                           // guards bookings_ and listeners_
+    std::map&lt;std::string, std::shared_ptr&lt;Booking&gt;&gt; bookings_;
+    std::vector&lt;BookingListener*&gt; listeners_;
+    std::atomic&lt;long long&gt; seq_;
+
+    static const Seat&amp; seatOf(const Show&amp; show, const std::string&amp; id) {
+        for (const Seat&amp; s : show.screen.seats) if (s.id == id) return s;
+        throw std::invalid_argument("no seat " + id);
+    }
+
+    std::shared_ptr&lt;PricingStrategy&gt; currentPricing() { Lock l(pricingMu_); return pricing_; }
+
+    void publish(Booking&amp; b) {
+        std::vector&lt;BookingListener*&gt; ls;
+        { Lock l(mu_); ls = listeners_; }
+        for (BookingListener* x : ls) x-&gt;onBookingChanged(b);
+    }
+
+public:
+    BookingService(ShowCatalog&amp; catalog, SeatInventory&amp; inventory, std::shared_ptr&lt;PricingStrategy&gt; pricing, const Clock&amp; clock)
+        : catalog_(catalog), inventory_(inventory), clock_(clock), pricing_(std::move(pricing)), seq_(0) {}
+
+    void setPricing(std::shared_ptr&lt;PricingStrategy&gt; p) { Lock l(pricingMu_); pricing_ = std::move(p); }
+    void addListener(BookingListener* l) { Lock g(mu_); listeners_.push_back(l); }
+    void addShow(std::shared_ptr&lt;Show&gt; show) { catalog_.add(show); inventory_.registerShow(*show); }
+
+    // Step 1: hold the seats for the TTL and quote a price. No money moves yet.
+    std::shared_ptr&lt;Booking&gt; start(const std::string&amp; userId, const std::string&amp; showId, const std::vector&lt;std::string&gt;&amp; seatIds) {
+        std::shared_ptr&lt;Show&gt; show = catalog_.get(showId);
+        double occupancy = inventory_.occupancy(*show);    // price on what the user saw
+        SeatHold hold = inventory_.hold(*show, seatIds, userId);
+        std::shared_ptr&lt;PricingStrategy&gt; pricing = currentPricing();
+        long long amount = 0;
+        for (const std::string&amp; id : hold.seatIds) amount += pricing-&gt;price(*show, seatOf(*show, id), occupancy);
+        std::shared_ptr&lt;Booking&gt; b = std::make_shared&lt;Booking&gt;("B" + std::to_string(++seq_), userId, show.get(), hold, amount);
+        Lock l(mu_);
+        bookings_[b-&gt;id] = b;
+        return b;
+    }
+
+    // Step 2: pay, then turn the hold into a booking. Expired holds never charge the user.
+    std::shared_ptr&lt;Booking&gt; pay(const std::string&amp; bookingId, PaymentStrategy&amp; payment) {
+        std::shared_ptr&lt;Booking&gt; b = get(bookingId);
+        Lock l(b-&gt;payMu);                                  // one payment attempt per booking at a time
+        if (b-&gt;status() != BookingStatus::PENDING)
+            throw NotAllowed("booking " + bookingId + " is " + statusName(b-&gt;status()));
+        if (clock_.now() &gt;= b-&gt;hold.expiresAt) {           // check BEFORE charging the user
+            inventory_.release(b-&gt;hold);
+            b-&gt;moveTo(BookingStatus::EXPIRED);
+            publish(*b);
+            throw HoldExpired("hold expired for " + bookingId);
+        }
+        if (!payment.pay(b-&gt;id, b-&gt;amount)) {
+            inventory_.release(b-&gt;hold);
+            b-&gt;moveTo(BookingStatus::FAILED);
+            publish(*b);
+            return b;
+        }
+        try {
+            inventory_.confirm(b-&gt;hold, b-&gt;id);
+        } catch (const HoldExpired&amp;) {
+            // money was taken but the seats are gone: refund (out of scope here) and report
+            b-&gt;moveTo(BookingStatus::EXPIRED);
+            publish(*b);
+            throw;
+        }
+        b-&gt;moveTo(BookingStatus::CONFIRMED);
+        publish(*b);
+        return b;
+    }
+
+    std::shared_ptr&lt;Booking&gt; cancel(const std::string&amp; bookingId) {
+        std::shared_ptr&lt;Booking&gt; b = get(bookingId);
+        Lock l(b-&gt;payMu);
+        b-&gt;moveTo(BookingStatus::CANCELLED);               // throws unless CONFIRMED
+        inventory_.cancel(*b-&gt;show, b-&gt;seatIds(), b-&gt;id);
+        publish(*b);
+        return b;
+    }
+
+    // user closed the page: give the seats back now instead of waiting for the TTL
+    void abandon(const std::string&amp; bookingId) {
+        std::shared_ptr&lt;Booking&gt; b = get(bookingId);
+        Lock l(b-&gt;payMu);
+        if (b-&gt;status() == BookingStatus::PENDING) {
+            inventory_.release(b-&gt;hold);
+            b-&gt;moveTo(BookingStatus::EXPIRED);
+            publish(*b);
+        }
+    }
+
+    std::vector&lt;std::string&gt; availableSeats(const std::string&amp; showId) { return inventory_.available(*catalog_.get(showId)); }
+
+    std::shared_ptr&lt;Booking&gt; get(const std::string&amp; bookingId) {
+        Lock l(mu_);
+        auto it = bookings_.find(bookingId);
+        if (it == bookings_.end()) throw std::invalid_argument("unknown booking " + bookingId);
+        return it-&gt;second;
+    }
+};</code></pre>
+      <p><b>main.cpp</b> - the demo. The Windows compiler used here (MinGW g++ 6.3) has no <code>std::thread</code>, so there the program uses a do-nothing lock, skips the two race tests and passes 38 checks. On Linux, build with <code>-pthread -DHAVE_STD_MUTEX</code> to get real locks and the race tests, as below (48 checks).</p>
+<pre><code class="language-cpp">// main.cpp: demo driver with checks, run once per inventory, plus two race tests.
+// Windows (MinGW g++ 6.3, no std::thread): g++ -std=c++14 -Wall -O2 main.cpp -o booking
+//   runs single-threaded with a do-nothing lock and skips the race tests.
+// Linux: g++ -std=c++14 -Wall -O2 -pthread -DHAVE_STD_MUTEX main.cpp -o booking
+//   real locks and the 100-thread + 200-thread race tests, same output as Java and Go.
+#include &lt;algorithm&gt;
+#include &lt;cstdlib&gt;
+#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+#ifdef HAVE_STD_MUTEX
+#include &lt;thread&gt;
+#endif
+#include "booking_service.h"
+
+static int checks = 0;
+
+static void check(bool ok, const std::string&amp; what) {
+    if (!ok) { std::cout &lt;&lt; "FAILED: " &lt;&lt; what &lt;&lt; "\n"; std::exit(1); }
+    checks++;
+}
+
+// the call must throw an exception of type E
+template &lt;typename E, typename F&gt;
+static void expectThrows(F fn, const std::string&amp; what) {
+    try {
+        fn();
+    } catch (const E&amp; e) {
+        check(true, what);
+        std::cout &lt;&lt; "  rejected as expected: " &lt;&lt; e.what() &lt;&lt; "\n";
+        return;
+    } catch (const std::exception&amp; e) {
+        check(false, what + " (got another error: " + e.what() + ")");
+    }
+    check(false, "expected an exception for " + what);
+}
+
+static Screen screen() {
+    std::vector&lt;Seat&gt; seats;
+    for (int i = 1; i &lt;= 4; i++) seats.push_back(Seat{"A" + std::to_string(i), SeatType::REGULAR});
+    for (int i = 1; i &lt;= 4; i++) seats.push_back(Seat{"B" + std::to_string(i), SeatType::PREMIUM});
+    return Screen{"S1", "Dojo Cinemas", "Bengaluru", seats};
+}
+
+static const std::map&lt;SeatType, long long&gt; BASE = {
+    {SeatType::REGULAR, 200}, {SeatType::PREMIUM, 350}, {SeatType::RECLINER, 600}};
+
+static const long long START = 1795435200;   // 2026-11-23 12:00:00 UTC in seconds
+
+static std::unique_ptr&lt;SeatInventory&gt; newInventory(const std::string&amp; mode, const Clock&amp; clock) {
+    if (mode == "pessimistic") return std::unique_ptr&lt;SeatInventory&gt;(new PessimisticSeatInventory(clock, 5 * 60));
+    return std::unique_ptr&lt;SeatInventory&gt;(new OptimisticSeatInventory(clock, 5 * 60));
+}
+
+static bool contains(const std::vector&lt;std::string&gt;&amp; list, const std::vector&lt;std::string&gt;&amp; want) {
+    for (const std::string&amp; w : want)
+        if (std::find(list.begin(), list.end(), w) == list.end()) return false;
+    return true;
+}
+
+static void scenario(ManualClock&amp; clock, SeatInventory&amp; inv) {
+    ShowCatalog catalog;
+    BookingService svc(catalog, inv, std::make_shared&lt;SeatTypePricing&gt;(BASE), clock);
+    NotificationService notifier;
+    svc.addListener(&amp;notifier);
+    Movie movie{"M1", "Packet Storm", 128};
+    svc.addShow(std::make_shared&lt;Show&gt;(Show{"SH1", movie, screen(), "2026-11-23 18:30"}));
+
+    std::cout &lt;&lt; "== 1. two users, overlapping seats ==\n";
+    auto alice = svc.start("alice", "SH1", {"A1", "A2"});
+    std::cout &lt;&lt; "  " &lt;&lt; alice-&gt;str() &lt;&lt; "\n";
+    check(alice-&gt;amount == 400, "2 regular seats = 400");
+    expectThrows&lt;SeatUnavailable&gt;([&amp;] { svc.start("bob", "SH1", {"A2", "A3"}); }, "A2 is held by alice");
+    check(contains(svc.availableSeats("SH1"), {"A3"}), "a failed multi-seat hold leaves no seat behind");
+    auto bob = svc.start("bob", "SH1", {"A3", "A4"});
+    std::cout &lt;&lt; "  " &lt;&lt; bob-&gt;str() &lt;&lt; "\n";
+
+    std::cout &lt;&lt; "== 2. alice pays within the hold ==\n";
+    UpiPayment aliceUpi("alice@upi");
+    svc.pay(alice-&gt;id, aliceUpi);
+    std::cout &lt;&lt; "  " &lt;&lt; alice-&gt;str() &lt;&lt; " | free now: " &lt;&lt; listString(svc.availableSeats("SH1")) &lt;&lt; "\n";
+    check(alice-&gt;status() == BookingStatus::CONFIRMED, "alice confirmed");
+    check(notifier.wasSent(alice-&gt;id, BookingStatus::CONFIRMED), "confirmation notified");
+    expectThrows&lt;NotAllowed&gt;([&amp;] { svc.pay(alice-&gt;id, aliceUpi); }, "paying twice");
+
+    std::cout &lt;&lt; "== 3. bob waits 6 minutes (TTL is 5) ==\n";
+    clock.advanceSeconds(6 * 60);
+    check(contains(svc.availableSeats("SH1"), {"A3", "A4"}), "expired hold counts as free, no sweeper needed");
+    CardPayment goodCard(false);
+    expectThrows&lt;HoldExpired&gt;([&amp;] { svc.pay(bob-&gt;id, goodCard); }, "late payment");
+    check(bob-&gt;status() == BookingStatus::EXPIRED, "bob expired");
+    auto carol = svc.start("carol", "SH1", {"A3"});
+    std::cout &lt;&lt; "  carol takes A3 after bob's hold expired: " &lt;&lt; carol-&gt;str() &lt;&lt; "\n";
+
+    std::cout &lt;&lt; "== 4. payment declined releases the seats ==\n";
+    auto dave = svc.start("dave", "SH1", {"B1", "B2"});
+    CardPayment badCard(true);
+    svc.pay(dave-&gt;id, badCard);
+    std::cout &lt;&lt; "  " &lt;&lt; dave-&gt;str() &lt;&lt; "\n";
+    check(dave-&gt;status() == BookingStatus::FAILED, "declined card -&gt; FAILED");
+    check(contains(svc.availableSeats("SH1"), {"B1", "B2"}), "seats back after failure");
+
+    std::cout &lt;&lt; "== 5. cancel a confirmed booking ==\n";
+    svc.cancel(alice-&gt;id);
+    std::cout &lt;&lt; "  " &lt;&lt; alice-&gt;str() &lt;&lt; " | free now: " &lt;&lt; listString(svc.availableSeats("SH1")) &lt;&lt; "\n";
+    check(alice-&gt;status() == BookingStatus::CANCELLED, "alice cancelled");
+    check(contains(svc.availableSeats("SH1"), {"A1", "A2"}), "cancel frees seats");
+    expectThrows&lt;NotAllowed&gt;([&amp;] { svc.cancel(bob-&gt;id); }, "cancel an expired booking");
+
+    std::cout &lt;&lt; "== 6. demand pricing: +20% once 50% of seats are taken ==\n";
+    svc.setPricing(std::make_shared&lt;DemandPricing&gt;(std::make_shared&lt;SeatTypePricing&gt;(BASE), 0.5, 20));
+    auto e1 = svc.start("erin", "SH1", {"A1", "A2", "A4"});    // occupancy before: 1/8
+    UpiPayment erinUpi("erin@upi");
+    svc.pay(e1-&gt;id, erinUpi);
+    auto f1 = svc.start("frank", "SH1", {"B3"});               // occupancy before: 4/8 = 50%
+    std::cout &lt;&lt; "  " &lt;&lt; e1-&gt;str() &lt;&lt; "\n  " &lt;&lt; f1-&gt;str() &lt;&lt; "\n";
+    check(e1-&gt;amount == 600, "3 x 200 before the threshold");
+    check(f1-&gt;amount == 420, "350 + 20% at 50% full");
+    expectThrows&lt;std::invalid_argument&gt;([&amp;] { svc.start("gina", "SH1", {"B4", "Z9"}); }, "unknown seat");
+    check(contains(svc.availableSeats("SH1"), {"B4"}), "a bad request leaves B4 free");
+    expectThrows&lt;std::invalid_argument&gt;([&amp;] { svc.start("gina", "SH1", {"B4", "B4"}); }, "duplicate seat");
+}
+
+#ifdef HAVE_STD_MUTEX
+// 100 users want B2 and B3 at the same instant; 200 more grab random pairs. No seat may be sold twice.
+static void race(const std::string&amp; mode) {
+    ManualClock clock(START);
+    std::unique_ptr&lt;SeatInventory&gt; inv = newInventory(mode, clock);
+    ShowCatalog catalog;
+    BookingService svc(catalog, *inv, std::make_shared&lt;SeatTypePricing&gt;(BASE), clock);
+    svc.addShow(std::make_shared&lt;Show&gt;(Show{"SH2", Movie{"M1", "Packet Storm", 128}, screen(), "2026-11-23 21:00"}));
+
+    std::atomic&lt;bool&gt; go(false);                   // every thread spins until this turns true
+    std::atomic&lt;int&gt; won(0), lost(0), finished(0);
+    std::vector&lt;std::thread&gt; threads;
+    for (int i = 0; i &lt; 100; i++) {
+        threads.emplace_back([&amp;, i] {
+            while (!go.load()) std::this_thread::yield();
+            std::string user = "u" + std::to_string(i);
+            try {
+                auto b = svc.start(user, "SH2", {"B2", "B3"});
+                UpiPayment upi(user + "@upi");
+                svc.pay(b-&gt;id, upi);
+                won++;
+            } catch (const SeatUnavailable&amp;) {
+                lost++;
+            }
+            finished++;
+        });
+    }
+    go = true;
+    for (std::thread&amp; t : threads) t.join();
+    check(finished.load() == 100, "race finished");
+    std::cout &lt;&lt; "== race on B2+B3: winners=" &lt;&lt; won.load() &lt;&lt; " losers=" &lt;&lt; lost.load() &lt;&lt; " ==\n";
+    check(won.load() == 1 &amp;&amp; lost.load() == 99, "exactly one user gets B2+B3");
+
+    // random overlapping pairs: count how many times each seat is confirmed
+    const std::vector&lt;std::string&gt; ids = {"A1", "A2", "A3", "A4", "B1", "B4"};
+    Mutex mu;
+    std::vector&lt;std::shared_ptr&lt;Booking&gt;&gt; confirmed;
+    std::vector&lt;std::thread&gt; pairs;
+    int started = 0;
+    std::atomic&lt;int&gt; done(0);
+    for (int n = 0; n &lt; 200; n++) {
+        std::string a = ids[n % ids.size()], b = ids[(n * 7 + 3) % ids.size()];
+        if (a == b) continue;
+        started++;
+        pairs.emplace_back([&amp;, n, a, b] {
+            try {
+                auto bk = svc.start("r" + std::to_string(n), "SH2", {a, b});
+                UpiPayment upi("r@upi");
+                if (svc.pay(bk-&gt;id, upi)-&gt;status() == BookingStatus::CONFIRMED) { Lock l(mu); confirmed.push_back(bk); }
+            } catch (const SeatUnavailable&amp;) {
+            }
+            done++;
+        });
+    }
+    for (std::thread&amp; t : pairs) t.join();
+    check(done.load() == started, "pairs finished");
+    std::map&lt;std::string, int&gt; sold;
+    for (auto&amp; b : confirmed) for (const std::string&amp; s : b-&gt;seatIds()) sold[s]++;
+    bool once = true;
+    for (auto&amp; kv : sold) if (kv.second != 1) once = false;
+    // which pairs win depends on thread timing, so print only what must always be true
+    std::cout &lt;&lt; "== random pairs: every seat sold at most once: " &lt;&lt; (once ? "true" : "false") &lt;&lt; " ==\n";
+    check(once, "no seat sold twice");
+    check(svc.availableSeats("SH2").size() == 8 - 2 - sold.size(), "inventory agrees with bookings");
+}
+#endif
+
+int main() {
+    for (std::string mode : {"pessimistic", "optimistic"}) {
+        ManualClock clock(START);
+        std::unique_ptr&lt;SeatInventory&gt; inv = newInventory(mode, clock);
+        std::cout &lt;&lt; "######## inventory: " &lt;&lt; inv-&gt;name() &lt;&lt; " ########\n";
+        scenario(clock, *inv);
+#ifdef HAVE_STD_MUTEX
+        race(mode);
+#else
+        std::cout &lt;&lt; "== race tests skipped: this compiler has no std::thread ==\n";
+#endif
+    }
+    std::cout &lt;&lt; "All " &lt;&lt; checks &lt;&lt; " checks passed\n";
+    return 0;
+}</code></pre>
+      <p>Build and run on Linux: <code>g++ -std=c++14 -Wall -O2 -pthread -DHAVE_STD_MUTEX main.cpp -o booking &amp;&amp; ./booking</code></p>
+<pre class="terminal"><code>######## inventory: pessimistic (lock per show) ########
+== 1. two users, overlapping seats ==
+  B1 alice [A1, A2] Rs 400 PENDING
+  rejected as expected: seat A2 is not available
+  B2 bob [A3, A4] Rs 400 PENDING
+== 2. alice pays within the hold ==
+  B1 alice [A1, A2] Rs 400 CONFIRMED | free now: [B1, B2, B3, B4]
+  rejected as expected: booking B1 is CONFIRMED
+== 3. bob waits 6 minutes (TTL is 5) ==
+  rejected as expected: hold expired for B2
+  carol takes A3 after bob's hold expired: B3 carol [A3] Rs 200 PENDING
+== 4. payment declined releases the seats ==
+  B4 dave [B1, B2] Rs 700 FAILED
+== 5. cancel a confirmed booking ==
+  B1 alice [A1, A2] Rs 400 CANCELLED | free now: [A1, A2, A4, B1, B2, B3, B4]
+  rejected as expected: booking B2: EXPIRED -&gt; CANCELLED not allowed
+== 6. demand pricing: +20% once 50% of seats are taken ==
+  B5 erin [A1, A2, A4] Rs 600 CONFIRMED
+  B6 frank [B3] Rs 420 PENDING
+  rejected as expected: no seat Z9
+  rejected as expected: duplicate seat in request
+== race on B2+B3: winners=1 losers=99 ==
+== random pairs: every seat sold at most once: true ==
+######## inventory: optimistic (CAS per seat) ########
+== 1. two users, overlapping seats ==
+  B1 alice [A1, A2] Rs 400 PENDING
+  rejected as expected: seat A2 is not available
+  B2 bob [A3, A4] Rs 400 PENDING
+== 2. alice pays within the hold ==
+  B1 alice [A1, A2] Rs 400 CONFIRMED | free now: [B1, B2, B3, B4]
+  rejected as expected: booking B1 is CONFIRMED
+== 3. bob waits 6 minutes (TTL is 5) ==
+  rejected as expected: hold expired for B2
+  carol takes A3 after bob's hold expired: B3 carol [A3] Rs 200 PENDING
+== 4. payment declined releases the seats ==
+  B4 dave [B1, B2] Rs 700 FAILED
+== 5. cancel a confirmed booking ==
+  B1 alice [A1, A2] Rs 400 CANCELLED | free now: [A1, A2, A4, B1, B2, B3, B4]
+  rejected as expected: booking B2: EXPIRED -&gt; CANCELLED not allowed
+== 6. demand pricing: +20% once 50% of seats are taken ==
+  B5 erin [A1, A2, A4] Rs 600 CONFIRMED
+  B6 frank [B3] Rs 420 PENDING
+  rejected as expected: no seat Z9
+  rejected as expected: duplicate seat in request
+== race on B2+B3: winners=1 losers=99 ==
+== random pairs: every seat sold at most once: true ==
+All 48 checks passed</code></pre>
+    </div>
+  </div>
+  <h3>What the demo shows</h3>
+  <p>What this code does (all three languages):</p>
+  <ul>
+    <li><b>Step 1</b>: Alice holds A1 and A2 for Rs 400. Bob asks for A2 and A3 and is refused, and A3 stays free (all or nothing). Bob then holds A3 and A4.</li>
+    <li><b>Step 2</b>: Alice pays in time and is CONFIRMED. A second "Pay" on the same booking is refused.</li>
+    <li><b>Step 3</b>: the clock moves 6 minutes. Bob's hold has run out, so his late payment is refused before any money moves, and Carol can take A3.</li>
+    <li><b>Step 4</b>: Dave's card is refused, so his booking is FAILED and B1, B2 are free again at once.</li>
+    <li><b>Step 5</b>: Alice cancels, which frees A1 and A2. Cancelling Bob's expired booking is refused.</li>
+    <li><b>Step 6</b>: demand pricing. Erin pays the normal price (the show is 1/8 full). Frank's premium seat costs 350 + 20% = Rs 420 because the show is now 4/8 = 50% full. An unknown seat and a repeated seat are refused, and B4 stays free.</li>
+    <li><b>Race tests</b>: 100 users want B2 and B3 at the same instant; exactly one wins. Then 200 users grab random overlapping pairs; no seat is ever sold twice, and the free-seat count matches the bookings. Which pairs win changes from run to run, so the program prints only what must always be true.</li>
+  </ul>

@@ -1,0 +1,276 @@
+
+        <h2>The booking transaction in code</h2>
+        <p>Two operations. <code>assignAnySeat</code> uses <code>SKIP LOCKED</code> inside a transaction. <code>pickSeat</code> ("I want 14C") is one conditional update and needs no explicit transaction; it is explained in the <a href="#specific-seat">next section</a>.</p>
+        <p>These functions talk to a real database, so they compile but need PostgreSQL to run. Java uses <b>JDBC</b> (Java Database Connectivity: Java's standard database interface), Go uses the standard <code>database/sql</code> package, and C++ uses <b>libpq</b> (PostgreSQL's own C client library).</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.sql.*;
+
+public class CheckIn {
+    // One rule for "free", used by every write path: nobody has the seat, it is not
+    // blocked (crew, exit row), and no live hold is on it (someone may be paying).
+    static final String FREE = "passenger_id IS NULL AND blocked = FALSE "
+            + "AND (held_until IS NULL OR held_until &lt; now())";
+
+    private final Connection conn; // in a real app: borrowed from a connection pool per request
+
+    public CheckIn(Connection conn) {
+        this.conn = conn;
+    }
+
+    // The passenger's current seat on this flight, or null.
+    String currentSeat(long flightId, long passengerId) throws SQLException {
+        try (PreparedStatement q = conn.prepareStatement(
+                "SELECT seat_no FROM seats WHERE flight_id = ? AND passenger_id = ?")) {
+            q.setLong(1, flightId);
+            q.setLong(2, passengerId);
+            try (ResultSet rs = q.executeQuery()) {
+                return rs.next() ? rs.getString(1) : null;
+            }
+        }
+    }
+
+    // "Give me any seat". Returns the seat number, or null when no free seat is left.
+    // Safe to retry: a passenger who already has a seat gets that seat back.
+    public String assignAnySeat(long flightId, long passengerId) throws SQLException {
+        String mine = currentSeat(flightId, passengerId); // a retry after a lost reply
+        if (mine != null) return mine;
+        conn.setAutoCommit(false); // start a transaction
+        try {
+            String seat = null;
+            try (PreparedStatement q = conn.prepareStatement(
+                    "SELECT seat_no FROM seats WHERE flight_id = ? AND " + FREE
+                    + " ORDER BY seat_no LIMIT 1 FOR UPDATE SKIP LOCKED")) {
+                q.setLong(1, flightId);
+                try (ResultSet rs = q.executeQuery()) {
+                    if (rs.next()) seat = rs.getString(1);
+                }
+            }
+            if (seat == null) { // flight full (or every free row is locked right now)
+                conn.rollback();
+                return null;
+            }
+            try (PreparedStatement u = conn.prepareStatement(
+                    "UPDATE seats SET passenger_id = ? WHERE flight_id = ? AND seat_no = ?")) {
+                u.setLong(1, passengerId);
+                u.setLong(2, flightId);
+                u.setString(3, seat);
+                u.executeUpdate();
+            }
+            conn.commit(); // the row lock is released here
+            return seat;
+        } catch (SQLException e) {
+            conn.rollback(); // undo everything and release the lock
+            if ("23505".equals(e.getSQLState())) { // unique violation: a parallel retry won
+                String again = currentSeat(flightId, passengerId);
+                if (again != null) return again;
+            }
+            throw e;
+        } finally {
+            conn.setAutoCommit(true); // give the connection back to the pool in its normal state
+        }
+    }
+
+    // "I want 14C". One conditional update: true = the seat is yours, false = taken, held or blocked.
+    public boolean pickSeat(long flightId, String seatNo, long passengerId) throws SQLException {
+        conn.setAutoCommit(true); // a single statement is its own transaction
+        try (PreparedStatement u = conn.prepareStatement(
+                "UPDATE seats SET passenger_id = ? "
+                + "WHERE flight_id = ? AND seat_no = ? "
+                + "AND (passenger_id = ? OR (" + FREE + "))")) { // already mine, or free
+            u.setLong(1, passengerId);
+            u.setLong(2, flightId);
+            u.setString(3, seatNo);
+            u.setLong(4, passengerId);
+            return u.executeUpdate() == 1; // rows changed: 1 = yours (safe to retry), 0 = not free
+        }
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package checkin
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+)
+
+// ErrFull means no free seat was found.
+var ErrFull = errors.New("no free seat")
+
+// free is the one rule for "free", used by every write path: nobody has the seat,
+// it is not blocked (crew, exit row), and no live hold is on it (someone may be paying).
+const free = `passenger_id IS NULL AND blocked = FALSE
+		AND (held_until IS NULL OR held_until &lt; now())`
+
+// currentSeat returns the passenger's seat on this flight, or "" if none.
+func currentSeat(ctx context.Context, db *sql.DB, flightID, passengerID int64) (string, error) {
+	var seat string
+	err := db.QueryRowContext(ctx,
+		`SELECT seat_no FROM seats WHERE flight_id = $1 AND passenger_id = $2`,
+		flightID, passengerID).Scan(&amp;seat)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return seat, err
+}
+
+// AssignAnySeat gives the passenger any free seat ("give me any seat").
+// Safe to retry: a passenger who already has a seat gets that seat back.
+func AssignAnySeat(ctx context.Context, db *sql.DB, flightID, passengerID int64) (string, error) {
+	if mine, err := currentSeat(ctx, db, flightID, passengerID); err != nil || mine != "" {
+		return mine, err // a retry after a lost reply (or a read error)
+	}
+	tx, err := db.BeginTx(ctx, nil) // start a transaction
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback() // does nothing after a successful Commit
+
+	var seat string
+	err = tx.QueryRowContext(ctx, `
+		SELECT seat_no FROM seats
+		WHERE flight_id = $1 AND `+free+`
+		ORDER BY seat_no LIMIT 1
+		FOR UPDATE SKIP LOCKED`, flightID).Scan(&amp;seat)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrFull // flight full (or every free row is locked right now)
+	}
+	if err != nil {
+		return "", err
+	}
+	_, err = tx.ExecContext(ctx,
+		`UPDATE seats SET passenger_id = $1 WHERE flight_id = $2 AND seat_no = $3`,
+		passengerID, flightID, seat)
+	if err != nil {
+		tx.Rollback() // maybe a unique violation: a parallel retry already won
+		if again, err2 := currentSeat(ctx, db, flightID, passengerID); err2 == nil &amp;&amp; again != "" {
+			return again, nil
+		}
+		return "", err
+	}
+	return seat, tx.Commit() // the row lock is released here
+}
+
+// PickSeat tries to take one chosen seat. true = yours, false = taken, held or blocked.
+// Safe to retry: "already mine" also counts as success.
+func PickSeat(ctx context.Context, db *sql.DB, flightID int64, seatNo string, passengerID int64) (bool, error) {
+	res, err := db.ExecContext(ctx, `
+		UPDATE seats SET passenger_id = $1
+		WHERE flight_id = $2 AND seat_no = $3
+		AND (passenger_id = $1 OR (`+free+`))`, // already mine, or free
+		passengerID, flightID, seatNo)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected() // 1 = won, 0 = not free
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;libpq-fe.h&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+
+// Frees the PGresult when it goes out of scope.
+struct Result {
+    PGresult* r;
+    explicit Result(PGresult* x) : r(x) {}
+    ~Result() { PQclear(r); }
+    Result(const Result&amp;) = delete;
+    Result&amp; operator=(const Result&amp;) = delete;
+};
+
+// One rule for "free", used by every write path: nobody has the seat, it is not
+// blocked (crew, exit row), and no live hold is on it (someone may be paying).
+static const std::string FREE =
+    "passenger_id IS NULL AND blocked = FALSE "
+    "AND (held_until IS NULL OR held_until &lt; now())";
+
+static void check(PGconn* conn, const Result&amp; res, ExecStatusType want) {
+    if (PQresultStatus(res.r) != want) throw std::runtime_error(PQerrorMessage(conn));
+}
+
+static void run(PGconn* conn, const char* sql) {
+    Result res(PQexec(conn, sql));
+    check(conn, res, PGRES_COMMAND_OK);
+}
+
+// The passenger's current seat on this flight, or "".
+static std::string currentSeat(PGconn* conn, const std::string&amp; f, const std::string&amp; p) {
+    const char* args[2] = {f.c_str(), p.c_str()};
+    Result sel(PQexecParams(conn,
+        "SELECT seat_no FROM seats WHERE flight_id = $1 AND passenger_id = $2",
+        2, nullptr, args, nullptr, nullptr, 0));
+    check(conn, sel, PGRES_TUPLES_OK);
+    return PQntuples(sel.r) == 0 ? "" : PQgetvalue(sel.r, 0, 0);
+}
+
+// "Give me any seat". Returns the seat number, or "" when no free seat is left.
+// Safe to retry: a passenger who already has a seat gets that seat back.
+std::string assignAnySeat(PGconn* conn, long long flightId, long long passengerId) {
+    std::string f = std::to_string(flightId), p = std::to_string(passengerId);
+    std::string mine = currentSeat(conn, f, p); // a retry after a lost reply
+    if (!mine.empty()) return mine;
+    run(conn, "BEGIN"); // start a transaction
+    try {
+        const char* selArgs[1] = {f.c_str()};
+        std::string sql = "SELECT seat_no FROM seats WHERE flight_id = $1 AND " + FREE +
+                          " ORDER BY seat_no LIMIT 1 FOR UPDATE SKIP LOCKED";
+        Result sel(PQexecParams(conn, sql.c_str(), 1, nullptr, selArgs, nullptr, nullptr, 0));
+        check(conn, sel, PGRES_TUPLES_OK);
+        if (PQntuples(sel.r) == 0) { // flight full (or every free row is locked right now)
+            run(conn, "ROLLBACK");
+            return "";
+        }
+        std::string seat = PQgetvalue(sel.r, 0, 0);
+
+        const char* updArgs[3] = {p.c_str(), f.c_str(), seat.c_str()};
+        Result upd(PQexecParams(conn,
+            "UPDATE seats SET passenger_id = $1 WHERE flight_id = $2 AND seat_no = $3",
+            3, nullptr, updArgs, nullptr, nullptr, 0));
+        check(conn, upd, PGRES_COMMAND_OK);
+
+        run(conn, "COMMIT"); // the row lock is released here
+        return seat;
+    } catch (...) {
+        PQclear(PQexec(conn, "ROLLBACK")); // undo everything and release the lock
+        std::string again = currentSeat(conn, f, p); // maybe a parallel retry already won
+        if (!again.empty()) return again;
+        throw;
+    }
+}
+
+// "I want 14C". One conditional update: true = yours, false = taken, held or blocked.
+// Safe to retry: "already mine" also counts as success.
+bool pickSeat(PGconn* conn, long long flightId, const std::string&amp; seatNo, long long passengerId) {
+    std::string f = std::to_string(flightId), p = std::to_string(passengerId);
+    const char* args[3] = {p.c_str(), f.c_str(), seatNo.c_str()};
+    std::string sql = "UPDATE seats SET passenger_id = $1 "
+                      "WHERE flight_id = $2 AND seat_no = $3 "
+                      "AND (passenger_id = $1 OR (" + FREE + "))"; // already mine, or free
+    Result upd(PQexecParams(conn, sql.c_str(), 3, nullptr, args, nullptr, nullptr, 0));
+    check(conn, upd, PGRES_COMMAND_OK);
+    return std::string(PQcmdTuples(upd.r)) == "1"; // rows changed: "1" = won, "0" = not free
+}</code></pre>
+  </div>
+</div>
+        <p><b>Build lines:</b> Java <code>javac CheckIn.java</code> (add your database's JDBC driver jar to the classpath to run it); Go <code>go build</code> (add a driver such as <code>github.com/jackc/pgx/v5/stdlib</code> to run it); C++ <code>g++ -std=c++14 checkin.cpp -lpq</code>.</p>
+        <ul>
+          <li><b>Start a transaction</b> (<code>setAutoCommit(false)</code>, <code>BeginTx</code>, <code>BEGIN</code>): the lock taken by <code>FOR UPDATE</code> lives until <code>COMMIT</code> or <code>ROLLBACK</code>. Without a transaction, each statement commits alone and the lock is gone before the <code>UPDATE</code> runs.</li>
+          <li><b>One rule for "free".</b> The constant <code>FREE</code> (<code>free</code> in Go) holds the whole rule: no passenger, not blocked, no live hold. Both the SKIP LOCKED query and the conditional update use it, so no path can hand out a held or blocked seat.</li>
+          <li><b>Safe to retry.</b> <code>assignAnySeat</code> first looks for the passenger's current seat and returns it. Without that, a retry after a lost reply would pick a second seat and fail on the unique index, and the passenger would see an error although they have a seat. If two retries race, the loser gets the unique-violation error (SQLSTATE <code>23505</code>), rolls back, and returns the seat the winner saved.</li>
+          <li><b><code>pickSeat</code> is safe to retry.</b> Its condition is "already mine, <em>or</em> free by the whole rule", so a retry after a lost reply returns true again, and a retry can never take a blocked or held seat.</li>
+          <li><b>A passenger who already has another seat.</b> If Priya holds 12A and picks 14C, the update hits the <code>one_seat_each</code> unique index and fails with SQLSTATE <code>23505</code>. The demo does not catch it; real code should either check <code>currentSeat</code> first or, on 23505, route to the seat-swap transaction (lock both rows sorted, clear the old seat, take the new one; see <a href="#deadlocks">deadlocks</a>), so the user sees "moved to 14C" and not a server error.</li>
+          <li><b>Reset the connection.</b> The Java <code>finally</code> block sets <code>autoCommit</code> back to true, so the next request that borrows this connection from the pool does not run inside a forgotten transaction.</li>
+          <li><b>Keep the transaction short.</b> Find, update, commit: nothing else. No calls to a payment provider, no emails, no waiting for the user while the lock is held.</li>
+          <li><b>Always roll back on error</b> (the <code>catch</code> blocks and Go's <code>defer tx.Rollback()</code>), so a failed request never leaves a row locked.</li>
+          <li><b>Placeholders.</b> JDBC uses <code>?</code>. PostgreSQL drivers in Go and libpq use <code>$1, $2</code>; the Go MySQL driver uses <code>?</code>. The SQL text itself (<code>LIMIT 1 FOR UPDATE SKIP LOCKED</code>) is the same in PostgreSQL and MySQL 8.</li>
+          <li><b>The unique index is the safety net.</b> If a bug ever tried to give passenger 981 a second seat, the <code>UPDATE</code> would fail with a unique-violation error instead of silently doing it.</li>
+          <li><b>The connection pool size</b> sets the real parallelism (worked example 2). Many small transactions on 20 connections beat 200 connections fighting for the database's CPU.</li>
+        </ul>
+      

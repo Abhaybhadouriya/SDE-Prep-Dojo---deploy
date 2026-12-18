@@ -1,0 +1,145 @@
+
+        <h2>Online DDL: which ALTERs are cheap, which rewrite the table</h2>
+        <p><b>A tiny example first.</b> Adding a new, empty notes column to a table is like adding a new column to a paper register: you only change the header row. Changing the type of an existing column is like rewriting every page in the new format. The first takes a second. The second takes hours on a big table.</p>
+        <p>The database's own catalogue of tables and columns is called <strong>metadata</strong>. A <b>metadata-only</b> change edits only that catalogue, so it is instant whatever the table size. A <b>table rewrite</b> copies every row.</p>
+        <p>In the table, MySQL means its default storage engine, <b>InnoDB</b> (the part of MySQL that stores rows and indexes on disk).</p>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Change</th><th>PostgreSQL 11+</th><th>MySQL 8.0</th><th>Safe way (big table)</th></tr></thead>
+            <tbody>
+              <tr><td>Add a nullable column</td><td>Metadata only</td><td>Instant (<code>ALGORITHM=INSTANT</code>, 8.0.12+)</td><td>Just do it, with a short lock timeout</td></tr>
+              <tr><td>Add a column with a constant default</td><td>Metadata only (default stored once)</td><td>Instant</td><td>Same</td></tr>
+              <tr><td>Add a column with a per-row default (e.g. <code>gen_random_uuid()</code>)</td><td>Rewrites the table</td><td>Not instant</td><td>Add nullable, then backfill in batches</td></tr>
+              <tr><td>Change a column type (INT to BIGINT)</td><td>Rewrites the table, blocks reads and writes</td><td>Table copy (<code>ALGORITHM=COPY</code>), blocks writes</td><td>gh-ost / pt-online-schema-change, or expand/contract</td></tr>
+              <tr><td>Add an index</td><td><code>CREATE INDEX CONCURRENTLY</code>: no write block, slower</td><td>Online (<code>LOCK=NONE</code>): writes continue</td><td>Run off-peak; watch disk and replica lag</td></tr>
+              <tr><td>Make a column NOT NULL</td><td>Scans the whole table under an exclusive lock</td><td>Rebuilds the table</td><td>PostgreSQL: add <code>CHECK (...) NOT VALID</code>, then <code>VALIDATE</code>, then <code>SET NOT NULL</code></td></tr>
+              <tr><td>Rename a column</td><td>Metadata only</td><td>Instant</td><td><b>Never in place</b>: instant for the database, instantly broken for every running reader</td></tr>
+              <tr><td>Drop a column</td><td>Metadata only (space freed later)</td><td>Instant from 8.0.29</td><td>Only as the last, contract step</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>An <a href="{{BASE}}interview/glossary#index">index</a> is a sorted lookup structure, like the index at the back of a book. <code>CREATE INDEX CONCURRENTLY</code> builds it without blocking writes, but it cannot run inside a transaction, takes longer, and if it fails it leaves an <code>INVALID</code> index behind. Drop that index and try again.</p>
+        <p><b>Making a column NOT NULL safely in PostgreSQL</b> (each step takes only a short lock):</p>
+<pre><code class="language-sql">ALTER TABLE users ADD CONSTRAINT first_name_nn CHECK (first_name IS NOT NULL) NOT VALID;  -- new rows only, instant
+ALTER TABLE users VALIDATE CONSTRAINT first_name_nn;     -- scans old rows, but writes keep going
+ALTER TABLE users ALTER COLUMN first_name SET NOT NULL;  -- PostgreSQL 12+ trusts the valid check: no scan
+ALTER TABLE users DROP CONSTRAINT first_name_nn;</code></pre>
+        <p class="small">PostgreSQL 18 and later can do this directly: <code>ALTER TABLE users ADD CONSTRAINT first_name_nn NOT NULL first_name NOT VALID;</code> then <code>VALIDATE CONSTRAINT first_name_nn</code>. The CHECK workaround above is for versions 12-17.</p>
+        <h3>The lock queue: how a 1-millisecond change causes an outage</h3>
+        <p>Every <code>ALTER TABLE</code>, even an instant one, needs a short <b>exclusive lock</b> on the table (a "nobody else touch this" sign). If a long transaction (say a 40-second report) already holds the table, the <code>ALTER</code> waits. And here is the trap: <b>every new query on that table now queues behind the waiting <code>ALTER</code></b>, even simple reads.</p>
+        <div class="stepper" data-stepper>
+          <svg viewBox="0 0 860 240" role="img" aria-label="The lock queue in four steps: a 40-second report holds the users table; an ALTER TABLE waits for its exclusive lock; every new SELECT and UPDATE queues behind the ALTER and the pool of 400 connections fills in 0.2 seconds; with lock_timeout 2 seconds the ALTER gives up and the queue drains">
+            <rect class="box db" x="20" y="70" width="140" height="74"/>
+            <text class="label" x="90" y="98">users table</text>
+            <text class="label small" x="90" y="120">2,000 queries/s</text>
+            <g data-step="1">
+              <rect class="box queue" x="190" y="70" width="150" height="74"/>
+              <text class="label" x="265" y="94">Report</text>
+              <text class="label small" x="265" y="114">holds the table</text>
+              <text class="label small" x="265" y="132">for 40 s</text>
+              <path class="arrow" d="M190 107 L166 107"/>
+            </g>
+            <g data-step="2">
+              <rect class="box svc" x="370" y="70" width="150" height="74"/>
+              <text class="label" x="445" y="94">ALTER TABLE</text>
+              <text class="label small" x="445" y="114">needs exclusive lock</text>
+              <text class="label small" x="445" y="132">waits</text>
+              <path class="arrow" d="M370 107 L346 107"/>
+            </g>
+            <g data-step-only="3">
+              <rect class="box fail" x="550" y="70" width="290" height="74"/>
+              <text class="label" x="695" y="94">SELECT, UPDATE, SELECT ...</text>
+              <text class="label small" x="695" y="114">every new query waits</text>
+              <text class="label small" x="695" y="132">behind the ALTER</text>
+              <path class="arrow bad" d="M550 107 L526 107"/>
+              <text class="label bad" x="430" y="180">0.2 s: all 400 pool connections stuck</text>
+              <text class="label small bad" x="430" y="206">40 s x 2,000 = 80,000 failed requests</text>
+            </g>
+            <g data-step-only="4">
+              <path class="arrow bad none thick" d="M380 78 L510 136 M510 78 L380 136"/>
+              <rect class="box ok" x="550" y="70" width="290" height="74"/>
+              <text class="label" x="695" y="94">SELECT, UPDATE, SELECT ...</text>
+              <text class="label small" x="695" y="114">reach the table again</text>
+              <text class="label small" x="695" y="132">(the report only reads)</text>
+              <text class="label ok" x="430" y="180">lock_timeout = 2s: ALTER gives up, queue drains</text>
+              <text class="label small" x="430" y="206">worst case a 2 s slowdown; retry the ALTER a minute later</text>
+            </g>
+          </svg>
+          <ol class="stepper-captions">
+            <li><b>A long reader.</b> A 40-second report is running a transaction on <code>users</code>. Normal queries share the table with it without trouble.</li>
+            <li><b>The ALTER arrives.</b> It needs a short exclusive lock, so it must wait until the report finishes.</li>
+            <li><b>The queue.</b> Every new query lines up behind the waiting ALTER. At 2,000 queries a second the 400-connection pool is full in 0.2 s: an outage.</li>
+            <li><b>The fix.</b> With <code>lock_timeout = '2s'</code> the ALTER gives up after 2 s, the waiting queries run, and a script retries the ALTER later.</li>
+          </ol>
+        </div>
+        <ol class="steps">
+          <li><strong>Traffic.</strong> The table gets 2,000 queries per second.</li>
+          <li><strong>Connections.</strong> The app has a pool of 400 database connections (see <a href="{{BASE}}hld/hld-20">connection pooling</a>).</li>
+          <li><strong>How fast the pool fills.</strong> 400 connections / 2,000 queries per second = <b>0.2 seconds</b>. After 0.2 s every connection is stuck waiting behind the <code>ALTER</code>.</li>
+          <li><strong>How long it lasts.</strong> Until the 40-second report ends: 40 s x 2,000 = <b>80,000 requests</b> that time out or fail. A full outage, caused by a change that itself takes 1 ms.</li>
+          <li><strong>The fix.</strong> <code>SET lock_timeout = '2s'</code> (PostgreSQL) or a low <code>lock_wait_timeout</code> (MySQL). Now the <code>ALTER</code> gives up after 2 s, the queue drains, and the script retries a minute later. Worst case: a 2-second slowdown, not a 40-second outage. Also stop long transactions before a migration.</li>
+        </ol>
+        <h3>Online schema change tools for MySQL: pt-osc and gh-ost</h3>
+        <p>When a change would rewrite a big MySQL table, these tools do the rewrite <em>beside</em> the live table:</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 860 300" role="img" aria-label="gh-ost copies rows into a ghost table, applies live changes from the binlog, pauses on replica lag and swaps tables with an atomic rename">
+            <rect class="box client" x="30" y="40" width="150" height="50"/>
+            <text class="label small" x="105" y="60">App (unchanged)</text>
+            <text class="label small" x="105" y="78">reads + writes</text>
+            <rect class="box db" x="260" y="40" width="180" height="50"/>
+            <text class="label small" x="350" y="60">orders</text>
+            <text class="label small mono" x="350" y="78">id INT</text>
+            <rect class="box queue" x="260" y="190" width="180" height="50"/>
+            <text class="label small" x="350" y="210">binlog</text>
+            <text class="label small" x="350" y="228">log of every row change</text>
+            <rect class="box svc" x="520" y="115" width="130" height="50"/>
+            <text class="label" x="585" y="141">gh-ost</text>
+            <rect class="box db" x="690" y="40" width="150" height="50"/>
+            <text class="label small mono" x="765" y="60">_orders_gho</text>
+            <text class="label small mono" x="765" y="78">id BIGINT</text>
+            <rect class="box db" x="690" y="190" width="150" height="50"/>
+            <text class="label small" x="765" y="210">replica</text>
+            <text class="label small" x="765" y="228">lag too high?</text>
+            <path class="arrow" d="M180 65 L258 65"/>
+            <path class="arrow" d="M350 90 L350 188"/>
+            <path class="arrow" d="M440 75 L518 128"/>
+            <path class="arrow kafka" d="M440 215 L518 152"/>
+            <path class="arrow ok" d="M650 128 L688 75"/>
+            <path class="arrow dashed" d="M688 210 L652 155"/>
+            <text class="label small left" x="358" y="140">each change</text>
+            <text class="label small" x="480" y="90">1. copy rows</text>
+            <text class="label small" x="480" y="106">in chunks</text>
+            <text class="label small" x="480" y="190">2. apply live</text>
+            <text class="label small" x="480" y="206">changes</text>
+            <text class="label small" x="680" y="270">3. pause the copy</text>
+            <circle class="packet" r="6"><animateMotion dur="3s" repeatCount="indefinite" path="M440 75 L520 128 L650 128 L690 75"/></circle>
+            <text class="label small" x="350" y="285">4. Cut-over: rename orders away and _orders_gho to orders in one atomic step</text>
+          </svg>
+          <figcaption>gh-ost builds a "ghost" copy with the new schema, keeps it in step by reading the change log, pauses when replicas fall behind, and finally swaps the two tables in one rename.</figcaption>
+        </figure>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th></th><th>pt-online-schema-change (Percona)</th><th>gh-ost (GitHub)</th></tr></thead>
+            <tbody>
+              <tr><td>How it copies old rows</td><td>Into a new table, in chunks</td><td>Into a "ghost" table, in chunks</td></tr>
+              <tr><td>How it catches live changes</td><td><b>Triggers</b> on the original table (small programs the database runs on every insert, update, delete)</td><td>Reads the <b>binlog</b> (MySQL's log of row changes), like a replica would. No triggers.</td></tr>
+              <tr><td>Extra load on writes</td><td>Every app write also fires a trigger write, inside the same transaction</td><td>None inside the app's transaction; applied later, asynchronously</td></tr>
+              <tr><td>Pause</td><td>Can pause the copy, but triggers keep firing</td><td>True pause: copy and apply both stop (throttles on replica lag)</td></tr>
+              <tr><td>Finish</td><td>Atomic table rename</td><td>Atomic table rename; the cut-over can be postponed until you say go</td></tr>
+              <tr><td>Watch out</td><td>Triggers on very busy tables can add lock waits</td><td>Needs the binlog in row mode (it logs each changed row, not the SQL statement); limited support for foreign keys (columns in other tables that point at this table's rows)</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>For PostgreSQL, the usual route is expand/contract by hand, using the cheap changes from the table above; newer tools such as pgroll automate the expand/contract steps.</p>
+        <h3>Worked example: INT to BIGINT on 2 billion rows</h3>
+        <p>Your <code>orders.id</code> is a 32-bit <code>INT</code>. Its largest value is 2<sup>31</sup> - 1 = 2,147,483,647. When the counter passes that, every insert fails.</p>
+        <ol class="steps">
+          <li><strong>How long do we have?</strong> The largest id today is 2,000,000,000. Room left: 2,147,483,647 - 2,000,000,000 = 147,483,647 ids. At 1.6 million new orders a day: 147,483,647 / 1,600,000 = <b>about 92 days</b>. Three months.</li>
+          <li><strong>Why not a plain ALTER?</strong> Changing the type rewrites all 2 billion rows while blocking writes. At, say, 20,000 rows per second that is 2,000,000,000 / 20,000 = 100,000 s = <b>about 28 hours</b> of no new orders. Not an option.</li>
+          <li><strong>gh-ost instead.</strong> The same copy runs beside the live table, throttled, so it may take longer (a day or two), but the site stays up the whole time.</li>
+          <li><strong>Disk.</strong> The ghost table is a full copy. If a row is about 200 bytes: 2,000,000,000 x 200 bytes = 400 GB of free disk needed during the copy.</li>
+          <li><strong>Growth.</strong> BIGINT is 8 bytes instead of 4: 4 extra bytes x 2 billion rows = <b>8 GB</b> more in the primary key. In InnoDB (MySQL's default storage engine) every <b>secondary index</b> (any index other than the primary key) also stores the primary key, so with 3 secondary indexes add 3 x 8 GB = 24 GB more: <b>about 32 GB</b> in total.</li>
+          <li><strong>The parts people forget.</strong> Every <b>foreign key</b> (a column in another table that points to <code>orders.id</code>) must widen first. So must every client that stores the id as a 32-bit number: other services, event schemas, and old mobile apps. Widen the readers first, then the table (the N/N-1 rule again). One more trap: gh-ost refuses tables that have, or are referenced by, foreign keys. If <code>orders.id</code> is referenced, either use pt-online-schema-change with <code>--alter-foreign-keys-method=rebuild_constraints</code> (it must also rebuild each child table), or do expand/contract by hand (add <code>id_new BIGINT</code>, dual write, backfill, then move the children's foreign key columns the same way). Many teams drop foreign key constraints at this scale and check integrity in the application.</li>
+        </ol>
+        <div class="bridge"><h4>In real life</h4><p>Moving a shop to a bigger building without closing. You set up the new shop next door, copy the stock over a little at a time, and every sale in the old shop is also noted for the new one. On the last night you swap the signs in one go. Customers walk into the new shop without noticing.</p></div>
+      

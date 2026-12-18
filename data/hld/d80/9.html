@@ -1,0 +1,328 @@
+
+        <h2>The SSE endpoint</h2>
+        <p>Now the real HTTP handler, the part a stream server runs for each viewer. All three versions do the same five things: read <code>Last-Event-ID</code> (or <code>?after=</code>), get the history <b>and</b> join the live list in one locked step, write the history, then loop over live lines with a keep-alive comment every 15 seconds, and stop on <code>done</code>. The Java version uses Spring's <code>SseEmitter</code>; the Go version uses <code>http.Flusher</code> from the standard library; the C++ version is a minimal sketch of the same loop.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.io.IOException;
+import java.util.concurrent.*;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+
+@RestController
+public class LogStreamController {
+    private final LogHub hub;  // in-process fan-out fed by the Kafka consumer
+    private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor(); // Java 21
+
+    public LogStreamController(LogHub hub) { this.hub = hub; }
+
+    @GetMapping(path = "/deployments/{id}/logs", produces = "text/event-stream")
+    public ResponseEntity&lt;SseEmitter&gt; stream(@PathVariable String id,
+            @RequestHeader(value = "Last-Event-ID", defaultValue = "0") long header,
+            @RequestParam(value = "after", defaultValue = "0") long after) {
+        long lastId = Math.max(header, after);            // reconnect header or ?after=N
+        LogHub.Subscription sub = hub.subscribe(id, lastId); // history + live, one locked step
+        if (sub.finished() &amp;&amp; sub.past().isEmpty()) {
+            hub.unsubscribe(id, sub);
+            return ResponseEntity.noContent().build();       // 204: the browser stops retrying
+        }
+        SseEmitter emitter = new SseEmitter(0L);             // 0 = no server-side timeout
+        emitter.onCompletion(() -&gt; hub.unsubscribe(id, sub));
+        emitter.onError(e -&gt; hub.unsubscribe(id, sub));
+        pool.submit(() -&gt; pump(emitter, sub, lastId));
+        return ResponseEntity.ok()
+                .header("Cache-Control", "no-cache")
+                .header("X-Accel-Buffering", "no")           // ask nginx not to buffer
+                .body(emitter);
+    }
+
+    private void pump(SseEmitter emitter, LogHub.Subscription sub, long last) {
+        try {
+            // retry: spread reconnects over 1-5 s so a restart does not cause a stampede
+            emitter.send(SseEmitter.event().reconnectTime(1000 + ThreadLocalRandom.current().nextInt(4000)));
+            for (LogLine l : sub.past()) {                   // 1. replay history
+                if (l.seq() &lt;= last) continue;
+                send(emitter, l);
+                last = l.seq();
+                if (l.done()) { emitter.complete(); return; }
+            }
+            while (true) {                                   // 2. live lines
+                LogLine l = sub.queue().poll(15, TimeUnit.SECONDS);
+                if (l == null) {                             // quiet for 15 s: keep proxies awake
+                    emitter.send(SseEmitter.event().comment("keep-alive"));
+                    continue;
+                }
+                if (l == LogHub.DROPPED) { emitter.complete(); return; } // too slow: it reconnects
+                if (l.seq() &lt;= last) continue;               // already sent: skip
+                send(emitter, l);
+                last = l.seq();
+                if (l.done()) { emitter.complete(); return; }
+            }
+        } catch (IOException | InterruptedException e) {     // viewer gone, or shutting down
+            emitter.completeWithError(e);
+        }
+    }
+
+    // One SSE event. A line with newlines inside becomes several data: lines.
+    private static void send(SseEmitter emitter, LogLine l) throws IOException {
+        SseEmitter.SseEventBuilder ev = SseEmitter.event().id(Long.toString(l.seq()));
+        if (l.done()) ev = ev.name("done");
+        for (String part : l.text().split("\n", -1)) ev = ev.data(part);
+        emitter.send(ev);
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"math/rand"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Line struct {
+	Seq  int64
+	Text string
+	Done bool // the last event of a deployment
+}
+
+// Store stands in for "archive chunks + hot tail" plus the live fan-out.
+type Store struct {
+	mu       sync.Mutex
+	lines    map[string][]Line
+	finished map[string]bool
+	subs     map[string]map[chan Line]bool
+}
+
+func NewStore() *Store {
+	return &amp;Store{lines: map[string][]Line{}, finished: map[string]bool{},
+		subs: map[string]map[chan Line]bool{}}
+}
+
+// Append is called by the Kafka consumer for every line.
+func (s *Store) Append(dep string, l Line) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lines[dep] = append(s.lines[dep], l)
+	if l.Done {
+		s.finished[dep] = true
+	}
+	for ch := range s.subs[dep] {
+		select {
+		case ch &lt;- l:
+		default: // viewer too slow: cut it off; it reconnects and replays
+			delete(s.subs[dep], ch)
+			close(ch)
+		}
+	}
+}
+
+// Subscribe reads history AND joins the live list in ONE locked step,
+// so no line can fall between "replay" and "live".
+func (s *Store) Subscribe(dep string, after int64) ([]Line, chan Line, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var past []Line
+	for _, l := range s.lines[dep] {
+		if l.Seq &gt; after {
+			past = append(past, l)
+		}
+	}
+	ch := make(chan Line, 256)
+	if s.subs[dep] == nil {
+		s.subs[dep] = map[chan Line]bool{}
+	}
+	s.subs[dep][ch] = true
+	return past, ch, s.finished[dep]
+}
+
+func (s *Store) Unsubscribe(dep string, ch chan Line) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.subs[dep][ch] {
+		delete(s.subs[dep], ch)
+		close(ch)
+	}
+}
+
+func (s *Store) handle(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	dep := r.PathValue("id") // Go 1.22+
+	// A reconnect carries Last-Event-ID; a first visit may pass ?after=N.
+	idText := r.Header.Get("Last-Event-ID")
+	if idText == "" {
+		idText = r.URL.Query().Get("after")
+	}
+	last, _ := strconv.ParseInt(idText, 10, 64)
+
+	past, ch, finished := s.Subscribe(dep, last)
+	defer s.Unsubscribe(dep, ch)
+	if finished &amp;&amp; len(past) == 0 {
+		w.WriteHeader(http.StatusNoContent) // 204: the browser stops reconnecting
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("X-Accel-Buffering", "no") // ask nginx-style proxies not to buffer
+	fmt.Fprintf(w, "retry: %d\n\n", 1000+rand.Intn(4000)) // spread reconnects over 1-5 s
+
+	// send writes one event; it returns false after the "done" event.
+	send := func(l Line) bool {
+		if l.Seq &lt;= last {
+			return true // already sent
+		}
+		fmt.Fprintf(w, "id: %d\n", l.Seq)
+		if l.Done {
+			fmt.Fprint(w, "event: done\n")
+		}
+		for _, part := range strings.Split(l.Text, "\n") {
+			fmt.Fprintf(w, "data: %s\n", part)
+		}
+		fmt.Fprint(w, "\n")
+		last = l.Seq
+		return !l.Done
+	}
+	for _, l := range past { // 1. replay history
+		if !send(l) {
+			flusher.Flush()
+			return
+		}
+	}
+	flusher.Flush()
+
+	ping := time.NewTicker(15 * time.Second)
+	defer ping.Stop()
+	for { // 2. live lines
+		select {
+		case &lt;-r.Context().Done(): // the viewer closed the tab
+			return
+		case &lt;-ping.C:
+			fmt.Fprint(w, ": keep-alive\n\n") // a comment line keeps proxies from closing
+		case l, open := &lt;-ch:
+			if !open || !send(l) { // cut off as too slow, or the build is done
+				flusher.Flush()
+				return
+			}
+		}
+		flusher.Flush()
+	}
+}
+
+func main() {
+	s := NewStore()
+	go func() { // a fake build agent: one line every 300 ms
+		for i := int64(1); i &lt;= 5; i++ {
+			s.Append("d42", Line{Seq: i, Text: fmt.Sprintf("step %d of 5", i)})
+			time.Sleep(300 * time.Millisecond)
+		}
+		s.Append("d42", Line{Seq: 6, Text: "success", Done: true})
+	}()
+	http.HandleFunc("GET /deployments/{id}/logs", s.handle)
+	fmt.Println("listening on :8080")
+	http.ListenAndServe(":8080", nil)
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Minimal SSE handler sketch (C++14). 'out' stands for the client socket;
+// a real server (Boost.Beast, Drogon, cpp-httplib) gives you a stream like it.
+#include &lt;iostream&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+using namespace std;
+
+struct Line {
+    long long seq;
+    string text;
+    bool done;  // the last event of a deployment
+};
+
+// One SSE event. Each newline inside the text starts a new "data:" line.
+void writeEvent(ostream&amp; out, const Line&amp; l) {
+    out &lt;&lt; "id: " &lt;&lt; l.seq &lt;&lt; "\n";
+    if (l.done) out &lt;&lt; "event: done\n";
+    size_t start = 0;
+    while (true) {
+        size_t nl = l.text.find('\n', start);
+        out &lt;&lt; "data: " &lt;&lt; l.text.substr(start, nl == string::npos ? string::npos : nl - start) &lt;&lt; "\n";
+        if (nl == string::npos) break;
+        start = nl + 1;
+    }
+    out &lt;&lt; "\n" &lt;&lt; flush;  // blank line ends the event; flush sends it now
+}
+
+// last = Last-Event-ID; past = replayed history; live = lines from the hub queue.
+void serve(ostream&amp; out, long long last, const vector&lt;Line&gt;&amp; past, const vector&lt;Line&gt;&amp; live) {
+    out &lt;&lt; "HTTP/1.1 200 OK\r\n"
+        &lt;&lt; "Content-Type: text/event-stream\r\n"
+        &lt;&lt; "Cache-Control: no-cache\r\n"
+        &lt;&lt; "X-Accel-Buffering: no\r\n\r\n";
+    out &lt;&lt; "retry: 3000\n\n";  // reconnect after about 3 s
+    vector&lt;Line&gt; all(past);
+    all.insert(all.end(), live.begin(), live.end());
+    for (size_t i = 0; i &lt; all.size(); i++) {
+        const Line&amp; l = all[i];
+        if (l.seq &lt;= last) continue;  // already sent (live overlaps history)
+        writeEvent(out, l);
+        last = l.seq;
+        if (l.done) return;  // build finished: end the response
+    }
+    // A real loop also writes ": keep-alive\n\n" after 15 s of silence.
+}
+
+int main() {
+    vector&lt;Line&gt; past = {{5, "Step 3/6 : npm test", false},
+                         {6, "PASS api.test.js", false}};
+    vector&lt;Line&gt; live = {{6, "PASS api.test.js", false},  // overlap: skipped
+                         {7, "Error: probe failed\n    at check (deploy.js:42)", false},
+                         {8, "failed", true}};
+    serve(cout, 4, past, live);  // a reconnect that sent Last-Event-ID: 4
+    return 0;
+}</code></pre>
+  </div>
+</div>
+        <p>Real output of the Go server, first a fresh viewer, then a reconnect after line 4, then a reconnect after the build is over:</p>
+<pre class="terminal"><code>$ curl -N localhost:8080/deployments/d42/logs
+retry: 3271
+
+id: 1
+data: step 1 of 5
+   ... lines 2 to 4 ...
+id: 5
+data: step 5 of 5
+
+id: 6
+event: done
+data: success
+
+$ curl -N -H 'Last-Event-ID: 4' localhost:8080/deployments/d42/logs
+retry: 1355
+
+id: 5
+data: step 5 of 5
+
+id: 6
+event: done
+data: success
+
+$ curl -i -H 'Last-Event-ID: 6' localhost:8080/deployments/d42/logs
+HTTP/1.1 204 No Content</code></pre>
+        <ul>
+          <li><b>Subscribe and history in one step.</b> <code>hub.subscribe(id, lastId)</code> (Java) and <code>s.Subscribe(dep, last)</code> (Go) copy the history and add the viewer under one lock, so no line can fall in between. The <code>seq &lt;= last</code> check still drops repeats.</li>
+          <li><b>Flush after every event.</b> Without <code>flusher.Flush()</code> (Go) or <code>flush</code> (C++), the bytes sit in a buffer and the viewer sees nothing. Spring's <code>emitter.send</code> flushes for you.</li>
+          <li><b>Slow viewers are cut off, not waited for.</b> Each viewer has a queue of 256 lines. If it is full, the hub drops that viewer instead of blocking every other viewer. The browser reconnects and replays from its <code>Last-Event-ID</code>, so nothing is lost.</li>
+          <li><b>Headers.</b> <code>Cache-Control: no-cache</code> stops caching; <code>X-Accel-Buffering: no</code> asks an nginx proxy not to buffer this reply.</li>
+          <li><b>Java details.</b> <code>new SseEmitter(0L)</code> means no server timeout. The loop runs on a Java 21 <b>virtual thread</b> (a very light thread managed by Java, so thousands of waiting viewers cost little memory), so 10,000 waiting viewers do not need 10,000 OS threads (the heavy kind the operating system manages). Spring writes <code>data:</code> without a space after the colon; both forms are valid SSE.</li>
+          <li><b>C++.</b> There is no HTTP server in the C++ standard library, so the sketch writes to an <code>ostream</code> that stands for the socket. A real service would use a library such as Boost.Beast or Drogon and run the same loop.</li>
+        </ul>
+        <p>The Go server above runs as shown (Go 1.22+ for <code>r.PathValue</code>). The Java controller is a <b>sketch</b>: it needs Spring Web 6 and the <code>LogHub</code> / <code>LogLine</code> classes (the hub from the demo above), so it does not compile on its own; the C++ sketch compiles with <code>g++ -std=c++14</code> and prints a 200 reply that replays lines 5-7 and ends with <code>event: done</code>.</p>
+      

@@ -1,0 +1,414 @@
+<h3 id="websocket-scaling">8. Scaling WebSockets: connections per box, reconnect storms, draining <span class="chip">good to know</span></h3>
+        <p>Everyday example first: a cinema with 300 seats is not limited by how fast people watch the film. It is limited by seats, and by the doors when the show ends. If the fire alarm rings, 300 people rushing for 2 doors at once is the real danger. A WebSocket gateway is the same: its limit is how many connections it can <b>hold</b>, and the danger is everyone <b>coming back at once</b>.</p>
+
+        <h4>How many connections fit on one gateway?</h4>
+        <p>Our estimate assumed 375,000 connections per gateway. Here is what that number has to fit into. Numbers marked "assume" are our own round numbers; load-test your own.</p>
+        <ol class="steps">
+          <li><strong>File descriptors.</strong> Every open socket uses one. Many systems start a process with a limit of 1,024.
+            <br>375,000 sockets is far above 1,024, so raise the limit (<code>ulimit -n</code>, and the limit in the service or container settings) to, say, 1,000,000.
+            <br>Why it matters: forget this and the gateway refuses connection number 1,025 while its processor sits idle.</li>
+          <li><strong>Memory.</strong> Each idle connection needs kernel socket buffers, encryption (TLS) state, and the app's own data (user ID, channel list, a small send queue). Assume <b>20 KB</b> per idle connection.
+            <br>375,000 x 20 KB = 7,500,000 KB = <b>7.5 GB</b>. That fits on a 32 GB server with room to spare.
+            <br>If big buffers push it to 100 KB each: 375,000 x 100 KB = 37.5 GB, which does not fit. Buffer size is the knob that matters.</li>
+          <li><strong>Heartbeats.</strong> One ping every 30 seconds per connection.
+            <br>375,000 / 30 s = <b>12,500 pings a second</b>, each a few bytes. That is small work.
+            <br>Why we still need them: a phone that loses signal never says goodbye, and many load balancers silently drop connections that are idle for about a minute. Ping/pong keeps the path open and finds dead sockets.</li>
+          <li><strong>TLS handshakes (the encryption set-up at connect time).</strong> A TLS <b>certificate</b> proves the server is who it says it is. The server signs with one of two methods: <b>RSA</b> (older, slow) or <b>ECDSA</b> (newer, fast; P-256 is the usual curve). <b>X25519</b> is the method the two sides use to agree a secret key. <code>openssl speed</code> is a command that measures how many of each one core can do per second. We measured one laptop core with <code>openssl speed</code>: about 13,400 ECDSA P-256 signatures a second, about 28,100 X25519 key exchanges a second, and only about 510 RSA-2048 signatures a second.
+            <br>A handshake with an ECDSA certificate costs the server about 1 signature + 2 key-exchange steps: 1/13,400 s + 2/28,100 s = 0.075 ms + 0.071 ms = about <b>0.15 ms</b>, so about <b>6,800 handshakes a second per core</b> (encryption maths only).
+            <br>With an RSA-2048 certificate: 1/510 s = about <b>2 ms</b> each, so about <b>500 a second per core</b>, 13 times slower.
+            <br>Why it matters: re-connecting 375,000 apps on a 16-core box costs 375,000 / (6,800 x 16) = about 3.4 s of processor time with ECDSA, but 375,000 / (500 x 16) = about 47 s with RSA. Use ECDSA certificates and TLS session resumption (a returning app skips most of the handshake).</li>
+          <li><strong>Headroom.</strong> Load-test with fake clients until latency or memory goes bad, then run at about <b>half</b> of that number. If the test breaks at 750,000, then 375,000 per box leaves room to take in a crashed neighbour's users.</li>
+        </ol>
+        <!-- VISUAL: stacked bar "what fills one gateway": 375,000 sockets -> file descriptors (limit 1,024 -> 1,000,000), memory 7.5 GB of 32 GB, 12,500 pings/s, TLS 3.4 s (ECDSA) vs 47 s (RSA) to re-handshake everyone -->
+        <div class="callout tip"><p><b>The "65,535 ports" myth.</b> A server listening on port 443 is not limited to 65,535 connections. Each connection is told apart by four numbers: client IP, client port, server IP, server port. Millions of different clients are fine. The limit is real only on the <b>proxy -&gt; gateway</b> hop: one proxy IP talking to one gateway IP and port can open at most one connection per free local port (Linux uses 28,232 ports by default, 32768 to 60999). Fix it with more proxy IPs or more gateway ports.</p></div>
+
+        <h4>The reconnect storm</h4>
+        <p>Connections are sticky: a user stays on one gateway for hours. When a gateway holding 375,000 connections crashes, all 375,000 apps notice within about a second and try to reconnect. Every reconnect is not just a TLS handshake. It is also a login-token check, "listen to my 50 channels", and a catch-up fetch per open channel. Assume the rest of the region can accept <b>20,000 reconnects a second</b> in total.</p>
+        <ol class="steps">
+          <li><strong>The best possible case.</strong> 375,000 / 20,000 per second = <b>about 19 seconds</b> if the apps arrived perfectly spread out.</li>
+          <li><strong>Everyone retries at once.</strong> 375,000 tries land in about 1 second: 375,000 a second, almost 19 times what the region can accept. About 355,000 are rejected and retry at once, and again, and again.</li>
+          <li><strong>Rejections are not free.</strong> Even saying "no" costs some processor time: accept the connection, read the request, answer "busy". Assume a rejection costs 5% of a real reconnect. 375,000 rejections x 5% = the cost of 18,750 real reconnects. That is nearly the whole 20,000 budget gone on saying "no", so almost nobody gets in, and the wave never ends.</li>
+          <li><strong>Exponential backoff with full jitter.</strong> After failed try number <i>n</i>, wait a <b>random</b> time between 0 and min(cap, base x 2<sup>n</sup>). With base 1 s and cap 30 s, the windows are 1 s, 2 s, 4 s, 8 s, 16 s, then 30 s. Because each app picks a random point inside the window, the crowd spreads out a little more after every round.</li>
+        </ol>
+        <p>We ran a simple model of this exact case (375,000 apps, 20,000 reconnects a second, a rejection costs 5% of a reconnect, 3 minutes simulated):</p>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>App retry rule</th><th>Back after 3 minutes</th><th>All back after</th><th>Why</th></tr></thead>
+            <tbody>
+              <tr><td>Retry at once (every 0.1 s)</td><td>about 100 apps</td><td>never</td><td>3.7 million tries a second; saying "no" eats the whole budget</td></tr>
+              <tr><td>Fixed 5 s wait</td><td>about 133,000</td><td>never (in 3 min)</td><td>The crowd stays in step: one wall of tries every 5 seconds</td></tr>
+              <tr><td>Exponential backoff, no jitter</td><td>about 17,000</td><td>never (in 3 min)</td><td>Everyone waits 1, 2, 4, 8 s together, so the walls just get further apart</td></tr>
+              <tr><td>Exponential backoff + full jitter</td><td>all 375,000</td><td><b>about 44 s</b> (99% by 37 s)</td><td>Randomness breaks up the wall; tries fall below capacity within seconds</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 330" role="img" aria-label="Two bar charts of reconnect attempts per second after a gateway with 375,000 connections crashes. Left: retrying at once keeps 3.7 million attempts a second above capacity and nobody gets in. Right: full jitter starts high but falls under the 20,000 a second line and everyone is back in about 44 seconds">
+            <text class="label start" x="30" y="20">Retry at once</text>
+            <text class="label start small" x="30" y="42">3.7 million tries a second, 0 get in</text>
+            <path class="line" d="M30 80 L30 260 L375 260"/>
+            <path class="box solid fail" d="M33.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M40.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M48.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M55.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M63.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M70.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M78.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M85.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M93.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M100.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M108.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M115.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M123.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M130.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M138.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M145.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M153.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M160.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M168.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M175.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M183.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M190.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M198.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M205.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M213.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M220.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M228.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M235.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M243.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M250.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M258.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M265.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M273.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M280.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M288.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M295.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M303.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M310.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M318.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M325.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M333.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M340.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M348.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M355.5 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid fail" d="M363.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="arrow dashed none" d="M30 236.0 L375 236.0"/>
+            <text class="label start" x="430" y="20">Exponential backoff + full jitter</text>
+            <text class="label start small" x="430" y="42">all 375,000 back in about 44 s</text>
+            <path class="line" d="M430 80 L430 260 L775 260"/>
+            <path class="box solid fail" d="M433.0 260.0 v-180.0 h5 v180.0 z"/>
+            <path class="box solid ok" d="M440.5 260 v-2.4 h5 v2.4 z"/>
+            <path class="box solid fail" d="M440.5 257.6 v-177.6 h5 v177.6 z"/>
+            <path class="box solid ok" d="M448.0 260 v-9.6 h5 v9.6 z"/>
+            <path class="box solid fail" d="M448.0 250.4 v-170.4 h5 v170.4 z"/>
+            <path class="box solid ok" d="M455.5 260 v-15.6 h5 v15.6 z"/>
+            <path class="box solid fail" d="M455.5 244.4 v-156.0 h5 v156.0 z"/>
+            <path class="box solid ok" d="M463.0 260 v-16.8 h5 v16.8 z"/>
+            <path class="box solid fail" d="M463.0 243.2 v-121.2 h5 v121.2 z"/>
+            <path class="box solid ok" d="M470.5 260 v-18.0 h5 v18.0 z"/>
+            <path class="box solid fail" d="M470.5 242.0 v-111.6 h5 v111.6 z"/>
+            <path class="box solid ok" d="M478.0 260 v-20.4 h5 v20.4 z"/>
+            <path class="box solid fail" d="M478.0 239.6 v-68.4 h5 v68.4 z"/>
+            <path class="box solid ok" d="M485.5 260 v-21.6 h5 v21.6 z"/>
+            <path class="box solid fail" d="M485.5 238.4 v-38.4 h5 v38.4 z"/>
+            <path class="box solid ok" d="M493.0 260 v-21.6 h5 v21.6 z"/>
+            <path class="box solid fail" d="M493.0 238.4 v-37.2 h5 v37.2 z"/>
+            <path class="box solid ok" d="M500.5 260 v-21.6 h5 v21.6 z"/>
+            <path class="box solid fail" d="M500.5 238.4 v-39.6 h5 v39.6 z"/>
+            <path class="box solid ok" d="M508.0 260 v-21.6 h5 v21.6 z"/>
+            <path class="box solid fail" d="M508.0 238.4 v-33.6 h5 v33.6 z"/>
+            <path class="box solid ok" d="M515.5 260 v-21.6 h5 v21.6 z"/>
+            <path class="box solid fail" d="M515.5 238.4 v-25.2 h5 v25.2 z"/>
+            <path class="box solid ok" d="M523.0 260 v-22.8 h5 v22.8 z"/>
+            <path class="box solid fail" d="M523.0 237.2 v-13.2 h5 v13.2 z"/>
+            <path class="box solid ok" d="M530.5 260 v-22.8 h5 v22.8 z"/>
+            <path class="box solid fail" d="M530.5 237.2 v-3.6 h5 v3.6 z"/>
+            <path class="box solid ok" d="M538.0 260 v-19.2 h5 v19.2 z"/>
+            <path class="box solid ok" d="M545.5 260 v-18.0 h5 v18.0 z"/>
+            <path class="box solid ok" d="M553.0 260 v-16.8 h5 v16.8 z"/>
+            <path class="box solid ok" d="M560.5 260 v-16.8 h5 v16.8 z"/>
+            <path class="box solid ok" d="M568.0 260 v-18.0 h5 v18.0 z"/>
+            <path class="box solid ok" d="M575.5 260 v-16.8 h5 v16.8 z"/>
+            <path class="box solid ok" d="M583.0 260 v-15.6 h5 v15.6 z"/>
+            <path class="box solid ok" d="M590.5 260 v-13.2 h5 v13.2 z"/>
+            <path class="box solid ok" d="M598.0 260 v-10.8 h5 v10.8 z"/>
+            <path class="box solid ok" d="M605.5 260 v-9.6 h5 v9.6 z"/>
+            <path class="box solid ok" d="M613.0 260 v-7.2 h5 v7.2 z"/>
+            <path class="box solid ok" d="M620.5 260 v-6.0 h5 v6.0 z"/>
+            <path class="box solid ok" d="M628.0 260 v-3.6 h5 v3.6 z"/>
+            <path class="box solid ok" d="M635.5 260 v-2.4 h5 v2.4 z"/>
+            <path class="box solid ok" d="M643.0 260 v-1.2 h5 v1.2 z"/>
+            <path class="box solid ok" d="M650.5 260 v-1.2 h5 v1.2 z"/>
+            <path class="box solid ok" d="M658.0 260 v-1.2 h5 v1.2 z"/>
+            <path class="box solid ok" d="M665.5 260 v-1.2 h5 v1.2 z"/>
+            <path class="box solid ok" d="M673.0 260 v-1.2 h5 v1.2 z"/>
+            <path class="box solid ok" d="M680.5 260 v-1.2 h5 v1.2 z"/>
+            <path class="box solid ok" d="M688.0 260 v-1.2 h5 v1.2 z"/>
+            <path class="box solid ok" d="M695.5 260 v-1.2 h5 v1.2 z"/>
+            <path class="box solid ok" d="M703.0 260 v-1.2 h5 v1.2 z"/>
+            <path class="box solid ok" d="M710.5 260 v-1.2 h5 v1.2 z"/>
+            <path class="box solid ok" d="M718.0 260 v-1.2 h5 v1.2 z"/>
+            <path class="arrow dashed none" d="M430 236.0 L775 236.0"/>
+            <text class="label small end" x="775" y="228">capacity 20K/s</text>
+            <text class="label small" x="200" y="282">seconds after the crash (0 to 45)</text>
+            <text class="label small" x="600" y="282">seconds after the crash (0 to 45)</text>
+            <text class="label small start" x="34" y="64">bars cut at 150K/s</text>
+            <text class="label small start" x="434" y="64">first 4 s: 566K, 373K, 231K, 143K (cut)</text>
+            <path class="box solid ok" d="M250 304 h12 v12 h-12 z"/><text class="label small start" x="268" y="311">accepted</text>
+            <path class="box solid fail" d="M360 304 h12 v12 h-12 z"/><text class="label small start" x="378" y="311">rejected (will retry)</text>
+          </svg>
+          <figcaption>After a crash, retrying at once never gets below the 20,000-a-second capacity line; full jitter drops under it within seconds, and everyone is back in about 44 seconds.</figcaption>
+        </figure>
+        <p>The model is simple, so trust the shape, not the exact seconds. The lesson holds: with no randomness, the crowd stays in step and keeps hitting the wall together. With full jitter it spreads out. The same model with free rejections lets even "retry at once" finish in about 19 seconds, which shows why cheap rejections matter. AWS's Builders' Library article (in Resources) reaches the same result: full jitter does the least total work.</p>
+        <p>Here is the client side. The demo uses small numbers (base 100 ms, cap 3 s) so it finishes quickly.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.Random;
+
+public class Backoff {
+    static final Random rnd = new Random();
+
+    // The waiting window doubles each try, but never goes above the cap.
+    static long ceilingMs(int attempt, long baseMs, long capMs) {
+        if (attempt &gt; 30) return capMs;                    // 2^31 would overflow; we are at the cap anyway
+        return Math.min(capMs, baseMs * (1L &lt;&lt; attempt));
+    }
+
+    // Full jitter: pick ANY wait between 0 and the ceiling, so clients spread out.
+    static long fullJitterMs(int attempt, long baseMs, long capMs) {
+        return (long) (rnd.nextDouble() * ceilingMs(attempt, baseMs, capMs));
+    }
+
+    static int calls = 0;
+    static boolean connect() {                             // fake server: refuses the first 3 tries
+        calls++;
+        return calls &gt; 3;
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        long base = 100, cap = 3000;                       // small numbers so the demo is quick
+        for (int attempt = 0; ; attempt++) {
+            if (connect()) {
+                System.out.println("connected on try " + (attempt + 1));
+                break;
+            }
+            long wait = fullJitterMs(attempt, base, cap);
+            System.out.println("try " + (attempt + 1) + " failed; wait a random 0.."
+                    + ceilingMs(attempt, base, cap) + " ms");
+            Thread.sleep(wait);
+        }
+        System.out.print("ceilings with base 1 s, cap 30 s:");
+        for (int a = 0; a &lt; 7; a++) System.out.print(" " + ceilingMs(a, 1000, 30000) / 1000 + "s");
+        System.out.println();
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"math/rand"
+	"time"
+)
+
+// ceiling: the waiting window doubles each try, but never goes above the cap.
+func ceiling(attempt int, base, max time.Duration) time.Duration {
+	if attempt &gt; 30 { // 2^31 would overflow; we are at the cap anyway
+		return max
+	}
+	c := base * time.Duration(1&lt;&lt;attempt)
+	if c &gt; max {
+		return max
+	}
+	return c
+}
+
+// fullJitter picks ANY wait between 0 and the ceiling, so clients spread out.
+func fullJitter(attempt int, base, max time.Duration) time.Duration {
+	return time.Duration(rand.Float64() * float64(ceiling(attempt, base, max)))
+}
+
+var calls = 0
+
+func connect() bool { // fake server: refuses the first 3 tries
+	calls++
+	return calls &gt; 3
+}
+
+func main() {
+	base, max := 100*time.Millisecond, 3000*time.Millisecond // small numbers so the demo is quick
+	for attempt := 0; ; attempt++ {
+		if connect() {
+			fmt.Printf("connected on try %d\n", attempt+1)
+			break
+		}
+		wait := fullJitter(attempt, base, max)
+		fmt.Printf("try %d failed; wait a random 0..%d ms\n", attempt+1, ceiling(attempt, base, max).Milliseconds())
+		time.Sleep(wait)
+	}
+	fmt.Print("ceilings with base 1 s, cap 30 s:")
+	for a := 0; a &lt; 7; a++ {
+		fmt.Printf(" %ds", int(ceiling(a, time.Second, 30*time.Second).Seconds()))
+	}
+	fmt.Println()
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Build: g++ -std=c++14 backoff.cpp
+// The demo only prints the wait; a real app would sleep for it before retrying.
+#include &lt;algorithm&gt;
+#include &lt;iostream&gt;
+#include &lt;random&gt;
+
+std::mt19937_64 rng(std::random_device{}());
+
+// The waiting window doubles each try, but never goes above the cap.
+long long ceilingMs(int attempt, long long baseMs, long long capMs) {
+    if (attempt &gt; 30) return capMs;                  // 2^31 would overflow; we are at the cap anyway
+    return std::min(capMs, baseMs * (1LL &lt;&lt; attempt));
+}
+
+// Full jitter: pick ANY wait between 0 and the ceiling, so clients spread out.
+long long fullJitterMs(int attempt, long long baseMs, long long capMs) {
+    std::uniform_real_distribution&lt;double&gt; pick(0.0, 1.0);
+    return static_cast&lt;long long&gt;(pick(rng) * ceilingMs(attempt, baseMs, capMs));
+}
+
+int calls = 0;
+bool connectOnce() {                                 // fake server: refuses the first 3 tries
+    calls++;
+    return calls &gt; 3;
+}
+
+int main() {
+    long long base = 100, cap = 3000;                // small numbers so the demo is quick
+    for (int attempt = 0; ; attempt++) {
+        if (connectOnce()) {
+            std::cout &lt;&lt; "connected on try " &lt;&lt; attempt + 1 &lt;&lt; "\n";
+            break;
+        }
+        long long wait = fullJitterMs(attempt, base, cap);  // a real app sleeps this long
+        (void)wait;
+        std::cout &lt;&lt; "try " &lt;&lt; attempt + 1 &lt;&lt; " failed; wait a random 0.."
+                  &lt;&lt; ceilingMs(attempt, base, cap) &lt;&lt; " ms\n";
+    }
+    std::cout &lt;&lt; "ceilings with base 1 s, cap 30 s:";
+    for (int a = 0; a &lt; 7; a++) std::cout &lt;&lt; " " &lt;&lt; ceilingMs(a, 1000, 30000) / 1000 &lt;&lt; "s";
+    std::cout &lt;&lt; "\n";
+    return 0;
+}</code></pre>
+  </div>
+</div>
+        <ul>
+          <li><code>ceiling</code> doubles the window each try (base x 2<sup>attempt</sup>) and stops at the cap, so a long outage does not mean waiting an hour.</li>
+          <li>The <code>attempt &gt; 30</code> check avoids overflow: 2<sup>31</sup> no longer fits, and we are long past the cap by then.</li>
+          <li><code>fullJitter</code> picks any wait from 0 up to the ceiling. "Full" means the whole window is random, not just a small extra bit on top.</li>
+          <li>The fake <code>connect</code> refuses three times, so you can see the window grow: 100, 200, 400 ms.</li>
+          <li>The actual waits are random, so only the window sizes are printed. After connecting, a real app runs the catch-up fetch from deep dive 7.</li>
+        </ul>
+        <p>Output (the same from all three):</p>
+<pre><code class="language-text">try 1 failed; wait a random 0..100 ms
+try 2 failed; wait a random 0..200 ms
+try 3 failed; wait a random 0..400 ms
+connected on try 4
+ceilings with base 1 s, cap 30 s: 1s 2s 4s 8s 16s 30s 30s</code></pre>
+        <p>The server side helps too:</p>
+        <ul>
+          <li><b>Admission control</b>: each gateway accepts only as many new connections a second as it can finish, and turns the rest away cheaply and early (ideally at the load balancer), with a "retry after N seconds" hint.</li>
+          <li><b>Cheap reconnects</b>: TLS session resumption, an edge cache for start-up data (Slack's Flannel), and "resume from seq" instead of a full start-up.</li>
+          <li><b>Machine death spreads itself</b>: if the whole machine dies, apps notice only when heartbeats stop, over up to 30 seconds. A crashed process, on the other hand, closes all sockets in the same second. Plan for the worse case.</li>
+        </ul>
+
+        <h4>Planned restarts: drain gradually</h4>
+        <p>A release restarts every gateway, so a careless release is 180 planned crashes. Instead, <b>drain</b> each one:</p>
+        <ol class="steps">
+          <li>Mark the gateway "not ready", so the load balancer sends it no new connections.</li>
+          <li>Send a "please reconnect" event to a slice of its apps, for example 5,000 a second, each with a random wait. The Kubernetes settings in the next section show this as <code>gateway-ctl drain --batch=5000</code>.</li>
+          <li>Apps reconnect to other gateways and run the catch-up fetch (deep dive 7), so nothing is lost.</li>
+          <li>When it is empty, the gateway stops and the new version starts.</li>
+        </ol>
+        <p>Check the numbers against the storm budget:</p>
+        <ul>
+          <li>One gateway: 375,000 / 5,000 a second = <b>75 seconds</b> to drain.</li>
+          <li>Two gateways at a time (<code>maxUnavailable: 2</code>): 2 x 5,000 = 10,000 reconnects a second. That is half of the 20,000 budget, leaving the other half for normal logins.</li>
+          <li>Whole fleet: 180 gateways / 2 at a time = 90 rounds. At about 75 s of draining + 30 s of start-up = 105 s a round, 90 x 105 s = 9,450 s, about <b>2.6 hours</b>. Slow, but nobody notices, and a bad release can be stopped after the first round.</li>
+        </ul>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>When a big stadium empties, the stewards open the exit gates block by block: "Block A may leave now, Block B in five minutes". Everyone gets out, the trains are not crushed, and nobody is hurt. Opening every gate at once, with everyone running for the same station, is the reconnect storm.</p>
+        </div>
+
+        <h4>The biggest channels: fan out in tiers</h4>
+        <p>Deep dive 2 already sends one copy per gateway. For a 100,000-member channel that is still a lot of sends from one machine. Work through a company-wide <code>#all-hands</code> channel during an outage:</p>
+        <ol class="steps">
+          <li><strong>Who is online.</strong> 100,000 members, assume 30,000 online, spread over all 180 gateways in 4 regions (45 gateways per region).</li>
+          <li><strong>Flat per-gateway fan-out.</strong> The channel server sends 180 copies per message. At 50 messages a second (a busy incident): 180 x 50 = <b>9,000 sends a second</b> from one channel server, and 135 of every 180 copies cross an ocean (the 3 regions that are not the channel server's own).</li>
+          <li><strong>Add a relay tier.</strong> The channel server sends one copy to one <b>relay</b> per region. Each relay forwards to its 45 local gateways.
+            <br>Channel server: 4 x 50 = <b>200 sends a second</b>. Each relay: 45 x 50 = 2,250 sends a second. Each gateway: 30,000 / 180 = about <b>167 local sockets</b> per message.
+            <br>Cross-ocean copies drop from 135 to 3 per message.</li>
+          <li><strong>Send hints, not whole messages, to people not looking.</strong> Assume only 3,000 of the 30,000 have the channel open. The other 27,000 only need to know "C42 has new messages up to seq 1046" to draw a badge.
+            <br>Full message: 27,000 x 1 KB = 27 MB per message. Hint: assume 40 bytes, 27,000 x 40 bytes = 1.08 MB. That is <b>25 times less</b>. The app fetches the message itself only if the user opens the channel.</li>
+        </ol>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 360" role="img" aria-label="Tiered fan-out: the channel server sends one copy to a relay in each of four regions; each relay sends to its 45 gateways; each gateway pushes to about 167 apps">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <rect class="box kafka hot" x="20" y="135" width="140" height="64"/>
+            <text class="label" x="90" y="158">Channel server</text>
+            <text class="label small" x="90" y="180">#all-hands (C42)</text>
+            <rect class="box svc" x="230" y="30" width="140" height="50"/>
+            <text class="label small" x="300" y="48">Relay: India</text>
+            <text class="label small" x="300" y="66">45 gateways</text>
+            <rect class="box svc" x="230" y="108" width="140" height="50"/>
+            <text class="label small" x="300" y="126">Relay: US-East</text>
+            <text class="label small" x="300" y="144">45 gateways</text>
+            <rect class="box svc" x="230" y="186" width="140" height="50"/>
+            <text class="label small" x="300" y="204">Relay: Europe</text>
+            <text class="label small" x="300" y="222">45 gateways</text>
+            <rect class="box svc" x="230" y="264" width="140" height="50"/>
+            <text class="label small" x="300" y="282">Relay: US-West</text>
+            <text class="label small" x="300" y="300">45 gateways</text>
+            <path class="arrow" d="M160 155 L224 60"/>
+            <path class="arrow" d="M160 162 L224 135"/>
+            <path class="arrow" d="M160 172 L224 210"/>
+            <path class="arrow" d="M160 180 L224 285"/>
+            <rect class="box k8s" x="420" y="41" width="44" height="28"/><text class="label small" x="442" y="55">GW</text>
+            <rect class="box k8s" x="472" y="41" width="44" height="28"/><text class="label small" x="494" y="55">GW</text>
+            <rect class="box k8s" x="524" y="41" width="44" height="28"/><text class="label small" x="546" y="55">GW</text>
+            <text class="label small start" x="574" y="55">+42</text>
+            <rect class="box k8s" x="420" y="119" width="44" height="28"/><text class="label small" x="442" y="133">GW</text>
+            <rect class="box k8s" x="472" y="119" width="44" height="28"/><text class="label small" x="494" y="133">GW</text>
+            <rect class="box k8s" x="524" y="119" width="44" height="28"/><text class="label small" x="546" y="133">GW</text>
+            <text class="label small start" x="574" y="133">+42</text>
+            <rect class="box k8s" x="420" y="197" width="44" height="28"/><text class="label small" x="442" y="211">GW</text>
+            <rect class="box k8s" x="472" y="197" width="44" height="28"/><text class="label small" x="494" y="211">GW</text>
+            <rect class="box k8s" x="524" y="197" width="44" height="28"/><text class="label small" x="546" y="211">GW</text>
+            <text class="label small start" x="574" y="211">+42</text>
+            <rect class="box k8s" x="420" y="275" width="44" height="28"/><text class="label small" x="442" y="289">GW</text>
+            <rect class="box k8s" x="472" y="275" width="44" height="28"/><text class="label small" x="494" y="289">GW</text>
+            <rect class="box k8s" x="524" y="275" width="44" height="28"/><text class="label small" x="546" y="289">GW</text>
+            <text class="label small start" x="574" y="289">+42</text>
+            <path class="arrow" d="M370 55 L414 55"/>
+            <path class="arrow" d="M370 133 L414 133"/>
+            <path class="arrow" d="M370 211 L414 211"/>
+            <path class="arrow" d="M370 289 L414 289"/>
+            <rect class="box client" x="650" y="41" width="130" height="28"/><text class="label small" x="715" y="55">~167 apps each</text>
+            <rect class="box client" x="650" y="119" width="130" height="28"/><text class="label small" x="715" y="133">~167 apps each</text>
+            <rect class="box client" x="650" y="197" width="130" height="28"/><text class="label small" x="715" y="211">~167 apps each</text>
+            <rect class="box client" x="650" y="275" width="130" height="28"/><text class="label small" x="715" y="289">~167 apps each</text>
+            <path class="arrow" d="M606 55 L644 55"/>
+            <path class="arrow" d="M606 133 L644 133"/>
+            <path class="arrow" d="M606 211 L644 211"/>
+            <path class="arrow" d="M606 289 L644 289"/>
+            <text class="label small" x="400" y="342">Per message: channel server 4 sends, each relay 45 sends, each gateway about 167 local pushes</text>
+            <circle class="packet" r="6"><animateMotion dur="3s" repeatCount="indefinite" path="M160 155 L230 55 L370 55 L420 55 L606 55 L650 55"/></circle>
+            <circle class="packet alt" r="6"><animateMotion dur="3s" begin="0.5s" repeatCount="indefinite" path="M160 180 L230 289 L370 289 L420 289 L606 289 L650 289"/></circle>
+          </svg>
+          <figcaption>With a relay per region, the channel server sends 4 copies instead of 180, and each machine does a small, fixed amount of fan-out work.</figcaption>
+        </figure>
+        <ul>
+          <li><b>Cost of the relay:</b> one extra hop, about 1 ms inside a data centre, and one more kind of server to run. Use it only for channels above a few thousand online members; small channels keep the direct path.</li>
+          <li><b>Order is still safe:</b> the channel server stamps seq before the copy leaves. If a relay drops a copy, apps see the gap and fetch it (deep dive 7).</li>
+          <li><b>A relay is stateless:</b> if one dies, the channel server sends that region's copy to another relay or straight to the gateways.</li>
+        </ul>
+      

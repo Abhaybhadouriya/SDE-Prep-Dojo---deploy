@@ -1,0 +1,649 @@
+
+        <h2>The join rule in code (runs without Kafka)</h2>
+        <p>This program plays the whole story in memory, so you can run it with no Kafka and no network. A <code>Hub</code> stands for the stream server (a hot tail of the last 5 lines plus a list of viewers). An <code>Archive</code> stands for object storage (it saves a chunk every 4 lines). <code>produce</code> is what the two consumer groups do with each line. Four viewers try it:</p>
+        <ul>
+          <li><b>A</b> watches from the start.</li>
+          <li><b>B</b> joins late, the correct way (subscribe first, replay, drain).</li>
+          <li><b>C</b> joins late, the <em>wrong</em> way (replay first, subscribe after), and a line arrives in between.</li>
+          <li><b>D</b> reconnects with <code>Last-Event-ID: 9</code>.</li>
+        </ul>
+        <p>Line 7 is sent twice (an agent retry) and line 13 has a newline inside (a stack trace), to show the duplicate rule and the multi-line <code>data:</code> rule.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.*;
+
+public class LogStreamDemo {
+    // One log line with its sequence number (1, 2, 3 ... per deployment).
+    record Line(long seq, String text) {}
+
+    // Turn one line into an SSE event. A line with a newline inside
+    // becomes several "data:" lines; the browser joins them again.
+    static String frame(Line l) {
+        StringBuilder sb = new StringBuilder("id: " + l.seq() + "\n");
+        for (String part : l.text().split("\n", -1)) {
+            sb.append("data: ").append(part).append("\n");
+        }
+        return sb.append("\n").toString();   // a blank line ends the event
+    }
+
+    // The archive: lines saved to object storage in chunks.
+    static class Archive {
+        final int chunkLines;
+        final List&lt;List&lt;Line&gt;&gt; chunks = new ArrayList&lt;&gt;();
+        List&lt;Line&gt; pending = new ArrayList&lt;&gt;();
+        long lastSeq = 0;
+        Archive(int chunkLines) { this.chunkLines = chunkLines; }
+
+        void add(Line l) {
+            if (l.seq() &lt;= lastSeq) return;            // duplicate from a retry
+            lastSeq = l.seq();
+            pending.add(l);
+            if (pending.size() == chunkLines) {        // chunk full: write it
+                chunks.add(pending);
+                pending = new ArrayList&lt;&gt;();
+            }
+        }
+
+        // Saved lines with after &lt; seq &lt; before.
+        List&lt;Line&gt; readRange(long after, long before) {
+            List&lt;Line&gt; out = new ArrayList&lt;&gt;();
+            for (List&lt;Line&gt; c : chunks)
+                for (Line l : c)
+                    if (l.seq() &gt; after &amp;&amp; l.seq() &lt; before) out.add(l);
+            return out;
+        }
+    }
+
+    // A viewer: one open SSE connection.
+    static class Viewer {
+        final String name;
+        long last;                                     // last seq sent
+        final Deque&lt;Line&gt; queue = new ArrayDeque&lt;&gt;();  // live lines waiting
+        final List&lt;Long&gt; got = new ArrayList&lt;&gt;();
+        Viewer(String name, long lastEventId) { this.name = name; this.last = lastEventId; }
+
+        void send(Line l) {
+            if (l.seq() &lt;= last) return;               // already sent: skip
+            if (l.seq() != last + 1)
+                System.out.println(name + ": GAP! expected " + (last + 1) + ", got " + l.seq());
+            got.add(l.seq());
+            last = l.seq();
+        }
+
+        void drain() { while (!queue.isEmpty()) send(queue.poll()); }
+    }
+
+    // The hub in one stream server: a hot tail of recent lines plus subscribers.
+    static class Hub {
+        final int tailCap;
+        final Deque&lt;Line&gt; tail = new ArrayDeque&lt;&gt;();
+        final List&lt;Viewer&gt; viewers = new ArrayList&lt;&gt;();
+        long lastSeq = 0;
+        Hub(int tailCap) { this.tailCap = tailCap; }
+
+        void publish(Line l) {
+            if (l.seq() &lt;= lastSeq) {
+                System.out.println("hub: drop duplicate seq " + l.seq());
+                return;
+            }
+            lastSeq = l.seq();
+            tail.addLast(l);
+            if (tail.size() &gt; tailCap) tail.removeFirst();
+            for (Viewer v : viewers) v.queue.add(l);
+        }
+
+        // Subscribe AND copy the hot tail in one step (one lock in real code).
+        List&lt;Line&gt; subscribe(Viewer v) {
+            viewers.add(v);
+            return new ArrayList&lt;&gt;(tail);
+        }
+
+        List&lt;Line&gt; snapshot() { return new ArrayList&lt;&gt;(tail); }
+    }
+
+    static Hub hub = new Hub(5);           // keep the last 5 lines in memory
+    static Archive archive = new Archive(4); // write a chunk every 4 lines
+
+    // What the Kafka consumers do with each line: live view + archive.
+    static void produce(Line l) {
+        hub.publish(l);
+        archive.add(l);
+    }
+
+    // Correct join: subscribe first, then replay archive + tail, then drain.
+    static void join(Viewer v, Runnable meanwhile) {
+        List&lt;Line&gt; tail = hub.subscribe(v);                    // 1. subscribe first
+        meanwhile.run();                                       //    (a line may arrive now)
+        long tailFirst = tail.isEmpty() ? Long.MAX_VALUE : tail.get(0).seq();
+        for (Line l : archive.readRange(v.last, tailFirst)) v.send(l); // 2. old lines
+        for (Line l : tail) v.send(l);                         // 3. recent lines
+        v.drain();                                             // 4. live lines
+    }
+
+    // Wrong join: replay first, subscribe after. A line can fall in between.
+    static void joinNaive(Viewer v, Runnable meanwhile) {
+        List&lt;Line&gt; tail = hub.snapshot();
+        long tailFirst = tail.isEmpty() ? Long.MAX_VALUE : tail.get(0).seq();
+        for (Line l : archive.readRange(v.last, tailFirst)) v.send(l);
+        for (Line l : tail) v.send(l);
+        meanwhile.run();                                       // line arrives here...
+        hub.subscribe(v);                                      // ...before we subscribe
+    }
+
+    static String ranges(List&lt;Long&gt; s) {
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        while (i &lt; s.size()) {
+            int j = i;
+            while (j + 1 &lt; s.size() &amp;&amp; s.get(j + 1) == s.get(j) + 1) j++;
+            if (sb.length() &gt; 0) sb.append(",");
+            sb.append(s.get(i));
+            if (j &gt; i) sb.append("-").append(s.get(j));
+            i = j + 1;
+        }
+        return sb.toString();
+    }
+
+    public static void main(String[] args) {
+        String[] text = {"", "Step 1/6 : git clone", "Step 2/6 : npm ci",
+            "added 812 packages in 21s", "Step 3/6 : npm test", "PASS api.test.js",
+            "PASS ui.test.js", "Tests: 48 passed", "Step 4/6 : docker build",
+            "DEPLOY_TOKEN=*** (masked)", "Step 5/6 : push image", "pushed sha256:9f2c",
+            "Step 6/6 : rollout", "Error: probe failed\n    at check (deploy.js:42)"};
+
+        Viewer a = new Viewer("A", 0);
+        join(a, () -&gt; {});                                     // A watches from the start
+        for (int i = 1; i &lt;= 8; i++) {
+            produce(new Line(i, text[i]));
+            a.drain();
+        }
+        produce(new Line(7, text[7]));                         // agent retry: duplicate
+        produce(new Line(9, text[9]));
+        a.drain();
+        System.out.println("archive chunks: " + archive.chunks.size()
+            + ", pending: " + archive.pending.size() + ", tail: " + hub.tail.peekFirst().seq()
+            + "-" + hub.tail.peekLast().seq());
+
+        Viewer b = new Viewer("B", 0);                         // late join, no Last-Event-ID
+        join(b, () -&gt; produce(new Line(10, text[10])));
+        a.drain();
+        System.out.println("B joined late: " + ranges(b.got));
+
+        Viewer c = new Viewer("C", 0);                         // the wrong order
+        joinNaive(c, () -&gt; produce(new Line(11, text[11])));
+        a.drain();
+        b.drain();
+        produce(new Line(12, text[12]));
+        a.drain(); b.drain(); c.drain();
+
+        Viewer d = new Viewer("D", 9);                         // reconnect, Last-Event-ID: 9
+        join(d, () -&gt; {});
+        System.out.println("D resumed after 9: " + ranges(d.got));
+
+        Line last = new Line(13, text[13]);
+        produce(last);
+        a.drain(); b.drain(); c.drain(); d.drain();
+        System.out.print("--- wire, line 13 ---\n" + frame(last));
+        System.out.print("event: done\ndata: failed\n\n");
+        for (Viewer v : List.of(a, b, c, d))
+            System.out.println(v.name + " got " + ranges(v.got));
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"math"
+	"strings"
+)
+
+// Line is one log line with its sequence number (1, 2, 3 ... per deployment).
+type Line struct {
+	Seq  int64
+	Text string
+}
+
+// frame turns one line into an SSE event. A line with a newline inside
+// becomes several "data:" lines; the browser joins them again.
+func frame(l Line) string {
+	var sb strings.Builder
+	fmt.Fprintf(&amp;sb, "id: %d\n", l.Seq)
+	for _, part := range strings.Split(l.Text, "\n") {
+		sb.WriteString("data: " + part + "\n")
+	}
+	sb.WriteString("\n") // a blank line ends the event
+	return sb.String()
+}
+
+// Archive holds lines saved to object storage in chunks.
+type Archive struct {
+	chunkLines int
+	chunks     [][]Line
+	pending    []Line
+	lastSeq    int64
+}
+
+func (a *Archive) Add(l Line) {
+	if l.Seq &lt;= a.lastSeq { // duplicate from a retry
+		return
+	}
+	a.lastSeq = l.Seq
+	a.pending = append(a.pending, l)
+	if len(a.pending) == a.chunkLines { // chunk full: write it
+		a.chunks = append(a.chunks, a.pending)
+		a.pending = nil
+	}
+}
+
+// ReadRange returns saved lines with after &lt; seq &lt; before.
+func (a *Archive) ReadRange(after, before int64) []Line {
+	var out []Line
+	for _, c := range a.chunks {
+		for _, l := range c {
+			if l.Seq &gt; after &amp;&amp; l.Seq &lt; before {
+				out = append(out, l)
+			}
+		}
+	}
+	return out
+}
+
+// Viewer is one open SSE connection.
+type Viewer struct {
+	name  string
+	last  int64  // last seq sent
+	queue []Line // live lines waiting
+	got   []int64
+}
+
+func (v *Viewer) Send(l Line) {
+	if l.Seq &lt;= v.last { // already sent: skip
+		return
+	}
+	if l.Seq != v.last+1 {
+		fmt.Printf("%s: GAP! expected %d, got %d\n", v.name, v.last+1, l.Seq)
+	}
+	v.got = append(v.got, l.Seq)
+	v.last = l.Seq
+}
+
+func (v *Viewer) Drain() {
+	for len(v.queue) &gt; 0 {
+		l := v.queue[0]
+		v.queue = v.queue[1:]
+		v.Send(l)
+	}
+}
+
+// Hub lives in one stream server: a hot tail of recent lines plus subscribers.
+type Hub struct {
+	tailCap int
+	tail    []Line
+	viewers []*Viewer
+	lastSeq int64
+}
+
+func (h *Hub) Publish(l Line) {
+	if l.Seq &lt;= h.lastSeq {
+		fmt.Printf("hub: drop duplicate seq %d\n", l.Seq)
+		return
+	}
+	h.lastSeq = l.Seq
+	h.tail = append(h.tail, l)
+	if len(h.tail) &gt; h.tailCap {
+		h.tail = h.tail[1:]
+	}
+	for _, v := range h.viewers {
+		v.queue = append(v.queue, l)
+	}
+}
+
+// Subscribe AND copy the hot tail in one step (one mutex in real code).
+func (h *Hub) Subscribe(v *Viewer) []Line {
+	h.viewers = append(h.viewers, v)
+	return h.Snapshot()
+}
+
+func (h *Hub) Snapshot() []Line {
+	return append([]Line(nil), h.tail...)
+}
+
+var hub = &amp;Hub{tailCap: 5}             // keep the last 5 lines in memory
+var archive = &amp;Archive{chunkLines: 4} // write a chunk every 4 lines
+
+// produce is what the Kafka consumers do with each line: live view + archive.
+func produce(l Line) {
+	hub.Publish(l)
+	archive.Add(l)
+}
+
+func firstSeq(tail []Line) int64 {
+	if len(tail) == 0 {
+		return math.MaxInt64
+	}
+	return tail[0].Seq
+}
+
+// join is the correct order: subscribe first, then replay archive + tail, then drain.
+func join(v *Viewer, meanwhile func()) {
+	tail := hub.Subscribe(v) // 1. subscribe first
+	meanwhile()              //    (a line may arrive now)
+	for _, l := range archive.ReadRange(v.last, firstSeq(tail)) {
+		v.Send(l) // 2. old lines
+	}
+	for _, l := range tail {
+		v.Send(l) // 3. recent lines
+	}
+	v.Drain() // 4. live lines
+}
+
+// joinNaive is the wrong order: replay first, subscribe after.
+func joinNaive(v *Viewer, meanwhile func()) {
+	tail := hub.Snapshot()
+	for _, l := range archive.ReadRange(v.last, firstSeq(tail)) {
+		v.Send(l)
+	}
+	for _, l := range tail {
+		v.Send(l)
+	}
+	meanwhile()      // line arrives here...
+	hub.Subscribe(v) // ...before we subscribe
+}
+
+func ranges(s []int64) string {
+	var parts []string
+	for i := 0; i &lt; len(s); {
+		j := i
+		for j+1 &lt; len(s) &amp;&amp; s[j+1] == s[j]+1 {
+			j++
+		}
+		if j &gt; i {
+			parts = append(parts, fmt.Sprintf("%d-%d", s[i], s[j]))
+		} else {
+			parts = append(parts, fmt.Sprintf("%d", s[i]))
+		}
+		i = j + 1
+	}
+	return strings.Join(parts, ",")
+}
+
+func main() {
+	text := []string{"", "Step 1/6 : git clone", "Step 2/6 : npm ci",
+		"added 812 packages in 21s", "Step 3/6 : npm test", "PASS api.test.js",
+		"PASS ui.test.js", "Tests: 48 passed", "Step 4/6 : docker build",
+		"DEPLOY_TOKEN=*** (masked)", "Step 5/6 : push image", "pushed sha256:9f2c",
+		"Step 6/6 : rollout", "Error: probe failed\n    at check (deploy.js:42)"}
+
+	a := &amp;Viewer{name: "A"}
+	join(a, func() {}) // A watches from the start
+	for i := int64(1); i &lt;= 8; i++ {
+		produce(Line{i, text[i]})
+		a.Drain()
+	}
+	produce(Line{7, text[7]}) // agent retry: duplicate
+	produce(Line{9, text[9]})
+	a.Drain()
+	fmt.Printf("archive chunks: %d, pending: %d, tail: %d-%d\n", len(archive.chunks),
+		len(archive.pending), hub.tail[0].Seq, hub.tail[len(hub.tail)-1].Seq)
+
+	b := &amp;Viewer{name: "B"} // late join, no Last-Event-ID
+	join(b, func() { produce(Line{10, text[10]}) })
+	a.Drain()
+	fmt.Println("B joined late: " + ranges(b.got))
+
+	c := &amp;Viewer{name: "C"} // the wrong order
+	joinNaive(c, func() { produce(Line{11, text[11]}) })
+	a.Drain()
+	b.Drain()
+	produce(Line{12, text[12]})
+	a.Drain()
+	b.Drain()
+	c.Drain()
+
+	d := &amp;Viewer{name: "D", last: 9} // reconnect, Last-Event-ID: 9
+	join(d, func() {})
+	fmt.Println("D resumed after 9: " + ranges(d.got))
+
+	last := Line{13, text[13]}
+	produce(last)
+	for _, v := range []*Viewer{a, b, c, d} {
+		v.Drain()
+	}
+	fmt.Print("--- wire, line 13 ---\n" + frame(last))
+	fmt.Print("event: done\ndata: failed\n\n")
+	for _, v := range []*Viewer{a, b, c, d} {
+		fmt.Println(v.name + " got " + ranges(v.got))
+	}
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;cstdio&gt;
+#include &lt;deque&gt;
+#include &lt;functional&gt;
+#include &lt;limits&gt;
+#include &lt;sstream&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+using namespace std;
+
+// One log line with its sequence number (1, 2, 3 ... per deployment).
+struct Line {
+    long long seq;
+    string text;
+};
+
+// Turn one line into an SSE event. A line with a newline inside
+// becomes several "data:" lines; the browser joins them again.
+string frame(const Line&amp; l) {
+    string out = "id: " + to_string(l.seq) + "\n";
+    stringstream ss(l.text);
+    string part;
+    while (getline(ss, part)) out += "data: " + part + "\n";
+    return out + "\n";  // a blank line ends the event
+}
+
+// The archive: lines saved to object storage in chunks.
+struct Archive {
+    size_t chunkLines;
+    vector&lt;vector&lt;Line&gt;&gt; chunks;
+    vector&lt;Line&gt; pending;
+    long long lastSeq = 0;
+    explicit Archive(size_t n) : chunkLines(n) {}
+
+    void add(const Line&amp; l) {
+        if (l.seq &lt;= lastSeq) return;  // duplicate from a retry
+        lastSeq = l.seq;
+        pending.push_back(l);
+        if (pending.size() == chunkLines) {  // chunk full: write it
+            chunks.push_back(pending);
+            pending.clear();
+        }
+    }
+
+    // Saved lines with after &lt; seq &lt; before.
+    vector&lt;Line&gt; readRange(long long after, long long before) const {
+        vector&lt;Line&gt; out;
+        for (const auto&amp; c : chunks)
+            for (const auto&amp; l : c)
+                if (l.seq &gt; after &amp;&amp; l.seq &lt; before) out.push_back(l);
+        return out;
+    }
+};
+
+// A viewer: one open SSE connection.
+struct Viewer {
+    string name;
+    long long last;     // last seq sent
+    deque&lt;Line&gt; queue;  // live lines waiting
+    vector&lt;long long&gt; got;
+    Viewer(const string&amp; n, long long lastEventId) : name(n), last(lastEventId) {}
+
+    void send(const Line&amp; l) {
+        if (l.seq &lt;= last) return;  // already sent: skip
+        if (l.seq != last + 1)
+            printf("%s: GAP! expected %s, got %s\n", name.c_str(),
+                   to_string(last + 1).c_str(), to_string(l.seq).c_str());
+        got.push_back(l.seq);
+        last = l.seq;
+    }
+
+    void drain() {
+        while (!queue.empty()) {
+            Line l = queue.front();
+            queue.pop_front();
+            send(l);
+        }
+    }
+};
+
+// The hub in one stream server: a hot tail of recent lines plus subscribers.
+struct Hub {
+    size_t tailCap;
+    deque&lt;Line&gt; tail;
+    vector&lt;Viewer*&gt; viewers;
+    long long lastSeq = 0;
+    explicit Hub(size_t cap) : tailCap(cap) {}
+
+    void publish(const Line&amp; l) {
+        if (l.seq &lt;= lastSeq) {
+            printf("hub: drop duplicate seq %s\n", to_string(l.seq).c_str());
+            return;
+        }
+        lastSeq = l.seq;
+        tail.push_back(l);
+        if (tail.size() &gt; tailCap) tail.pop_front();
+        for (Viewer* v : viewers) v-&gt;queue.push_back(l);
+    }
+
+    // Subscribe AND copy the hot tail in one step (one mutex in real code).
+    vector&lt;Line&gt; subscribe(Viewer* v) {
+        viewers.push_back(v);
+        return snapshot();
+    }
+
+    vector&lt;Line&gt; snapshot() const { return vector&lt;Line&gt;(tail.begin(), tail.end()); }
+};
+
+Hub hub(5);          // keep the last 5 lines in memory
+Archive archive(4);  // write a chunk every 4 lines
+
+// What the Kafka consumers do with each line: live view + archive.
+void produce(const Line&amp; l) {
+    hub.publish(l);
+    archive.add(l);
+}
+
+long long firstSeq(const vector&lt;Line&gt;&amp; tail) {
+    return tail.empty() ? numeric_limits&lt;long long&gt;::max() : tail[0].seq;
+}
+
+// Correct join: subscribe first, then replay archive + tail, then drain.
+void join(Viewer&amp; v, const function&lt;void()&gt;&amp; meanwhile) {
+    vector&lt;Line&gt; tail = hub.subscribe(&amp;v);  // 1. subscribe first
+    meanwhile();                            //    (a line may arrive now)
+    for (const auto&amp; l : archive.readRange(v.last, firstSeq(tail))) v.send(l);  // 2. old lines
+    for (const auto&amp; l : tail) v.send(l);   // 3. recent lines
+    v.drain();                              // 4. live lines
+}
+
+// Wrong join: replay first, subscribe after. A line can fall in between.
+void joinNaive(Viewer&amp; v, const function&lt;void()&gt;&amp; meanwhile) {
+    vector&lt;Line&gt; tail = hub.snapshot();
+    for (const auto&amp; l : archive.readRange(v.last, firstSeq(tail))) v.send(l);
+    for (const auto&amp; l : tail) v.send(l);
+    meanwhile();          // line arrives here...
+    hub.subscribe(&amp;v);    // ...before we subscribe
+}
+
+string ranges(const vector&lt;long long&gt;&amp; s) {
+    string out;
+    size_t i = 0;
+    while (i &lt; s.size()) {
+        size_t j = i;
+        while (j + 1 &lt; s.size() &amp;&amp; s[j + 1] == s[j] + 1) j++;
+        if (!out.empty()) out += ",";
+        out += to_string(s[i]);
+        if (j &gt; i) out += "-" + to_string(s[j]);
+        i = j + 1;
+    }
+    return out;
+}
+
+int main() {
+    vector&lt;string&gt; text = {"", "Step 1/6 : git clone", "Step 2/6 : npm ci",
+        "added 812 packages in 21s", "Step 3/6 : npm test", "PASS api.test.js",
+        "PASS ui.test.js", "Tests: 48 passed", "Step 4/6 : docker build",
+        "DEPLOY_TOKEN=*** (masked)", "Step 5/6 : push image", "pushed sha256:9f2c",
+        "Step 6/6 : rollout", "Error: probe failed\n    at check (deploy.js:42)"};
+
+    Viewer a("A", 0);
+    join(a, [] {});  // A watches from the start
+    for (int i = 1; i &lt;= 8; i++) {
+        produce({i, text[i]});
+        a.drain();
+    }
+    produce({7, text[7]});  // agent retry: duplicate
+    produce({9, text[9]});
+    a.drain();
+    printf("archive chunks: %d, pending: %d, tail: %s-%s\n", (int)archive.chunks.size(),
+           (int)archive.pending.size(), to_string(hub.tail.front().seq).c_str(),
+           to_string(hub.tail.back().seq).c_str());
+
+    Viewer b("B", 0);  // late join, no Last-Event-ID
+    join(b, [&amp;] { produce({10, text[10]}); });
+    a.drain();
+    printf("B joined late: %s\n", ranges(b.got).c_str());
+
+    Viewer c("C", 0);  // the wrong order
+    joinNaive(c, [&amp;] { produce({11, text[11]}); });
+    a.drain();
+    b.drain();
+    produce({12, text[12]});
+    a.drain();
+    b.drain();
+    c.drain();
+
+    Viewer d("D", 9);  // reconnect, Last-Event-ID: 9
+    join(d, [] {});
+    printf("D resumed after 9: %s\n", ranges(d.got).c_str());
+
+    Line last = {13, text[13]};
+    produce(last);
+    for (Viewer* v : {&amp;a, &amp;b, &amp;c, &amp;d}) v-&gt;drain();
+    printf("--- wire, line 13 ---\n%s", frame(last).c_str());
+    printf("event: done\ndata: failed\n\n");
+    for (Viewer* v : {&amp;a, &amp;b, &amp;c, &amp;d}) printf("%s got %s\n", v-&gt;name.c_str(), ranges(v-&gt;got).c_str());
+    return 0;
+}</code></pre>
+  </div>
+</div>
+        <p>Output (the same for all three; Java 21, Go 1.27 and g++ 6.3 with <code>-std=c++14</code>):</p>
+<pre class="terminal"><code>hub: drop duplicate seq 7
+archive chunks: 2, pending: 1, tail: 5-9
+B joined late: 1-10
+C: GAP! expected 11, got 12
+D resumed after 9: 10-12
+--- wire, line 13 ---
+id: 13
+data: Error: probe failed
+data:     at check (deploy.js:42)
+
+event: done
+data: failed
+
+A got 1-13
+B got 1-13
+C got 1-10,12-13
+D got 10-13</code></pre>
+        <ul>
+          <li><code>Hub.publish</code> drops a line whose sequence number is not new (<code>hub: drop duplicate seq 7</code>). An agent retry can never show a line twice.</li>
+          <li><code>Archive.add</code> writes a chunk every 4 lines. After line 9 there are 2 saved chunks (lines 1-8) and 1 line still pending; the hot tail holds lines 5-9. Late joiners read old lines from chunks and recent lines from the tail.</li>
+          <li><code>join</code> subscribes <b>first</b>, then replays, then drains. Line 10 arrives during B's join; B still gets <code>1-10</code> with no gap.</li>
+          <li><code>joinNaive</code> replays first and subscribes after. Line 11 arrives in between, so C prints <code>GAP! expected 11, got 12</code> and ends with <code>1-10,12-13</code>: line 11 is lost for good.</li>
+          <li>D reconnects after line 9 and gets <code>10-13</code>: only what it missed.</li>
+          <li><code>frame</code> turns line 13 into two <code>data:</code> lines, and the last event is <code>event: done</code>.</li>
+        </ul>
+        <div class="callout warn"><p><b>One rule this demo depends on:</b> the hot tail (5 lines) is longer than the part of the archive that is not saved yet (at most 3 lines). If the archive fell further behind than the tail reaches, a late joiner would find a hole between "saved" and "in the tail". The <a href="#deep-dives">deep dive</a> on the hand-off shows how a real system guards this.</p></div>
+      

@@ -1,0 +1,196 @@
+
+        <h2>Key APIs</h2>
+        <p>An <b>API</b> (application programming interface) is the list of requests a program may send and the answers it gets back. A rate limiter has two of them: the <b>internal check</b> the gateway calls, and the <b>HTTP contract</b> that outside clients see.</p>
+<pre><code class="language-bash"># Internal: gateway -&gt; limiter (often a library call or gRPC, not HTTP)
+ShouldAllow(descriptors=[("api_key","k_8f2"), ("route","POST /v1/orders")], cost=1)
+  -&gt; { allowed: false, limit: 100, remaining: 0, reset_after_ms: 4200 }
+
+# Rules (config, hot-reloaded; stored in a config service or a K8s ConfigMap)
+rules:
+  - match: { api_key: "*" }          ; limit: 100 per minute ; algorithm: token_bucket
+  - match: { route: "POST /login" }  ; key: username ; limit: 5 per minute ; fail: closed
+  - match: { route: "*" }            ; limit: 50000 per second (global) ; algorithm: token_bucket
+
+# What the client sees when limited
+HTTP/1.1 429 Too Many Requests
+Retry-After: 4
+RateLimit-Policy: "default";q=100;w=60
+RateLimit: "default";r=0;t=4
+Content-Type: application/json
+{"error":"rate_limited","retry_after_seconds":4}</code></pre>
+        <ul>
+          <li><b><a href="{{BASE}}interview/glossary#grpc">gRPC</a></b> is a fast way for one program to call a function in another program over the network. Gateways often use it (or a plain library call) instead of HTTP for the internal check.</li>
+          <li>A <b>descriptor</b> is one (name, value) pair the rules can match on, such as <code>("api_key", "k_8f2")</code>.</li>
+          <li><code>cost</code> lets an expensive request spend more than one token.</li>
+          <li><b>Hot-reloaded</b> means the gateways pick up rule changes while running, without a restart. A <a href="{{BASE}}interview/glossary#configmap">ConfigMap</a> is a Kubernetes object that holds settings.</li>
+          <li><code>fail: closed</code> on the login rule means "if the limiter is broken, reject" (deep dive 2).</li>
+        </ul>
+        <p>The <code>RateLimit-Policy</code> and <code>RateLimit</code> headers come from an <a href="https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/" target="_blank" rel="noopener">IETF draft</a> (the IETF is the body that writes internet standards). In them, q = quota, w = window in seconds, r = requests remaining, t = seconds until reset. Many public APIs still send the older informal trio <code>X-RateLimit-Limit</code>, <code>X-RateLimit-Remaining</code>, <code>X-RateLimit-Reset</code>. Either is fine in an interview. What matters is telling the client <b>when to come back</b>, so well-behaved clients wait instead of hammering.</p>
+        <div class="callout note"><p><b>429 or 503?</b> 429 means "<i>you</i> sent too much" (one client over its limit). 503 Service Unavailable means "<i>we</i> are overloaded" (load shedding, for everyone). Stripe's write-up uses exactly this split: 429 for its per-user limiters, 503 from its load shedders.</p></div>
+
+        <h3>Try it: a toy limiter in one program</h3>
+        <p>Here is a per-API-key token bucket: capacity 5 (the biggest burst) and refill 1 token a second. The clock is passed in as a number, so the run is the same every time.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.*;
+
+public class ToyLimiter {
+    static final double CAPACITY = 5;   // biggest burst
+    static final double RATE = 1.0;     // tokens added per second
+
+    // One bucket per client key: how many tokens, and when we last refilled.
+    static Map&lt;String, double[]&gt; buckets = new HashMap&lt;&gt;();
+
+    // Returns the HTTP status the server would send: 200 (allowed) or 429.
+    static synchronized String take(String key, long nowMs) {
+        double[] b = buckets.get(key);
+        if (b == null) b = new double[] {CAPACITY, nowMs};   // a new client starts full
+        double tokens = b[0] + (nowMs - b[1]) / 1000.0 * RATE; // refill for the time passed
+        if (tokens &gt; CAPACITY) tokens = CAPACITY;
+        String answer;
+        if (tokens &gt;= 1) {
+            tokens = tokens - 1;                                // spend one token
+            answer = "200 OK  (tokens left " + (int) tokens + ")";
+        } else {
+            long retry = (long) Math.ceil((1 - tokens) / RATE);  // seconds until 1 token
+            answer = "429 Too Many Requests, Retry-After: " + retry;
+        }
+        buckets.put(key, new double[] {tokens, nowMs});
+        return answer;
+    }
+
+    public static void main(String[] args) {
+        for (int i = 1; i &lt;= 6; i++) {
+            System.out.println("t=0.0s demo  request " + i + " -&gt; " + take("demo", 0));
+        }
+        System.out.println("t=0.0s other request 1 -&gt; " + take("other", 0));
+        System.out.println("t=1.0s demo  request 7 -&gt; " + take("demo", 1000));
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"math"
+	"sync"
+)
+
+const (
+	capacity = 5.0 // biggest burst
+	rate     = 1.0 // tokens added per second
+)
+
+// bucket holds one client's tokens and the time we last refilled it.
+type bucket struct {
+	tokens float64
+	lastMs int64
+}
+
+var (
+	buckets = map[string]*bucket{}
+	mu      sync.Mutex
+)
+
+// take returns the HTTP status the server would send: 200 (allowed) or 429.
+func take(key string, nowMs int64) string {
+	mu.Lock()
+	defer mu.Unlock()
+	b, ok := buckets[key]
+	if !ok {
+		b = &amp;bucket{tokens: capacity, lastMs: nowMs} // a new client starts full
+		buckets[key] = b
+	}
+	tokens := b.tokens + float64(nowMs-b.lastMs)/1000.0*rate // refill for the time passed
+	if tokens &gt; capacity {
+		tokens = capacity
+	}
+	var answer string
+	if tokens &gt;= 1 {
+		tokens = tokens - 1 // spend one token
+		answer = fmt.Sprintf("200 OK  (tokens left %d)", int(tokens))
+	} else {
+		retry := int64(math.Ceil((1 - tokens) / rate)) // seconds until 1 token
+		answer = fmt.Sprintf("429 Too Many Requests, Retry-After: %d", retry)
+	}
+	b.tokens, b.lastMs = tokens, nowMs
+	return answer
+}
+
+func main() {
+	for i := 1; i &lt;= 6; i++ {
+		fmt.Printf("t=0.0s demo  request %d -&gt; %s\n", i, take("demo", 0))
+	}
+	fmt.Println("t=0.0s other request 1 -&gt;", take("other", 0))
+	fmt.Println("t=1.0s demo  request 7 -&gt;", take("demo", 1000))
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;cmath&gt;
+#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;sstream&gt;
+#include &lt;string&gt;
+using namespace std;
+
+const double CAPACITY = 5;   // biggest burst
+const double RATE = 1.0;     // tokens added per second
+
+// One client's tokens and the time we last refilled it.
+struct Bucket {
+    double tokens;
+    long long lastMs;
+};
+
+map&lt;string, Bucket&gt; buckets;   // one bucket per client key
+
+// Returns the HTTP status the server would send: 200 (allowed) or 429.
+// (A real server would guard the map with a mutex.)
+string take(const string&amp; key, long long nowMs) {
+    if (buckets.find(key) == buckets.end()) {
+        Bucket fresh = {CAPACITY, nowMs};          // a new client starts full
+        buckets[key] = fresh;
+    }
+    Bucket&amp; b = buckets[key];
+    double tokens = b.tokens + (nowMs - b.lastMs) / 1000.0 * RATE;  // refill
+    if (tokens &gt; CAPACITY) tokens = CAPACITY;
+    ostringstream answer;
+    if (tokens &gt;= 1) {
+        tokens = tokens - 1;                       // spend one token
+        answer &lt;&lt; "200 OK  (tokens left " &lt;&lt; (int)tokens &lt;&lt; ")";
+    } else {
+        long long retry = (long long)ceil((1 - tokens) / RATE);  // seconds until 1 token
+        answer &lt;&lt; "429 Too Many Requests, Retry-After: " &lt;&lt; retry;
+    }
+    b.tokens = tokens;
+    b.lastMs = nowMs;
+    return answer.str();
+}
+
+int main() {
+    for (int i = 1; i &lt;= 6; i++) {
+        cout &lt;&lt; "t=0.0s demo  request " &lt;&lt; i &lt;&lt; " -&gt; " &lt;&lt; take("demo", 0) &lt;&lt; "\n";
+    }
+    cout &lt;&lt; "t=0.0s other request 1 -&gt; " &lt;&lt; take("other", 0) &lt;&lt; "\n";
+    cout &lt;&lt; "t=1.0s demo  request 7 -&gt; " &lt;&lt; take("demo", 1000) &lt;&lt; "\n";
+    return 0;
+}</code></pre>
+  </div>
+</div>
+<pre class="terminal"><code>t=0.0s demo  request 1 -&gt; 200 OK  (tokens left 4)
+t=0.0s demo  request 2 -&gt; 200 OK  (tokens left 3)
+t=0.0s demo  request 3 -&gt; 200 OK  (tokens left 2)
+t=0.0s demo  request 4 -&gt; 200 OK  (tokens left 1)
+t=0.0s demo  request 5 -&gt; 200 OK  (tokens left 0)
+t=0.0s demo  request 6 -&gt; 429 Too Many Requests, Retry-After: 1
+t=0.0s other request 1 -&gt; 200 OK  (tokens left 4)
+t=1.0s demo  request 7 -&gt; 200 OK  (tokens left 0)</code></pre>
+        <ul>
+          <li>Each key has its own bucket: two numbers, tokens and the last refill time. A new client starts with a full bucket.</li>
+          <li><b>Refill:</b> tokens + (seconds passed × rate), capped at the capacity. At t = 1.0 s the empty bucket has gained 1 × 1 = 1 token.</li>
+          <li><b>Spend:</b> if at least 1 token is there, take it and answer 200; otherwise answer 429.</li>
+          <li><b>Retry-After:</b> (1 − tokens) ÷ rate, rounded up. With 0 tokens: (1 − 0) ÷ 1 = 1 second.</li>
+          <li>Requests 1-5 use the burst, request 6 is rejected, and key <code>other</code> is not affected by <code>demo</code>.</li>
+        </ul>
+        <p>This works perfectly for <b>one</b> process. The rest of the page is about making it work for 50 gateway machines.</p>

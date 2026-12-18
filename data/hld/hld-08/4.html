@@ -1,0 +1,96 @@
+
+        <h2>Wide-column stores</h2>
+        <p><b>A tiny example first.</b> A post office sorts letters first by city (which van takes them), then inside each city bag by street. Finding "all letters for MG Road, Pune" means opening one bag and reading one stretch. A wide-column store works the same way.</p>
+        <p>A <b>wide-column store</b> (Bigtable, HBase, Cassandra, ScyllaDB) looks like a table but behaves like a sorted map of maps:</p>
+        <ul>
+          <li>The <b>partition key</b> decides which machine holds a group of rows. It is turned into a number (hashed) and placed on a <b>ring</b> of servers (<a href="{{BASE}}interview/glossary#consistent-hashing">consistent hashing</a>).</li>
+          <li>The <b>clustering key</b> decides the sort order of rows inside that partition.</li>
+          <li>Every value carries the time it was written. If two writes clash, the newest one wins ("last write wins").</li>
+        </ul>
+        <p>Inside, it is an LSM-tree (log-structured merge tree, see <a href="{{BASE}}hld/hld-22">LSM Trees (hld-22)</a>; short version in <a href="{{BASE}}hld/hld-07#storage-engines">hld-07</a>): each write goes to a <b>commit log</b> (a safety file on disk) and a <b>memtable</b> (a sorted list in memory). When the memtable is full it is written to disk as an <b>SSTable</b> (a sorted file that never changes). A background job called <b>compaction</b> merges these files. That is why it is the classic pick for "billions of writes per day". Quick check: 1 billion writes a day / 86,400 seconds in a day = about 11,600 writes per second on average, and peaks are often 2-3 times that.</p>
+        <p>The one rule: <b>design one table per query</b>. Cassandra has no joins and weak secondary indexes, so if two screens ask different questions, you usually keep two tables with the same data and write both. This is called query-driven modeling. Discord's message table is the textbook example:</p>
+        <pre><code class="language-sql">CREATE TABLE messages (
+  channel_id bigint,
+  bucket     int,          -- 10-day window since Discord's epoch
+  message_id bigint,       -- Snowflake ID, sorts by time
+  author_id  bigint,
+  content    text,
+  PRIMARY KEY ((channel_id, bucket), message_id)
+) WITH CLUSTERING ORDER BY (message_id DESC);</code></pre>
+        <ul>
+          <li><code>PRIMARY KEY ((channel_id, bucket), message_id)</code>: the part in inner brackets is the partition key; <code>message_id</code> is the clustering key.</li>
+          <li><code>bucket</code> is a 10-day time window counted from Discord's start date (its <b>epoch</b>).</li>
+          <li>A <a href="{{BASE}}interview/glossary#snowflake-id">Snowflake ID</a> is a 64-bit ID that starts with the time, so sorting by ID sorts by time.</li>
+          <li><code>CLUSTERING ORDER BY (message_id DESC)</code> keeps the newest message first.</li>
+        </ul>
+        <p>"Give me the last 50 messages of channel 7" becomes one partition, read from the top. The bucket stops a busy channel from growing one endless partition. Discord used exactly this layout for trillions of messages (the full story, with numbers, is on <a href="{{BASE}}hld/hld-22">hld-22</a> and <a href="{{BASE}}hld/d04#data-model">d04</a>). The pain they hit is the pain you should name in an interview: <b>hot partitions</b> for popular channels (one slice getting far more traffic than others), compaction falling behind, and garbage-collection pauses in the <b>JVM</b> (Java Virtual Machine, which Cassandra runs on).</p>
+
+        <h3 id="table-per-query">One table per query: a worked example</h3>
+        <p>Say the chat app also needs "my recent messages" on a user's profile. That is a different question (by author, not by channel), so in Cassandra it gets a different table, and the app writes each message to both. Copying data on purpose so every read is cheap is called <a href="{{BASE}}interview/glossary#denormalization">denormalization</a>. The cost moves to writes, which Cassandra is good at.</p>
+        <pre><code class="language-sql">-- Q1/Q3: latest messages in a channel, newest first
+CREATE TABLE chat.messages_by_channel (
+  channel_id bigint,
+  bucket     int,        -- UTC day as yyyymmdd, e.g. 20261207
+  message_id timeuuid,   -- time-based ID: unique and sorts by time
+  author_id  bigint,
+  body       text,
+  PRIMARY KEY ((channel_id, bucket), message_id)
+) WITH CLUSTERING ORDER BY (message_id DESC);
+
+-- "My recent messages" is a different query, so a different table
+CREATE TABLE chat.messages_by_author (
+  author_id  bigint,
+  message_id timeuuid,
+  channel_id bigint,
+  body       text,        -- copied on purpose
+  PRIMARY KEY ((author_id), message_id)
+) WITH CLUSTERING ORDER BY (message_id DESC);
+
+-- Fast: one partition, read from the top
+SELECT message_id, author_id, body FROM chat.messages_by_channel
+WHERE channel_id = 42 AND bucket = 20261207 LIMIT 50;
+
+-- Rejected: author_id is not part of this table's key
+SELECT * FROM chat.messages_by_channel WHERE author_id = 7;
+-- InvalidRequest: ... use ALLOW FILTERING  (that means a full scan: don't)</code></pre>
+        <ul>
+          <li>Each table's partition key is the "who" of its query: <code>(channel_id, bucket)</code> for channel screens, <code>author_id</code> for profile screens.</li>
+          <li><code>timeuuid</code> is a UUID (Universally Unique Identifier) that starts with the time, so ordering by it orders by time.</li>
+          <li>Asking by a column that is not in the key is refused; <code>ALLOW FILTERING</code> makes Cassandra read every partition, which is far too slow on a big table.</li>
+          <li>Writing to two tables is two writes. If one fails, retry it; Cassandra's <b>logged batch</b> can make both happen eventually, at extra cost.</li>
+        </ul>
+
+        <h3 id="bucketing">Unbounded partitions: size the bucket with arithmetic</h3>
+        <p><b>A tiny example first.</b> If a library kept all books by one author on one shelf, a very busy author's shelf would collapse. So the library gives each decade its own shelf. The bucket in the partition key is that decade.</p>
+        <p>If the partition key were only <code>channel_id</code>, a busy channel's partition would grow forever. Big partitions are slow to read and to compact, use a lot of memory, and pin all that data (and traffic) on the same few replicas. A common rule of thumb is to keep a partition <b>under about 100 MB</b>. Here is how to pick the bucket:</p>
+        <ol class="steps">
+          <li><strong>Busiest channel.</strong> 100,000 messages a day x 1 KB = 100 MB a day.</li>
+          <li><strong>No bucket at all.</strong> 2 years of it in one partition: 100 MB x 730 days = 73 GB. Far too big.</li>
+          <li><strong>Day bucket.</strong> 100 MB per partition: right at the limit, with no room for a bad day.</li>
+          <li><strong>Hour bucket.</strong> 100 MB / 24 = about 4.2 MB per partition. Comfortable for the busiest channel.</li>
+          <li><strong>The quiet channel pays.</strong> A channel with 30 messages a day has about 30 / 24 = 1.25 messages per hour bucket. To fill one screen of 50 messages, the app must walk back about 50 / 1.25 = 40 hour buckets, which means 40 small reads. With day buckets it would be 50 / 30 = 2 reads.</li>
+          <li><strong>Choose.</strong> Pick the bucket so the busiest channels stay well under the limit, and cap how far back the app walks (or keep a small list of non-empty buckets per channel). Discord chose fixed 10-day windows for its message table; see <a href="{{BASE}}hld/d04#data-model">d04 Chat App</a> for that data model.</li>
+        </ol>
+        <figure class="diagram">
+          <svg viewBox="0 0 820 290" role="img" aria-label="Unbounded partition of 73 GB for channel 42 compared with day buckets of about 100 MB each, and a quiet channel whose hour buckets are mostly empty">
+            <text class="label title" x="410" y="24">Same channel, three partition keys</text>
+            <text class="label small left mono" x="20" y="56">PK (42)</text>
+            <rect class="box fail" x="150" y="40" width="650" height="30"/><text class="label small bad" x="475" y="60">one endless partition: 100 MB/day x 730 days = 73 GB</text>
+            <text class="label small left mono" x="20" y="112">PK (42, day)</text>
+            <rect class="box ok" x="150" y="96" width="150" height="30"/><text class="label small mono" x="225" y="116">20261205</text>
+            <rect class="box ok" x="310" y="96" width="150" height="30"/><text class="label small mono" x="385" y="116">20261206</text>
+            <rect class="box ok" x="470" y="96" width="150" height="30"/><text class="label small mono" x="545" y="116">20261207</text>
+            <text class="label small" x="710" y="116">~100 MB each</text>
+            <text class="label small muted" x="475" y="146">busiest channel: right at the 100 MB limit, no room for a bad day</text>
+            <text class="label small left mono" x="20" y="186">PK (42, hour)</text>
+            <rect class="box ok" x="150" y="170" width="24" height="30"/><rect class="box ok" x="178" y="170" width="24" height="30"/><rect class="box ok" x="206" y="170" width="24" height="30"/><rect class="box ok" x="234" y="170" width="24" height="30"/><rect class="box ok" x="262" y="170" width="24" height="30"/><rect class="box ok" x="290" y="170" width="24" height="30"/>
+            <text class="label small left" x="326" y="190">busy channel: ~4.2 MB per hour bucket</text>
+            <text class="label small left mono" x="20" y="240">quiet (7, hour)</text>
+            <rect class="box ghost" x="150" y="224" width="24" height="30"/><rect class="box db" x="178" y="224" width="24" height="30"/><rect class="box ghost" x="206" y="224" width="24" height="30"/><rect class="box ghost" x="234" y="224" width="24" height="30"/><rect class="box db" x="262" y="224" width="24" height="30"/><rect class="box ghost" x="290" y="224" width="24" height="30"/>
+            <text class="label small left" x="326" y="244">30 msgs/day = ~1.25 per bucket; one screen of 50 = ~40 reads</text>
+            <text class="label small muted" x="410" y="280">pick the bucket for the busiest channel, and cap how far back the app walks</text>
+          </svg>
+          <figcaption>A time bucket in the partition key keeps each partition bounded. Smaller buckets protect busy channels but make quiet channels walk through many near-empty partitions.</figcaption>
+        </figure>
+        <p>How Cassandra decides how many copies must answer a read or a write is the next section.</p>
+      

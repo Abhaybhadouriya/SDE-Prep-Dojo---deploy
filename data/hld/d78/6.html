@@ -1,0 +1,739 @@
+
+        <h2>Deep dives</h2>
+
+        <h3 id="write-order">1. Two stores, no shared transaction: which write goes last?</h3>
+        <p><b>Everyday example first.</b> When you move house, you put the furniture in the new flat <em>before</em> you give friends the new address. If you gave the address first, a friend might visit an empty flat. Giving out the address is the step that makes the new home "visible", so it goes last.</p>
+        <p>Here the database and the object store share no <a href="{{BASE}}interview/glossary#transaction">transaction</a> (a group of changes that all happen or none happen). This is the <b><a href="{{BASE}}interview/glossary#dual-write">dual-write</a></b> problem. The rule: <b>whatever makes the paste visible to users is written last</b>; for deletes, whatever hides it is written first. Each way the two can get out of step has its own fix:</p>
+        <div class="table-wrap">
+        <table class="table">
+          <thead><tr><th>Out-of-step state</th><th>How it happens</th><th>What users see</th><th>Fix</th></tr></thead>
+          <tbody>
+            <tr><td>Object, no row (orphan)</td><td>API crashed after the S3 write, before the row insert</td><td>Nothing (no row, no link)</td><td>A cleanup job deletes objects with no row after a grace period (say 24 hours). Use S3's daily <b>inventory report</b> (a file listing every object), not billions of LIST calls.</td></tr>
+            <tr><td>Row PENDING, no object</td><td>User gave up a direct upload</td><td>Nothing (PENDING is hidden)</td><td>Delete PENDING rows older than a few hours. A <b>lifecycle rule</b> (an S3 setting that deletes or moves objects after N days) aborts unfinished <b>multipart uploads</b> (a big file sent to S3 in parts and joined at the end) after 7 days.</td></tr>
+            <tr><td>Object exists, row still PENDING</td><td>The S3 event was delayed, duplicated or lost</td><td>"Still processing" for too long</td><td>A reconciler checks old PENDING rows with a <b>HEAD request</b> on the object (it asks only for the object's headers: does it exist, how big, without downloading it) and promotes them. The handler is idempotent, so a duplicate event is harmless.</td></tr>
+            <tr><td>Row READY, object missing</td><td>Deleted in the wrong order, or a bug removed objects</td><td>A broken link (the bad one)</td><td>Delete by marking the row DELETED first, then removing the object. Turn on <b>bucket versioning</b> (S3 keeps old copies when an object is deleted or overwritten) so a buggy delete can be undone, with the limits in <a href="#expiry">deep dive 4</a>.</td></tr>
+          </tbody>
+        </table>
+        </div>
+        <figure class="diagram">
+          <svg viewBox="0 0 880 330" role="img" aria-label="Four out-of-step states between the database row and the S3 object, each with the crash that causes it and its fix; only READY with no object is visible to users">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <text class="label small start" x="20" y="22">State (users never see the grey ones)</text>
+            <text class="label small start" x="560" y="22">Fix</text>
+            <rect class="box ghost" x="20" y="40" width="420" height="56"/>
+            <text class="label" x="230" y="60">Object, no row (orphan)</text>
+            <text class="label small" x="230" y="80">crash after the S3 write, before the row insert</text>
+            <rect class="box ghost" x="20" y="110" width="420" height="56"/>
+            <text class="label" x="230" y="130">Row PENDING, no object</text>
+            <text class="label small" x="230" y="150">user gave up the direct upload</text>
+            <rect class="box ghost" x="20" y="180" width="420" height="56"/>
+            <text class="label" x="230" y="200">Object + row still PENDING</text>
+            <text class="label small" x="230" y="220">the S3 event was late, doubled or lost</text>
+            <rect class="box fail" x="20" y="250" width="420" height="56"/>
+            <text class="label bad" x="230" y="270">Row READY, no object (broken link)</text>
+            <text class="label small" x="230" y="290">deleted in the wrong order, or a bug</text>
+            <path class="arrow ok" d="M440 68 L553 68"/>
+            <path class="arrow ok" d="M440 138 L553 138"/>
+            <path class="arrow ok" d="M440 208 L553 208"/>
+            <path class="arrow ok" d="M440 278 L553 278"/>
+            <rect class="box ok" x="560" y="46" width="300" height="44"/><text class="label small" x="710" y="68">cleanup job, inventory report, 24 h grace</text>
+            <rect class="box ok" x="560" y="116" width="300" height="44"/><text class="label small" x="710" y="138">delete old PENDING rows</text>
+            <rect class="box ok" x="560" y="186" width="300" height="44"/><text class="label small" x="710" y="208">reconciler: HEAD the object, promote</text>
+            <rect class="box ok" x="560" y="256" width="300" height="44"/><text class="label small" x="710" y="278">mark row DELETED first, then the object</text>
+          </svg>
+          <figcaption>Three out-of-step states stay hidden from users and are cleaned up later; only "READY, no object" breaks a link, so the write order must prevent it.</figcaption>
+        </figure>
+        <div class="callout tip"><p><b>Small path vs large path.</b> For small pastes the API writes body then row (READY). For large pastes the row is written first, but as PENDING, which users cannot see; the visible switch (PENDING to READY) still happens after the object exists. Same rule, different first step.</p></div>
+
+        <h3 id="keys">2. Keys that cannot be guessed</h3>
+        <p><b>Everyday example first.</b> If hotel rooms were numbered 101, 102, 103, a stranger could knock on every door. If each guest got a random 12-letter code instead, knocking at random would almost never find anyone.</p>
+        <p>A counter turned into base62 (<code>1, 2, ... a, b, ...</code>) gives unique keys with no collision check, but they are <b>sequential</b>: anyone can walk through every unlisted paste. So unlisted pastes need <b>random</b> keys. The usual design is a <b>key service</b> (a key generation service, KGS, see <a href="{{BASE}}hld/d01">URL Shortener</a>): it pre-generates random keys, removes duplicates offline, and hands them out in batches. Two more rules: draw randomness from a secure source (Java <code>SecureRandom</code>, Go <code>crypto/rand</code>), and <b>never reuse a key</b>, even after the paste expires, or an old shared link would open someone else's paste.</p>
+        <h4>Worked example 4: is 8 characters enough?</h4>
+        <ol class="steps">
+          <li><strong>Shorthand first.</strong> 10<sup>8</sup> means 1 followed by 8 zeros (100,000,000); 2.18 x 10<sup>14</sup> is about 218 trillion. Dividing powers of ten just subtracts the small numbers: 10<sup>14</sup> / 10<sup>8</sup> = 10<sup>6</sup> (a million).</li>
+          <li><strong>Space.</strong> 62<sup>8</sup> = about 2.18 x 10<sup>14</sup> keys.</li>
+          <li><strong>Live pastes.</strong> Say 100 million unlisted pastes exist (10<sup>8</sup>).</li>
+          <li><strong>Chance per guess.</strong> 10<sup>8</sup> / 2.18 x 10<sup>14</sup> = 1 in about <b>2.18 million</b>.</li>
+          <li><strong>A patient attacker.</strong> A botnet (many hijacked machines) makes 1,000 guesses a second. 2,180,000 / 1,000 = 2,180 seconds = <b>one random paste every ~36 minutes</b>, about 40 a day. Not a targeted paste, but someone's.</li>
+          <li><strong>10 characters.</strong> 62<sup>10</sup> = 8.4 x 10<sup>17</sup>; / 10<sup>8</sup> = 8.4 x 10<sup>9</sup> guesses per hit; / 1,000 per second = 8.4 million seconds = <b>about 97 days per hit</b>.</li>
+          <li><strong>12 characters.</strong> 62<sup>12</sup> = 3.2 x 10<sup>21</sup>; / 10<sup>8</sup> / 1,000 = 3.2 x 10<sup>10</sup> seconds = <b>about 1,000 years per hit</b>.</li>
+        </ol>
+        <p><b>Decision:</b> 8 characters is fine for counting (we never run out) and for public pastes. For unlisted pastes use 10-12 characters, add a rate limit on 404 answers per IP (many misses in a row is a guessing attack), and tell users that unlisted is not private. GitHub takes the same view: secret gists have long hex IDs (written with 16 symbols, 0-9 and a-f), and the docs still warn that anyone with the URL can read them.</p>
+        <p>For more on making unique IDs at scale, see <a href="{{BASE}}hld/d31">Distributed Unique ID Generator (Snowflake)</a>. Note that Snowflake IDs are <em>ordered</em> by time, which is exactly what you do <em>not</em> want for an unlisted link.</p>
+
+        <h3 id="presigned">3. Presigned uploads without opening a hole</h3>
+        <p><b>Everyday example first.</b> A building guard can carry every parcel up to the 9th floor himself, or give you a visitor pass for "floor 9, room 4, next 10 minutes". With the pass he can keep watching the door.</p>
+        <h4>Worked example 5: why not just send the bytes through the API?</h4>
+        <ol class="steps">
+          <li><strong>Upload rate (worst case).</strong> 10 million uploads a month / 2,592,000 seconds = <b>about 3.9 uploads per second</b>.</li>
+          <li><strong>Time per upload.</strong> A 10 MB paste on a slow phone link of 1 megabit per second: 10 MB x 8 = 80 megabits / 1 Mbit/s = <b>80 seconds</b>.</li>
+          <li><strong>Busy API workers</strong> (Little's law: busy workers = arrival rate x time each takes): 3.9 x 80 = <b>about 310 workers busy just holding uploads</b>, and every byte crosses the API twice (in from the client, out to S3).</li>
+          <li><strong>With a presigned URL.</strong> The API only signs a URL, about 50 ms: 3.9 x 0.05 = <b>0.2 busy workers</b>. The slow transfer happens between the phone and S3.</li>
+        </ol>
+        <p>For a typical 10 KB paste the gain is tiny, which is why many designs proxy small pastes and presign only large ones. Now, the safety rules. A presigned URL is a <b>bearer token</b>: whoever holds it can use it, like cash.</p>
+        <ul>
+          <li><b>Scope.</b> One bucket, one server-chosen object key, one action (PUT or GET). Never use the user's file name as the key (name clashes and <code>../</code> tricks).</li>
+          <li><b>Short life.</b> Minutes, not days. AWS allows up to 7 days for a URL signed with long-term keys (Signature Version 4); do not use that. You cannot revoke one URL by itself, so a short expiry is the real defence.</li>
+          <li><b>Size and type.</b> A presigned <b>POST</b> policy can carry a <code>content-length-range</code> condition (for example 1 byte to 10 MB). A presigned PUT can include the exact <code>Content-Length</code> and <code>Content-Type</code> in the signature. Check the real size again after upload (the event or a HEAD request tells you) and reject anything that does not match.</li>
+          <li><b>Handle with care.</b> HTTPS only; keep these URLs out of logs and analytics; record who each was issued to.</li>
+          <li><b>Browser uploads</b> need <a href="{{BASE}}interview/glossary#cors">CORS</a> (rules that let a web page call another domain) on the bucket. Very large files use a <a href="{{BASE}}interview/glossary#multipart-upload">multipart upload</a> (parts of 5 MiB to 5 GiB, up to 10,000 parts). That is overkill for a 10 MB cap, but say it if the interviewer raises the limit.</li>
+        </ul>
+        <p>The same pattern in more depth: <a href="{{BASE}}hld/p06">Pattern: Handling Large Blobs</a> and <a href="{{BASE}}hld/d74">Document Upload &amp; Async Processing</a>.</p>
+
+        <h3 id="expiry">4. Expiry that is right even when cleanup is late</h3>
+        <p><b>Everyday example first.</b> A shop does not wait for the cleaner to remove expired milk before refusing to sell it. The cashier reads the date on every carton at the till. The cleaner clears the shelf later.</p>
+        <p>Same for pastes: <b>check <code>expires_at</code> on every read</b>. The answer is correct the very second the paste expires, whatever the background jobs are doing. Then delete the bytes cheaply, later. Three ways to delete, and their trade-offs:</p>
+        <div class="table-wrap">
+        <table class="table">
+          <thead><tr><th>Method</th><th>How it works</th><th>Good at</th><th>Weak at</th></tr></thead>
+          <tbody>
+            <tr><td><b>Lazy check on read</b></td><td>Every read compares <code>expires_at</code> with now</td><td>Exact; no job needed for correctness</td><td>Frees no space; an expired paste nobody reads stays forever</td></tr>
+            <tr><td><b>Cleaner (sweeper) job</b></td><td>Every few minutes, delete expired rows in batches using the partial index</td><td>Frees rows; works for short expiries (10 minutes)</td><td>Must batch (big deletes lock and bloat tables); must also delete objects</td></tr>
+            <tr><td><b>Storage lifecycle rule</b></td><td>An S3 rule expires objects under a prefix after N days</td><td>Bulk deletes for free, no LIST calls</td><td>Day granularity only; runs in the background, so objects can linger a while after the date</td></tr>
+            <tr><td><b>Database TTL</b> (DynamoDB, Cassandra)</td><td>The database deletes items whose TTL passed</td><td>No job to run</td><td>DynamoDB deletes lazily, often days later, so you must still filter on read</td></tr>
+          </tbody>
+        </table>
+        </div>
+        <p><b>The design we use:</b> lazy check on every read for correctness; bodies written under a prefix per expiry class (<code>ttl-1d/</code>, <code>ttl-30d/</code>, <code>keep/</code>) with one lifecycle rule per prefix; a cleaner job for rows and for the short classes (10 minutes, 1 hour) that lifecycle rules cannot express.</p>
+<pre><code class="language-json">{
+  "Rules": [
+    { "ID": "expire-1d",  "Filter": { "Prefix": "ttl-1d/" },  "Status": "Enabled", "Expiration": { "Days": 1 } },
+    { "ID": "expire-30d", "Filter": { "Prefix": "ttl-30d/" }, "Status": "Enabled", "Expiration": { "Days": 30 } },
+    { "ID": "abort-mpu",  "Filter": { "Prefix": "" }, "Status": "Enabled",
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 } },
+    { "ID": "purge-old-versions", "Filter": { "Prefix": "" }, "Status": "Enabled",
+      "NoncurrentVersionExpiration": { "NoncurrentDays": 1 },
+      "Expiration": { "ExpiredObjectDeleteMarker": true } }
+  ]
+}</code></pre>
+        <p><b>Watch out: versioning changes what "delete" means.</b> On a versioned bucket, an Expiration rule or a plain DELETE only adds a <b>delete marker</b>; the bytes stay as an old (noncurrent) version. Without the last rule above, expired pastes would never free their storage. <code>NoncurrentVersionExpiration</code> removes old versions 1 day after they stop being current (one day to undo a buggy delete), and <code>ExpiredObjectDeleteMarker</code> clears the leftover markers. Private and burn-after-reading bodies are stricter: delete the exact version (DELETE with <code>versionId</code>), or keep them under a prefix or bucket that is not versioned, and allow <code>s3:GetObjectVersion</code> to almost no one.</p>
+        <h4>Worked example 6: sizing the cleaner</h4>
+        <ol class="steps">
+          <li><strong>Rows to delete.</strong> Say 60% of the 1 million daily pastes have an expiry: 600,000 rows a day.</li>
+          <li><strong>Batch size.</strong> Delete 1,000 rows per statement (small enough to keep locks short): 600,000 / 1,000 = 600 batches a day.</li>
+          <li><strong>Pace.</strong> One batch every 5 seconds: 600 x 5 = 3,000 seconds = <b>50 minutes of light work a day</b>. Fine for one job; no need to scan the table.</li>
+        </ol>
+<pre><code class="language-sql">-- One cleaner batch (Postgres). The partial index finds the rows; SKIP LOCKED lets two cleaners run safely.
+DELETE FROM pastes
+WHERE paste_key IN (
+  SELECT paste_key FROM pastes
+  WHERE expires_at &lt; now()
+  ORDER BY expires_at
+  LIMIT 1000
+  FOR UPDATE SKIP LOCKED
+)
+RETURNING paste_key, expiry_class;   -- tells the job which objects to delete (short classes only)</code></pre>
+        <p>At much larger scale, <b>partition</b> the table by expiry day (split it into one physical table per day). Dropping yesterday's partition is one instant command instead of millions of row deletes.</p>
+        <h4>404 or 410?</h4>
+        <ul>
+          <li><b>410 Gone</b> tells the reader "this existed and has expired", which is friendlier ("ask the sender for a new link").</li>
+          <li><b>404 Not Found</b> reveals nothing, which is safer for private pastes (it does not confirm the key ever existed).</li>
+          <li>Once the cleaner deletes the row, you can no longer tell "expired" from "never existed", so you answer 404 anyway, unless you keep a tiny <b>tombstone</b> (a marker row that says "this key is dead"). Tombstones also enforce "never reuse a key".</li>
+          <li>A common choice: 410 for expired public and unlisted pastes while the row exists, 404 for everything else. Both are fine in an interview if you explain why.</li>
+        </ul>
+        <figure class="diagram">
+          <svg viewBox="0 0 880 260" role="img" aria-label="Expiry timeline: created 10:00, expires 10:37 and returns 410, cleaner deletes the row about 10:40 and reads return 404, lifecycle rule deletes the object the next day; the CDN copy ends at 10:37">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <path class="arrow" d="M30 150 L850 150"/>
+            <rect class="box ok" x="60" y="110" width="370" height="34"/><text class="label small" x="245" y="127">200: the paste</text>
+            <rect class="box warn" x="430" y="110" width="120" height="34"/><text class="label small" x="490" y="127">410 Gone</text>
+            <rect class="box ghost" x="550" y="110" width="290" height="34"/><text class="label small" x="695" y="127">404 Not Found (row is gone)</text>
+            <rect class="box cache" x="110" y="60" width="320" height="30"/><text class="label small" x="270" y="75">CDN copy, max-age capped: ends at 10:37</text>
+            <path class="line" d="M60 145 L60 165"/><text class="label small" x="60" y="180">10:00</text><text class="label small" x="60" y="198">created</text>
+            <path class="line" d="M110 145 L110 165"/><text class="label small" x="120" y="216">10:05 CDN fetch</text>
+            <path class="line" d="M430 145 L430 165"/><text class="label small" x="430" y="180">10:37</text><text class="label small" x="430" y="198">expires</text>
+            <path class="line" d="M550 145 L550 165"/><text class="label small" x="550" y="180">~10:40</text><text class="label small" x="550" y="198">cleaner deletes row</text>
+            <path class="line" d="M800 145 L800 165"/><text class="label small" x="790" y="180">next day</text><text class="label small" x="760" y="198">lifecycle deletes object</text>
+            <text class="label small" x="440" y="245">reads check expires_at, so 410 starts at 10:37 sharp, whatever the cleaner is doing</text>
+          </svg>
+          <figcaption>Reads switch to 410 the second the paste expires, to 404 once the cleaner removes the row, and the bytes go a day later.</figcaption>
+        </figure>
+
+        <h3 id="burn">5. Burn after reading: exactly one reader wins</h3>
+        <p><b>Everyday example first.</b> A friend passes you a note in class: "read it, then tear it up". If two people grab the note at the same moment, only one can hold it. The paper itself makes sure of that. In a computer, nothing does unless we design it.</p>
+        <p>The naive code is <b>read, then delete</b>: <code>SELECT</code> the paste, return it, then <code>DELETE</code> it. Two readers who arrive in the same millisecond can both finish the SELECT before either DELETE runs, so <b>both see the secret</b>. This is a <a href="{{BASE}}interview/glossary#race-condition">race condition</a> (the result depends on who happens to run first). The fix is one <b>atomic</b> step (it happens as a whole; nothing can cut into the middle) that both deletes and returns:</p>
+<pre><code class="language-sql">-- Postgres: delete and hand back the row in ONE statement
+DELETE FROM pastes
+WHERE paste_key = $1 AND burn_after_read AND status = 1
+  AND (expires_at IS NULL OR expires_at &gt; now())
+RETURNING body_inline, size_bytes, expiry_class;</code></pre>
+        <ul>
+          <li>Both readers' DELETE statements target the same row. The database gives the row lock to one; the other waits.</li>
+          <li>When the first commits, the second re-checks the row, finds it gone, and matches <b>0 rows</b>. Only the request that got a row back may show the text.</li>
+          <li>MySQL has no <code>DELETE ... RETURNING</code>. Use <code>UPDATE pastes SET burned = 1 WHERE paste_key = ? AND burned = 0</code>, and only the request that changed 1 row reads and then deletes the body. In Redis, <code>GETDEL</code> (Redis 6.2+) does get-and-delete as one command.</li>
+          <li>Bodies over 4 KB live in S3. The winner reads the object, then deletes it (the exact version, if the bucket is versioned, so no old copy stays readable). The row is already gone, so no one else can find the object in between. If the winner crashes between the row delete and the S3 read, the note is lost (this is the safe failure for a secret) and the orphan-object cleanup from <a href="#write-order">deep dive 1</a> removes the bytes later.</li>
+          <li>Also delete the paste's Redis metadata entry on burn and on delete, not only the CDN copy, so no cache can still say "this paste exists".</li>
+        </ul>
+        <div class="stepper" data-stepper>
+          <svg viewBox="0 0 880 360" role="img" aria-label="Two readers open a burn-after-reading paste at the same moment; only one gets the text">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <rect class="box client" x="20" y="60" width="140" height="56"/>
+            <text class="label" x="90" y="82">Reader A</text>
+            <text class="label small" x="90" y="102">at 10:00:00.001</text>
+            <rect class="box client" x="20" y="230" width="140" height="56"/>
+            <text class="label" x="90" y="252">Reader B</text>
+            <text class="label small" x="90" y="272">at 10:00:00.001</text>
+            <rect class="box svc" x="330" y="145" width="150" height="56"/>
+            <text class="label" x="405" y="167">Paste API</text>
+            <text class="label small" x="405" y="187">two requests</text>
+            <rect class="box db" x="640" y="135" width="210" height="76"/>
+            <text class="label" x="745" y="157">Row Pq81mZ0c</text>
+            <text class="label small" x="745" y="177">burn_after_read = true</text>
+            <text class="label small" x="745" y="195">status READY</text>
+            <g data-step="1">
+              <path class="arrow" d="M160 88 L323 160"/>
+              <path class="arrow" d="M160 258 L323 188"/>
+              <text class="label small" x="245" y="104">POST /reveal</text>
+              <text class="label small" x="245" y="246">POST /reveal</text>
+            </g>
+            <g data-step="2">
+              <path class="arrow" d="M480 162 L633 155"/>
+              <path class="arrow dashed" d="M480 186 L633 192"/>
+              <text class="label small" x="560" y="138">DELETE ... RETURNING</text>
+              <text class="label small" x="560" y="214">DELETE ... RETURNING</text>
+            </g>
+            <g data-step="3">
+              <rect class="box ring" x="640" y="135" width="210" height="76"/>
+              <text class="label small ok" x="745" y="120">A holds the row lock</text>
+              <text class="label small" x="745" y="232">B waits</text>
+            </g>
+            <g data-step="4">
+              <path class="arrow ok" d="M330 160 L167 92"/>
+              <text class="label small ok" x="245" y="52">200: the text (1 row)</text>
+              <rect class="box fail" x="640" y="135" width="210" height="76"/>
+              <text class="label small bad" x="745" y="250">row deleted, commit</text>
+            </g>
+            <g data-step="5">
+              <path class="arrow bad" d="M330 190 L167 254"/>
+              <text class="label small bad" x="245" y="310">404: 0 rows</text>
+            </g>
+            <g data-step="6">
+              <rect class="box queue" x="640" y="280" width="210" height="50"/>
+              <text class="label small" x="745" y="298">S3 body deleted next</text>
+              <text class="label small" x="745" y="316">CDN: never cached (no-store)</text>
+              <path class="arrow dashed" d="M745 211 L745 273"/>
+            </g>
+          </svg>
+          <ol class="stepper-captions">
+            <li><b>Same moment.</b> Readers A and B open the link in the same millisecond.</li>
+            <li><b>One statement each.</b> Both requests run the same DELETE ... RETURNING.</li>
+            <li><b>Row lock.</b> The database lets A's statement go first; B's must wait.</li>
+            <li><b>A wins.</b> A's delete returns the row, so A sees the text.</li>
+            <li><b>B loses.</b> B's statement finds no row and returns 0 rows: 404.</li>
+            <li><b>Tidy up.</b> The body object is deleted, and no cache ever kept a copy.</li>
+          </ol>
+        </div>
+        <p><b>The trap interviewers like:</b> link-preview bots. Slack, WhatsApp and email scanners fetch every URL to show a preview. If <code>GET /Pq81mZ0c</code> burned the paste, the bot would read it and the human would get 404. So the GET returns a small page ("This note will be deleted after you read it. Show it?") and only the button's <code>POST /reveal</code> runs the delete. Also send <code>Cache-Control: no-store</code>, so no CDN or browser cache keeps a copy.</p>
+        <p>Here is the same logic as a small program, with a clock in minutes. It also shows expiry (410 before the cleaner runs, 404 after) and the gist revisions from the next deep dive. The program is single-threaded; in production the database makes the get-and-delete atomic.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.*;
+
+public class PasteDemo {
+    // ---------- Part 1: expiry and burn-after-reading ----------
+    static class Paste {
+        String text;
+        int expiresAt;   // minute when it expires; -1 = never
+        boolean burn;    // delete on the first read
+        Paste(String text, int expiresAt, boolean burn) {
+            this.text = text;
+            this.expiresAt = expiresAt;
+            this.burn = burn;
+        }
+    }
+
+    // key -&gt; paste (in a real system: the metadata table)
+    static final Map&lt;String, Paste&gt; pastes = new TreeMap&lt;&gt;();
+
+    static String read(String key, int now) {
+        Paste p = pastes.get(key);
+        if (p == null) return "404 Not Found";
+        // Check expiry on EVERY read, even if the cleaner has not run yet.
+        if (p.expiresAt != -1 &amp;&amp; now &gt;= p.expiresAt) return "410 Gone";
+        if (p.burn) {
+            // Read and delete in ONE step (SQL: DELETE ... RETURNING).
+            // Only the caller that really removed the row gets the text.
+            Paste taken = pastes.remove(key);
+            if (taken == null) return "404 Not Found";
+            return "200 OK: " + taken.text + " (now deleted)";
+        }
+        return "200 OK: " + p.text;
+    }
+
+    // The background cleaner: deletes every expired paste.
+    static int cleaner(int now) {
+        int removed = 0;
+        Iterator&lt;Paste&gt; it = pastes.values().iterator();
+        while (it.hasNext()) {
+            Paste p = it.next();
+            if (p.expiresAt != -1 &amp;&amp; now &gt;= p.expiresAt) {
+                it.remove();
+                removed++;
+            }
+        }
+        return removed;
+    }
+
+    // ---------- Part 2: gist revisions with content-addressed blobs ----------
+    // hash -&gt; file body. Same text = same hash = stored once.
+    static final Map&lt;String, String&gt; blobs = new TreeMap&lt;&gt;();
+
+    // FNV-1a 64-bit: a short, simple hash for the demo (real systems use SHA-256).
+    static String hash(String s) {
+        long h = 0xcbf29ce484222325L;
+        for (int i = 0; i &lt; s.length(); i++) {
+            h ^= s.charAt(i);
+            h *= 0x100000001b3L;
+        }
+        return String.format("%016x", h).substring(0, 8);
+    }
+
+    // Save one revision. Returns its tree: file name -&gt; blob hash.
+    static Map&lt;String, String&gt; commit(String label, Map&lt;String, String&gt; files) {
+        Map&lt;String, String&gt; tree = new TreeMap&lt;&gt;();
+        int added = 0;
+        for (Map.Entry&lt;String, String&gt; f : files.entrySet()) {
+            String h = hash(f.getValue());
+            if (!blobs.containsKey(h)) {   // only new content is stored
+                blobs.put(h, f.getValue());
+                added++;
+            }
+            tree.put(f.getKey(), h);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry&lt;String, String&gt; e : tree.entrySet()) {
+            sb.append(' ').append(e.getKey()).append('=').append(e.getValue());
+        }
+        System.out.println(label + ":" + sb + " | new blobs " + added + ", total " + blobs.size());
+        return tree;
+    }
+
+    public static void main(String[] args) {
+        System.out.println("== Part 1: expiry and burn-after-reading ==");
+        pastes.put("Xb72kQ9a", new Paste("crash log line 42", 60, false));
+        pastes.put("Pq81mZ0c", new Paste("wifi password tea4two", -1, true));
+        System.out.println("t=10 read Xb72kQ9a      -&gt; " + read("Xb72kQ9a", 10));
+        System.out.println("t=10 reader A Pq81mZ0c  -&gt; " + read("Pq81mZ0c", 10));
+        System.out.println("t=10 reader B Pq81mZ0c  -&gt; " + read("Pq81mZ0c", 10));
+        System.out.println("t=61 read Xb72kQ9a      -&gt; " + read("Xb72kQ9a", 61));
+        System.out.println("t=61 cleaner removed    -&gt; " + cleaner(61));
+        System.out.println("t=62 read Xb72kQ9a      -&gt; " + read("Xb72kQ9a", 62));
+
+        System.out.println("== Part 2: gist revisions ==");
+        Map&lt;String, String&gt; files = new TreeMap&lt;&gt;();
+        files.put("main.go", "package main");
+        files.put("README.md", "v1 notes");
+        commit("r1", files);
+        files.put("README.md", "v2 notes");       // edit one file
+        commit("r2", files);
+        files.put("README.md", "v1 notes");       // revert the edit
+        Map&lt;String, String&gt; r3 = commit("r3", files);
+        // A fork copies the head pointer (the tree), not the bytes.
+        Map&lt;String, String&gt; fork = new TreeMap&lt;&gt;(r3);
+        System.out.println("fork of r3: same tree " + fork.equals(r3) + " | new blobs 0, total " + blobs.size());
+        System.out.println("full copies would store 6 bodies; content-addressed stores " + blobs.size());
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+)
+
+// ---------- Part 1: expiry and burn-after-reading ----------
+
+type Paste struct {
+	Text      string
+	ExpiresAt int  // minute when it expires; -1 = never
+	Burn      bool // delete on the first read
+}
+
+// key -&gt; paste (in a real system: the metadata table)
+var (
+	mu     sync.Mutex
+	pastes = map[string]*Paste{}
+)
+
+func read(key string, now int) string {
+	mu.Lock() // one reader at a time: get-and-delete is one step
+	defer mu.Unlock()
+	p, ok := pastes[key]
+	if !ok {
+		return "404 Not Found"
+	}
+	// Check expiry on EVERY read, even if the cleaner has not run yet.
+	if p.ExpiresAt != -1 &amp;&amp; now &gt;= p.ExpiresAt {
+		return "410 Gone"
+	}
+	if p.Burn {
+		// Read and delete in ONE step (SQL: DELETE ... RETURNING).
+		delete(pastes, key)
+		return "200 OK: " + p.Text + " (now deleted)"
+	}
+	return "200 OK: " + p.Text
+}
+
+// The background cleaner: deletes every expired paste.
+func cleaner(now int) int {
+	mu.Lock()
+	defer mu.Unlock()
+	removed := 0
+	for k, p := range pastes {
+		if p.ExpiresAt != -1 &amp;&amp; now &gt;= p.ExpiresAt {
+			delete(pastes, k)
+			removed++
+		}
+	}
+	return removed
+}
+
+// ---------- Part 2: gist revisions with content-addressed blobs ----------
+
+// hash -&gt; file body. Same text = same hash = stored once.
+var blobs = map[string]string{}
+
+// FNV-1a 64-bit: a short, simple hash for the demo (real systems use SHA-256).
+func hash(s string) string {
+	var h uint64 = 0xcbf29ce484222325
+	for i := 0; i &lt; len(s); i++ {
+		h ^= uint64(s[i])
+		h *= 0x100000001b3
+	}
+	return fmt.Sprintf("%016x", h)[:8]
+}
+
+// Save one revision. Returns its tree: file name -&gt; blob hash.
+func commit(label string, files map[string]string) map[string]string {
+	names := make([]string, 0, len(files))
+	for n := range files {
+		names = append(names, n)
+	}
+	sort.Strings(names) // same order as Java's TreeMap
+	tree := map[string]string{}
+	added := 0
+	var sb strings.Builder
+	for _, n := range names {
+		h := hash(files[n])
+		if _, seen := blobs[h]; !seen { // only new content is stored
+			blobs[h] = files[n]
+			added++
+		}
+		tree[n] = h
+		sb.WriteString(" " + n + "=" + h)
+	}
+	fmt.Printf("%s:%s | new blobs %d, total %d\n", label, sb.String(), added, len(blobs))
+	return tree
+}
+
+func sameTree(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+func main() {
+	fmt.Println("== Part 1: expiry and burn-after-reading ==")
+	pastes["Xb72kQ9a"] = &amp;Paste{"crash log line 42", 60, false}
+	pastes["Pq81mZ0c"] = &amp;Paste{"wifi password tea4two", -1, true}
+	fmt.Println("t=10 read Xb72kQ9a      -&gt; " + read("Xb72kQ9a", 10))
+	fmt.Println("t=10 reader A Pq81mZ0c  -&gt; " + read("Pq81mZ0c", 10))
+	fmt.Println("t=10 reader B Pq81mZ0c  -&gt; " + read("Pq81mZ0c", 10))
+	fmt.Println("t=61 read Xb72kQ9a      -&gt; " + read("Xb72kQ9a", 61))
+	fmt.Printf("t=61 cleaner removed    -&gt; %d\n", cleaner(61))
+	fmt.Println("t=62 read Xb72kQ9a      -&gt; " + read("Xb72kQ9a", 62))
+
+	fmt.Println("== Part 2: gist revisions ==")
+	files := map[string]string{"main.go": "package main", "README.md": "v1 notes"}
+	commit("r1", files)
+	files["README.md"] = "v2 notes" // edit one file
+	commit("r2", files)
+	files["README.md"] = "v1 notes" // revert the edit
+	r3 := commit("r3", files)
+	// A fork copies the head pointer (the tree), not the bytes.
+	fork := map[string]string{}
+	for k, v := range r3 {
+		fork[k] = v
+	}
+	fmt.Printf("fork of r3: same tree %t | new blobs 0, total %d\n", sameTree(fork, r3), len(blobs))
+	fmt.Printf("full copies would store 6 bodies; content-addressed stores %d\n", len(blobs))
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;iomanip&gt;
+#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;sstream&gt;
+#include &lt;string&gt;
+using namespace std;
+
+// ---------- Part 1: expiry and burn-after-reading ----------
+struct Paste {
+    string text;
+    int expiresAt;  // minute when it expires; -1 = never
+    bool burn;      // delete on the first read
+};
+
+// key -&gt; paste (in a real system: the metadata table)
+map&lt;string, Paste&gt; pastes;
+
+string readPaste(const string&amp; key, int now) {
+    map&lt;string, Paste&gt;::iterator it = pastes.find(key);
+    if (it == pastes.end()) return "404 Not Found";
+    // Check expiry on EVERY read, even if the cleaner has not run yet.
+    if (it-&gt;second.expiresAt != -1 &amp;&amp; now &gt;= it-&gt;second.expiresAt) return "410 Gone";
+    if (it-&gt;second.burn) {
+        // Read and delete in ONE step (SQL: DELETE ... RETURNING).
+        string text = it-&gt;second.text;
+        pastes.erase(it);
+        return "200 OK: " + text + " (now deleted)";
+    }
+    return "200 OK: " + it-&gt;second.text;
+}
+
+// The background cleaner: deletes every expired paste.
+int cleaner(int now) {
+    int removed = 0;
+    for (map&lt;string, Paste&gt;::iterator it = pastes.begin(); it != pastes.end();) {
+        if (it-&gt;second.expiresAt != -1 &amp;&amp; now &gt;= it-&gt;second.expiresAt) {
+            it = pastes.erase(it);
+            removed++;
+        } else {
+            ++it;
+        }
+    }
+    return removed;
+}
+
+// ---------- Part 2: gist revisions with content-addressed blobs ----------
+// hash -&gt; file body. Same text = same hash = stored once.
+map&lt;string, string&gt; blobs;
+
+// FNV-1a 64-bit: a short, simple hash for the demo (real systems use SHA-256).
+string hashOf(const string&amp; s) {
+    unsigned long long h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i &lt; s.size(); i++) {
+        h ^= (unsigned char)s[i];
+        h *= 0x100000001b3ULL;
+    }
+    ostringstream out;
+    out &lt;&lt; hex &lt;&lt; setw(16) &lt;&lt; setfill('0') &lt;&lt; h;
+    return out.str().substr(0, 8);
+}
+
+// Save one revision. Returns its tree: file name -&gt; blob hash.
+map&lt;string, string&gt; commit(const string&amp; label, const map&lt;string, string&gt;&amp; files) {
+    map&lt;string, string&gt; tree;
+    int added = 0;
+    string line;
+    for (map&lt;string, string&gt;::const_iterator f = files.begin(); f != files.end(); ++f) {
+        string h = hashOf(f-&gt;second);
+        if (blobs.count(h) == 0) {  // only new content is stored
+            blobs[h] = f-&gt;second;
+            added++;
+        }
+        tree[f-&gt;first] = h;
+        line += " " + f-&gt;first + "=" + h;
+    }
+    cout &lt;&lt; label &lt;&lt; ":" &lt;&lt; line &lt;&lt; " | new blobs " &lt;&lt; added &lt;&lt; ", total " &lt;&lt; blobs.size() &lt;&lt; "\n";
+    return tree;
+}
+
+int main() {
+    cout &lt;&lt; "== Part 1: expiry and burn-after-reading ==\n";
+    Paste a = {"crash log line 42", 60, false};
+    Paste b = {"wifi password tea4two", -1, true};
+    pastes["Xb72kQ9a"] = a;
+    pastes["Pq81mZ0c"] = b;
+    cout &lt;&lt; "t=10 read Xb72kQ9a      -&gt; " &lt;&lt; readPaste("Xb72kQ9a", 10) &lt;&lt; "\n";
+    cout &lt;&lt; "t=10 reader A Pq81mZ0c  -&gt; " &lt;&lt; readPaste("Pq81mZ0c", 10) &lt;&lt; "\n";
+    cout &lt;&lt; "t=10 reader B Pq81mZ0c  -&gt; " &lt;&lt; readPaste("Pq81mZ0c", 10) &lt;&lt; "\n";
+    cout &lt;&lt; "t=61 read Xb72kQ9a      -&gt; " &lt;&lt; readPaste("Xb72kQ9a", 61) &lt;&lt; "\n";
+    cout &lt;&lt; "t=61 cleaner removed    -&gt; " &lt;&lt; cleaner(61) &lt;&lt; "\n";
+    cout &lt;&lt; "t=62 read Xb72kQ9a      -&gt; " &lt;&lt; readPaste("Xb72kQ9a", 62) &lt;&lt; "\n";
+
+    cout &lt;&lt; "== Part 2: gist revisions ==\n";
+    map&lt;string, string&gt; files;
+    files["main.go"] = "package main";
+    files["README.md"] = "v1 notes";
+    commit("r1", files);
+    files["README.md"] = "v2 notes";  // edit one file
+    commit("r2", files);
+    files["README.md"] = "v1 notes";  // revert the edit
+    map&lt;string, string&gt; r3 = commit("r3", files);
+    // A fork copies the head pointer (the tree), not the bytes.
+    map&lt;string, string&gt; fork = r3;
+    cout &lt;&lt; "fork of r3: same tree " &lt;&lt; (fork == r3 ? "true" : "false")
+         &lt;&lt; " | new blobs 0, total " &lt;&lt; blobs.size() &lt;&lt; "\n";
+    cout &lt;&lt; "full copies would store 6 bodies; content-addressed stores " &lt;&lt; blobs.size() &lt;&lt; "\n";
+    return 0;
+}</code></pre>
+  </div>
+</div>
+        <p>Output (the same for all three; run with <code>javac PasteDemo.java &amp;&amp; java PasteDemo</code>, <code>go run main.go</code>, or <code>g++ -std=c++14 paste_demo.cpp &amp;&amp; ./a.out</code>):</p>
+<pre><code class="language-text">== Part 1: expiry and burn-after-reading ==
+t=10 read Xb72kQ9a      -&gt; 200 OK: crash log line 42
+t=10 reader A Pq81mZ0c  -&gt; 200 OK: wifi password tea4two (now deleted)
+t=10 reader B Pq81mZ0c  -&gt; 404 Not Found
+t=61 read Xb72kQ9a      -&gt; 410 Gone
+t=61 cleaner removed    -&gt; 1
+t=62 read Xb72kQ9a      -&gt; 404 Not Found
+== Part 2: gist revisions ==
+r1: README.md=cebbfdef main.go=55021290 | new blobs 2, total 2
+r2: README.md=6171419f main.go=55021290 | new blobs 1, total 3
+r3: README.md=cebbfdef main.go=55021290 | new blobs 0, total 3
+fork of r3: same tree true | new blobs 0, total 3
+full copies would store 6 bodies; content-addressed stores 3</code></pre>
+        <ul>
+          <li><code>read</code> checks expiry <em>before</em> anything else, so at t=61 the paste is already 410 even though the cleaner has not run.</li>
+          <li>For a burn paste, the remove call itself decides the winner: reader B finds nothing and gets 404.</li>
+          <li>After the cleaner removes the row at t=61, the same key answers 404: the system can no longer tell "expired" from "never existed".</li>
+          <li><code>commit</code> stores a body only if its hash is new. Reverting README.md in r3 stores nothing, and the fork copies only the tree.</li>
+        </ul>
+
+        <h3 id="caching">6. Cache metadata, not bodies; let the CDN carry public raw text</h3>
+        <p><b>Everyday example first.</b> A shopkeeper keeps the price list on the counter (small, asked about all day) but leaves the heavy sacks of rice in the godown (the back store room).</p>
+        <ul>
+          <li><b>Metadata rows</b> are small (300 B) and read on every request: cache them in Redis. 1 million hot rows x 300 B = 300 MB of RAM. At 580 reads a second and a 90% hit ratio, the database sees only 58 reads a second.</li>
+          <li><b>Bodies</b> are big. A 10 MB body in RAM is expensive, and object storage already serves reads well. So do <b>not</b> put bodies in Redis.</li>
+          <li><b>Public raw bodies</b> never change once written, so the CDN may cache them, but <b>never past expiry</b>. Set <code>max-age</code> to the smaller of "time left" and one day.</li>
+          <li><b>Never cache</b> private, password-protected or burn-after-reading pastes on a shared cache (<code>Cache-Control: private, no-store</code>).</li>
+          <li><b>Deletes</b>: purge the CDN URL, or keep <code>max-age</code> short enough that a deleted paste disappears within minutes. If editing is allowed, put the version in the URL (<code>/raw/Xb72kQ9a/v2</code>) so you never need to purge.</li>
+        </ul>
+        <h4>Worked example 7: capping the CDN time</h4>
+        <ol class="steps">
+          <li>A paste is created at 10:00 and expires at 10:37.</li>
+          <li>The CDN asks for it at 10:05. Time left: 37 - 5 = 32 minutes = 32 x 60 = <b>1,920 seconds</b>.</li>
+          <li>min(1,920, 86,400) = 1,920, so the origin answers <code>Cache-Control: public, max-age=1920</code>.</li>
+          <li>The CDN drops its copy at exactly 10:37, the same second the API starts answering 410.</li>
+        </ol>
+        <p><b>A paste goes viral</b> (50,000 reads a second): the CDN serves almost all of them. With a 99.9% hit ratio the origin sees 50,000 x 0.001 = 50 requests a second. Turn on <b>request coalescing</b> (the CDN sends one request to the origin for many waiting users) so a cache miss does not cause a <a href="{{BASE}}interview/glossary#thundering-herd">thundering herd</a>.</p>
+
+        <h3 id="xss">7. Stored XSS: why raw text lives on a separate domain</h3>
+        <p><b>Everyday example first.</b> A notice board in a school lobby lets anyone pin a note. That is fine until someone pins a note that says "Office: all students go home now" on official letterhead. The fix is to put the public board somewhere that clearly is not the office.</p>
+        <p>A paste can contain HTML and JavaScript. If <code>paste.example/raw/abc</code> were served as <code>text/html</code>, the browser would run that script <em>as our site</em>: it could read the victim's session, call our API as them, or show a fake login form. That is <b>stored XSS</b>. The defences, together:</p>
+        <ul>
+          <li><b>Separate domain.</b> Serve raw content from a different registrable domain (<code>pastecdn.example</code>, not a subdomain of <code>paste.example</code>), so it shares no cookies with the main site. GitHub does the same: raw gist content comes from <code>gist.githubusercontent.com</code>, not <code>github.com</code>.</li>
+          <li><b><code>Content-Type: text/plain; charset=utf-8</code></b> so the browser shows text instead of running it.</li>
+          <li><b><code>X-Content-Type-Options: nosniff</code></b> so the browser does not "guess" that the text looks like HTML and run it anyway.</li>
+          <li><b>A strict Content Security Policy</b> (CSP: a header listing what a page may load or run), for example <code>Content-Security-Policy: default-src 'none'; sandbox</code>, as an extra layer.</li>
+          <li><b>On the main HTML page</b>, the code view must escape the text (show <code>&amp;lt;script&amp;gt;</code> as characters). Syntax highlighting happens in the browser on escaped text.</li>
+        </ul>
+        <figure class="diagram">
+          <svg viewBox="0 0 880 260" role="img" aria-label="Stored XSS in two lanes: served as HTML on the main domain the script runs with the site's cookies; served as plain text from a separate domain the browser only shows characters">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <text class="label small start bad" x="20" y="22">Bad lane</text>
+            <rect class="box client" x="20" y="35" width="200" height="60"/><text class="label small" x="120" y="55">attacker pastes</text><text class="label mono" x="120" y="77">&lt;script&gt;...</text>
+            <rect class="box warn" x="300" y="35" width="260" height="60"/><text class="label small" x="430" y="55">victim opens paste.example/raw/abc</text><text class="label small" x="430" y="77">served as text/html</text>
+            <rect class="box fail" x="640" y="35" width="220" height="60"/><text class="label small bad" x="750" y="55">script runs as our site</text><text class="label small" x="750" y="77">reads paste.example cookies</text>
+            <path class="arrow bad" d="M220 65 L293 65"/>
+            <path class="arrow bad" d="M560 65 L633 65"/>
+            <text class="label small start ok" x="20" y="142">Good lane</text>
+            <rect class="box client" x="20" y="155" width="200" height="60"/><text class="label small" x="120" y="175">same paste</text><text class="label mono" x="120" y="197">&lt;script&gt;...</text>
+            <rect class="box svc" x="300" y="155" width="260" height="60"/><text class="label small" x="430" y="175">served from raw.pastecdn.example</text><text class="label small" x="430" y="197">text/plain + nosniff</text>
+            <rect class="box ok" x="640" y="155" width="220" height="60"/><text class="label small ok" x="750" y="175">browser shows the characters</text><text class="label small" x="750" y="197">no cookies to steal</text>
+            <path class="arrow ok" d="M220 185 L293 185"/>
+            <path class="arrow ok" d="M560 185 L633 185"/>
+            <text class="label small" x="440" y="245">a separate registrable domain shares no cookies with the main site</text>
+          </svg>
+          <figcaption>The same script is dangerous when served as HTML on our main domain and harmless when served as plain text from a separate domain.</figcaption>
+        </figure>
+
+        <h3 id="gists">8. Gists: content-addressed revisions</h3>
+        <p><b>Everyday example first.</b> A teacher keeps every draft of a class play. Draft 2 changes only one scene. She does not photocopy the whole script again: she keeps the old pages and adds the one new scene, plus a contents page saying which scene sheets make up draft 2.</p>
+        <p>Every gist is a small git repository, so each edit is a commit. You can store revisions the same way without running git:</p>
+        <ul>
+          <li><b>Blob</b>: a file's content, stored under its <b>SHA-256</b> hash (a 64-hex-character fingerprint; any change to the text gives a completely different hash). Same text, same hash, stored once. Git itself names objects by SHA-1 by default (newer git can use SHA-256); the idea is identical.</li>
+          <li><b>Tree</b>: a small map "file name to blob hash" for one revision.</li>
+          <li><b>Revision</b>: a tree plus a pointer to its <b>parent</b> revision, plus author and time.</li>
+          <li><b>Head</b>: the gist row points at its latest revision. An edit adds a revision and moves the head.</li>
+        </ul>
+        <figure class="diagram">
+          <svg viewBox="0 0 880 380" role="img" aria-label="Gist revisions r1, r2, r3 with parent links, each pointing at content-addressed blobs; a fork points at r3">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <rect class="box highlight" x="20" y="40" width="120" height="50"/>
+            <text class="label" x="80" y="60">gist head</text>
+            <text class="label small" x="80" y="78">points to r3</text>
+            <rect class="box client" x="20" y="150" width="120" height="50"/>
+            <text class="label" x="80" y="170">fork</text>
+            <text class="label small" x="80" y="188">0 bytes copied</text>
+            <rect class="box svc" x="230" y="30" width="220" height="70"/>
+            <text class="label" x="340" y="52">r3 (revert)</text>
+            <text class="label small mono" x="340" y="78">README=cebb main=5502</text>
+            <rect class="box svc" x="230" y="150" width="220" height="70"/>
+            <text class="label" x="340" y="172">r2 (edit README)</text>
+            <text class="label small mono" x="340" y="198">README=6171 main=5502</text>
+            <rect class="box svc" x="230" y="270" width="220" height="70"/>
+            <text class="label" x="340" y="292">r1 (first save)</text>
+            <text class="label small mono" x="340" y="318">README=cebb main=5502</text>
+            <path class="arrow" d="M140 65 L223 65"/>
+            <path class="arrow" d="M140 170 L223 85"/>
+            <path class="arrow dashed" d="M250 100 L250 143"/>
+            <path class="arrow dashed" d="M250 220 L250 263"/>
+            <text class="label small start" x="258" y="124">parent</text>
+            <text class="label small start" x="258" y="244">parent</text>
+            <rect class="box queue" x="640" y="30" width="210" height="60"/>
+            <text class="label" x="745" y="52">blob 5502</text>
+            <text class="label small" x="745" y="72">main.go "package main"</text>
+            <rect class="box queue" x="640" y="160" width="210" height="60"/>
+            <text class="label" x="745" y="182">blob cebb</text>
+            <text class="label small" x="745" y="202">README "v1 notes"</text>
+            <rect class="box queue" x="640" y="280" width="210" height="60"/>
+            <text class="label" x="745" y="302">blob 6171</text>
+            <text class="label small" x="745" y="322">README "v2 notes"</text>
+            <path class="arrow" d="M450 55 L633 55"/>
+            <path class="arrow" d="M450 75 L633 180"/>
+            <path class="arrow" d="M450 180 L633 70"/>
+            <path class="arrow" d="M450 200 L633 300"/>
+            <path class="arrow" d="M450 295 L633 80"/>
+            <path class="arrow" d="M450 315 L633 200"/>
+          </svg>
+          <figcaption>Three revisions share three blobs: main.go is stored once for all of them, and the revert in r3 points back at the old README blob, so it stores nothing new.</figcaption>
+        </figure>
+        <ul>
+          <li><b>History</b> = start at head and follow parent pointers.</li>
+          <li><b>Diff</b> r2 vs r3 = compare the two trees (only README changed), then run a text diff on just those two blobs.</li>
+          <li><b>Fork</b> = a new gist row whose <code>head_rev</code> is the same revision. Revision rows are shared (their key is their own hash, not the gist id), so the fork's history and diffs work at once. Zero body bytes copied, one row.</li>
+          <li><b>Delete</b> = a <b>garbage collection</b> job (a clean-up that finds things nothing points to). It is a <b>mark-and-sweep</b>: mark every revision reachable from any live gist's head (follow parents), then sweep revisions nobody reached and their <code>blob_refs</code> rows; a blob with no <code>blob_refs</code> row left is deleted. Only touch things unreferenced for a grace period (say 7 days), so a save that is half done is never swept. Never delete a blob directly; another gist may share it.</li>
+        </ul>
+        <h4>Worked example 8: full copies vs content-addressed</h4>
+        <ol class="steps">
+          <li>A gist has 3 files: 4 KB + 2 KB + 10 KB = <b>16 KB</b>.</li>
+          <li>It gets 20 revisions; each edit changes only the 2 KB file.</li>
+          <li><strong>Full copies:</strong> 20 x 16 KB = <b>320 KB</b>.</li>
+          <li><strong>Content-addressed:</strong> first revision 16 KB + 19 edits x 2 KB = 16 + 38 = <b>54 KB</b>, plus 20 tiny tree rows (about 150 B each = 3 KB).</li>
+          <li><strong>Saving:</strong> 1 - 57 / 320 = <b>about 82% less storage</b>. A fork adds one row and 0 KB of bodies.</li>
+        </ol>
+        <div class="callout note"><p><b>Full copies, diffs or blobs?</b> Storing <b>diffs</b> (only the changed lines) saves even more, but reading revision 20 means replaying 19 diffs, and one corrupt diff breaks every later version. Content-addressed whole files are simple and each revision reads in one step. Git does both: whole objects first, then it compresses similar objects into "packfiles" with deltas in the background. Say that and you have covered the follow-up.</p></div>
+
+        <h3 id="privacy">9. Private, password and zero-knowledge pastes</h3>
+        <ul>
+          <li><b>Private</b>: the API checks who is asking on every read (a session or token), and bodies are served only through short presigned GETs, never the public CDN.</li>
+          <li><b>Password</b>: store only a slow hash (bcrypt or Argon2), never the password. Limit wrong guesses per paste and per IP.</li>
+          <li><b>Client-side encryption</b> (zero-knowledge): the browser encrypts the text before upload and puts the key in the URL <b>fragment</b> (the part after <code>#</code>). Browsers never send the fragment to the server, so the server stores only scrambled bytes. PrivateBin works this way. The cost: the server cannot scan the content for abuse, and if the link is lost, the paste is lost.</li>
+        </ul>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>Zero-knowledge pastes are like a locked box sent by courier, with the key handed to your friend in person. The courier carries the box but can never open it. If your friend loses the key, nobody can open the box, not even the courier company.</p>
+        </div>
+
+        <h3 id="abuse">10. Abuse, durability and backups</h3>
+        <ul>
+          <li><b>Size cap.</b> Reject over-size bodies with 413; smaller caps for anonymous users; a storage quota per account.</li>
+          <li><b>Rate limits</b> on creation per account and per IP (see <a href="{{BASE}}hld/d02">Distributed Rate Limiter</a>), a CAPTCHA (a small puzzle that bots find hard) for anonymous bursts, and a separate limit on 404s to slow key guessing.</li>
+          <li><b>Scanning.</b> Public pastes are a favourite place to leak API keys and to host malware links. Scan new public pastes for secret patterns (and notify the token's issuer) and for known-bad URLs. Add a report button and a takedown flag that every read checks. See <a href="{{BASE}}hld/hld-18">Edge Defense</a>.</li>
+          <li><b>Durability.</b> S3 is designed for 99.999999999% ("11 nines") durability, but that covers disks failing, not your own bug that deletes a prefix. Turn on bucket versioning and back up the metadata database regularly.</li>
+          <li><b>Hot prefixes.</b> S3 handles at least 3,500 writes and 5,500 reads a second per prefix, and spreads load as prefixes grow. Random keys after the expiry prefix spread load well.</li>
+        </ul>
+        <p>For how object storage itself works inside, see <a href="{{BASE}}hld/d36">S3-like Object Storage</a>.</p>
+      

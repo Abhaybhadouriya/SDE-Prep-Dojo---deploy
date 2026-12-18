@@ -1,0 +1,609 @@
+
+  <h2>Code: a bounded, thread-safe pool with leak checks</h2>
+  <p>This is the full interview answer. All three programs were compiled and run and print the same output. The pool:</p>
+  <ul>
+    <li>has at most 2 connections (<code>max</code>),</li>
+    <li>makes callers wait, but only up to a timeout,</li>
+    <li>checks connections on borrow and on return and resets them,</li>
+    <li>hands out a Lease that gives the connection back when closed,</li>
+    <li>can list leases that were held too long (likely leaks).</li>
+  </ul>
+  <p>The files live in <code>lld-code/lld-pat-object-pool/</code>.</p>
+  <div class="callout tip"><p><b>Map before you read:</b> which class plays which role in the Java tab. Go and C++ use the same names.</p></div>
+  <div class="table-wrap"><table class="table"><thead><tr><th>Pattern role</th><th>Java class</th><th>Lines</th><th>Look for</th></tr></thead><tbody>
+    <tr><td>Reusable object</td><td><code>Connection</code></td><td>13-22</td><td>slow to create, has per-user data</td></tr>
+    <tr><td>Handle</td><td><code>Lease</code></td><td>25-42</td><td><code>close()</code> gives it back</td></tr>
+    <tr><td>Pool</td><td><code>ConnectionPool</code></td><td>44-111</td><td><code>acquire</code> with a timeout; <code>release</code> always gives the slot back</td></tr>
+    <tr><td>Leak check</td><td><code>suspectedLeaks</code></td><td>101-108</td><td>leases held longer than a limit</td></tr>
+    <tr><td>Client</td><td><code>main</code></td><td>113-161</td><td>try-with-resources, five scenes</td></tr>
+  </tbody></table></div>
+  <div class="callout note"><p><b>New words in this code.</b> <b>try-with-resources</b> (Java): <code>try (Lease l = ...) { }</code> calls <code>l.close()</code> automatically when the block ends, even on an error. <b>defer</b> (Go): <code>defer l.Close()</code> runs <code>Close</code> when the function returns. <b><a href="{{BASE}}interview/glossary#raii">RAII</a></b> (C++, "Resource Acquisition Is Initialization"): an object's destructor (the function that runs when it goes out of scope) gives the resource back. <b>Goroutine</b>: Go's light-weight thread, started with <code>go func() { ... }()</code>. <b>Channel</b>: a Go pipe between goroutines; a buffered channel of size <code>max</code> works as a semaphore. <code>std::unique_ptr</code> (C++): a pointer that owns its object and deletes it automatically. <code>std::condition_variable</code> (C++): lets a thread sleep until another thread says "something changed".</p></div>
+<div class="tabs" data-tabs="lang">
+<div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+public class PoolDemo {
+
+    // The expensive thing we want to reuse (think: a database connection).
+    static final class Connection {
+        final int id;
+        String user = "";            // per-user data: MUST be wiped on return
+        boolean broken = false;
+        Connection(int id) {
+            this.id = id;
+            System.out.println("  [create] conn-" + id + " (slow handshake)");
+        }
+        String query(String sql) { return "conn-" + id + " ran '" + sql + "' as " + user; }
+    }
+
+    // What the client holds. AutoCloseable, so try-with-resources always gives it back.
+    static final class Lease implements AutoCloseable {
+        private final ConnectionPool pool;
+        private final Connection conn;
+        private final String borrower;
+        private final long borrowedAt = System.nanoTime();
+        private boolean returned = false;
+
+        Lease(ConnectionPool pool, Connection conn, String borrower) {
+            this.pool = pool; this.conn = conn; this.borrower = borrower;
+        }
+        Connection get() {
+            if (returned) throw new IllegalStateException("used after release");
+            return conn;
+        }
+        @Override public void close() {
+            if (!returned) { returned = true; pool.release(this); }
+        }
+    }
+
+    static final class ConnectionPool {
+        private final int max;
+        private final Semaphore slots;                          // at most max borrowed at once
+        private final ArrayDeque&lt;Connection&gt; idle = new ArrayDeque&lt;&gt;();
+        private final Set&lt;Lease&gt; inUse = new HashSet&lt;&gt;();
+        private int nextId = 1;
+        private int alive = 0;
+
+        ConnectionPool(int max) {
+            this.max = max;
+            this.slots = new Semaphore(max, true);              // fair: first come, first served
+        }
+
+        Lease acquire(String who, long timeoutMs) throws InterruptedException, TimeoutException {
+            if (!slots.tryAcquire(timeoutMs, TimeUnit.MILLISECONDS)) {
+                throw new TimeoutException("pool exhausted: " + max + " in use");
+            }
+            try {
+                Connection c = takeIdle();
+                if (c == null) c = new Connection(newId());     // slow work, done outside the lock
+                Lease lease = new Lease(this, c, who);
+                synchronized (this) { inUse.add(lease); }
+                return lease;
+            } catch (RuntimeException e) {
+                slots.release();                                // never lose a slot
+                throw e;
+            }
+        }
+
+        private synchronized Connection takeIdle() {
+            while (!idle.isEmpty()) {
+                Connection c = idle.pop();                      // most recently returned first
+                if (!c.broken) return c;                        // check on borrow
+                alive--;
+                System.out.println("  [evict] dropping a broken idle connection");
+            }
+            return null;                                        // nothing idle: caller creates one
+        }
+
+        private synchronized int newId() { alive++; return nextId++; }
+
+        private void release(Lease lease) {
+            synchronized (this) {
+                if (!inUse.remove(lease)) throw new IllegalStateException("double release");
+                Connection c = lease.conn;
+                if (c.broken) {                                 // check on return
+                    alive--;
+                    System.out.println("  [evict] broken on return, destroyed");
+                } else {
+                    c.user = "";                                // reset: wipe the last user's data
+                    idle.push(c);                               // &lt;-- the pattern: keep it for reuse
+                }
+            }
+            slots.release();                                    // wakes one waiting caller
+        }
+
+        // Leak check: list every lease held longer than the limit.
+        synchronized List&lt;String&gt; suspectedLeaks(long limitMs) {
+            List&lt;String&gt; out = new ArrayList&lt;&gt;();
+            for (Lease l : inUse) {
+                long heldMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - l.borrowedAt);
+                if (heldMs &gt; limitMs) out.add("held by " + l.borrower);
+            }
+            return out;
+        }
+
+        synchronized String stats() { return "alive=" + alive + " idle=" + idle.size() + " inUse=" + inUse.size(); }
+    }
+
+    public static void main(String[] args) throws Exception {
+        ConnectionPool pool = new ConnectionPool(2);
+
+        System.out.println("1) Borrow, use, give back:");
+        try (Lease l = pool.acquire("main", 1000)) {
+            l.get().user = "asha";
+            System.out.println("  " + l.get().query("SELECT 1"));
+        }
+        try (Lease l = pool.acquire("main", 1000)) {
+            System.out.println("  reused conn-" + l.get().id + ", user reset to '" + l.get().user + "'");
+        }
+        System.out.println("  " + pool.stats());
+
+        System.out.println("2) Pool empty: 2 held, a third caller times out:");
+        Lease a = pool.acquire("main", 1000);
+        Lease b = pool.acquire("main", 1000);
+        try {
+            pool.acquire("main", 200);
+        } catch (TimeoutException e) {
+            System.out.println("  " + e.getMessage());
+        }
+
+        System.out.println("3) A waiting caller wakes up when someone gives back:");
+        String[] result = new String[1];
+        Thread worker = new Thread(() -&gt; {
+            try (Lease l = pool.acquire("worker-1", 2000)) {
+                result[0] = "worker-1 got conn-" + l.get().id;
+            } catch (Exception e) {
+                result[0] = "worker-1 failed: " + e.getMessage();
+            }
+        });
+        worker.start();
+        Thread.sleep(100);                     // let the worker start waiting
+        a.close();                             // this wakes the worker
+        worker.join();
+        System.out.println("  " + result[0]);
+
+        System.out.println("4) Leak check (b was never given back):");
+        Thread.sleep(60);
+        System.out.println("  held longer than 50 ms: " + pool.suspectedLeaks(50));
+
+        System.out.println("5) A broken connection is thrown away, the pool heals:");
+        b.get().broken = true;
+        b.close();
+        try (Lease l1 = pool.acquire("main", 1000); Lease l2 = pool.acquire("main", 1000)) {
+            System.out.println("  two at once: conn-" + l1.get().id + ", conn-" + l2.get().id);
+        }
+        System.out.println("  " + pool.stats());
+    }
+}</code></pre>
+</div>
+<div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+)
+
+// The expensive thing we want to reuse (think: a database connection).
+type Connection struct {
+	ID     int
+	User   string // per-user data: MUST be wiped on return
+	Broken bool
+}
+
+func newConnection(id int) *Connection {
+	fmt.Printf("  [create] conn-%d (slow handshake)\n", id)
+	return &amp;Connection{ID: id}
+}
+
+func (c *Connection) Query(sql string) string {
+	return fmt.Sprintf("conn-%d ran '%s' as %s", c.ID, sql, c.User)
+}
+
+// What the client holds. Call Close (in real code: defer l.Close()) to give it back.
+type Lease struct {
+	pool       *Pool
+	conn       *Connection
+	borrower   string
+	borrowedAt time.Time
+	returned   bool
+}
+
+func (l *Lease) Get() *Connection {
+	if l.returned {
+		panic("used after release")
+	}
+	return l.conn
+}
+
+func (l *Lease) Close() {
+	if !l.returned {
+		l.returned = true
+		l.pool.release(l)
+	}
+}
+
+type Pool struct {
+	max    int
+	slots  chan struct{} // a buffered channel used as a counter of free slots
+	mu     sync.Mutex    // guards everything below
+	idle   []*Connection
+	inUse  map[*Lease]bool
+	nextID int
+	alive  int
+}
+
+func NewPool(max int) *Pool {
+	p := &amp;Pool{max: max, slots: make(chan struct{}, max), inUse: map[*Lease]bool{}, nextID: 1}
+	for i := 0; i &lt; max; i++ {
+		p.slots &lt;- struct{}{} // start with max free slots
+	}
+	return p
+}
+
+func (p *Pool) Acquire(who string, timeout time.Duration) (*Lease, error) {
+	select {
+	case &lt;-p.slots: // got a free slot
+	case &lt;-time.After(timeout):
+		return nil, fmt.Errorf("pool exhausted: %d in use", p.max)
+	}
+	c := p.takeIdle()
+	if c == nil {
+		c = newConnection(p.newID()) // slow work, done outside the lock
+	}
+	l := &amp;Lease{pool: p, conn: c, borrower: who, borrowedAt: time.Now()}
+	p.mu.Lock()
+	p.inUse[l] = true
+	p.mu.Unlock()
+	return l, nil
+}
+
+func (p *Pool) takeIdle() *Connection {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for len(p.idle) &gt; 0 {
+		c := p.idle[len(p.idle)-1] // most recently returned first
+		p.idle = p.idle[:len(p.idle)-1]
+		if !c.Broken { // check on borrow
+			return c
+		}
+		p.alive--
+		fmt.Println("  [evict] dropping a broken idle connection")
+	}
+	return nil // nothing idle: caller creates one
+}
+
+func (p *Pool) newID() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.alive++
+	id := p.nextID
+	p.nextID++
+	return id
+}
+
+func (p *Pool) release(l *Lease) {
+	p.mu.Lock()
+	if !p.inUse[l] {
+		p.mu.Unlock()
+		panic("double release")
+	}
+	delete(p.inUse, l)
+	if l.conn.Broken { // check on return
+		p.alive--
+		fmt.Println("  [evict] broken on return, destroyed")
+	} else {
+		l.conn.User = ""                // reset: wipe the last user's data
+		p.idle = append(p.idle, l.conn) // &lt;-- the pattern: keep it for reuse
+	}
+	p.mu.Unlock()
+	p.slots &lt;- struct{}{} // wakes one waiting caller
+}
+
+// SuspectedLeaks lists every lease held longer than the limit.
+func (p *Pool) SuspectedLeaks(limit time.Duration) []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := []string{}
+	for l := range p.inUse {
+		if time.Since(l.borrowedAt) &gt; limit {
+			out = append(out, "held by "+l.borrower)
+		}
+	}
+	return out
+}
+
+func (p *Pool) Stats() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return fmt.Sprintf("alive=%d idle=%d inUse=%d", p.alive, len(p.idle), len(p.inUse))
+}
+
+func main() {
+	pool := NewPool(2)
+
+	fmt.Println("1) Borrow, use, give back:")
+	l, _ := pool.Acquire("main", time.Second)
+	l.Get().User = "asha"
+	fmt.Println("  " + l.Get().Query("SELECT 1"))
+	l.Close()
+	l, _ = pool.Acquire("main", time.Second)
+	fmt.Printf("  reused conn-%d, user reset to '%s'\n", l.Get().ID, l.Get().User)
+	l.Close()
+	fmt.Println("  " + pool.Stats())
+
+	fmt.Println("2) Pool empty: 2 held, a third caller times out:")
+	a, _ := pool.Acquire("main", time.Second)
+	b, _ := pool.Acquire("main", time.Second)
+	if _, err := pool.Acquire("main", 200*time.Millisecond); err != nil {
+		fmt.Println("  " + err.Error())
+	}
+
+	fmt.Println("3) A waiting caller wakes up when someone gives back:")
+	done := make(chan string)
+	go func() { // a goroutine is Go's light-weight thread
+		w, err := pool.Acquire("worker-1", 2*time.Second)
+		if err != nil {
+			done &lt;- "worker-1 failed: " + err.Error()
+			return
+		}
+		msg := fmt.Sprintf("worker-1 got conn-%d", w.Get().ID)
+		w.Close()
+		done &lt;- msg
+	}()
+	time.Sleep(100 * time.Millisecond) // let the worker start waiting
+	a.Close()                          // this wakes the worker
+	fmt.Println("  " + &lt;-done)
+
+	fmt.Println("4) Leak check (b was never given back):")
+	time.Sleep(60 * time.Millisecond)
+	fmt.Printf("  held longer than 50 ms: [%s]\n", strings.Join(pool.SuspectedLeaks(50*time.Millisecond), ", "))
+
+	fmt.Println("5) A broken connection is thrown away, the pool heals:")
+	b.Get().Broken = true
+	b.Close()
+	l1, _ := pool.Acquire("main", time.Second)
+	l2, _ := pool.Acquire("main", time.Second)
+	fmt.Printf("  two at once: conn-%d, conn-%d\n", l1.Get().ID, l2.Get().ID)
+	l2.Close()
+	l1.Close()
+	fmt.Println("  " + pool.Stats())
+}</code></pre>
+</div>
+<div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Object Pool in C++14 with real threads.
+// Build: g++ -std=c++14 -Wall -pthread pool.cpp -o pool   (needs a g++ with std::thread)
+#include &lt;chrono&gt;
+#include &lt;condition_variable&gt;
+#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;mutex&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;thread&gt;
+#include &lt;vector&gt;
+
+using Clock = std::chrono::steady_clock;
+using Ms = std::chrono::milliseconds;
+
+// The expensive thing we want to reuse (think: a database connection).
+struct Connection {
+    int id;
+    std::string user;            // per-user data: MUST be wiped on return
+    bool broken = false;
+    explicit Connection(int i) : id(i) { std::cout &lt;&lt; "  [create] conn-" &lt;&lt; id &lt;&lt; " (slow handshake)\n"; }
+    std::string query(const std::string&amp; sql) const {
+        return "conn-" + std::to_string(id) + " ran '" + sql + "' as " + user;
+    }
+};
+
+class Pool;
+
+// What the client holds. Its destructor gives the connection back (RAII).
+class Lease {
+    Pool* pool_;
+    Connection* conn_;
+public:
+    Lease(Pool* pool, Connection* conn) : pool_(pool), conn_(conn) {}
+    Lease(Lease&amp;&amp; other) noexcept : pool_(other.pool_), conn_(other.conn_) { other.pool_ = nullptr; }
+    Lease(const Lease&amp;) = delete;               // a lease cannot be copied, only moved
+    Lease&amp; operator=(const Lease&amp;) = delete;
+    ~Lease() { close(); }
+    Connection&amp; get() {
+        if (!pool_) throw std::logic_error("used after release");
+        return *conn_;
+    }
+    void close();
+};
+
+class Pool {
+    struct Borrow { std::unique_ptr&lt;Connection&gt; conn; std::string who; Clock::time_point at; };
+    int max_;
+    int freeSlots_;                              // at most max_ borrowed at once
+    std::mutex mu_;                              // guards everything below
+    std::condition_variable slotFreed_;          // waiting callers sleep here
+    std::vector&lt;std::unique_ptr&lt;Connection&gt;&gt; idle_;
+    std::map&lt;Connection*, Borrow&gt; inUse_;
+    int nextId_ = 1;
+    int alive_ = 0;
+
+    std::unique_ptr&lt;Connection&gt; takeIdle() {     // call with mu_ held
+        while (!idle_.empty()) {
+            std::unique_ptr&lt;Connection&gt; c = std::move(idle_.back());   // most recently returned first
+            idle_.pop_back();
+            if (!c-&gt;broken) return c;            // check on borrow
+            alive_--;
+            std::cout &lt;&lt; "  [evict] dropping a broken idle connection\n";
+        }
+        return nullptr;                          // nothing idle: caller creates one
+    }
+
+public:
+    explicit Pool(int max) : max_(max), freeSlots_(max) {}
+
+    Lease acquire(const std::string&amp; who, Ms timeout) {
+        std::unique_lock&lt;std::mutex&gt; lock(mu_);
+        if (!slotFreed_.wait_for(lock, timeout, [this] { return freeSlots_ &gt; 0; }))
+            throw std::runtime_error("pool exhausted: " + std::to_string(max_) + " in use");
+        freeSlots_--;
+        std::unique_ptr&lt;Connection&gt; c = takeIdle();
+        if (!c) {
+            int id = nextId_++;
+            alive_++;
+            lock.unlock();                       // slow work, done outside the lock
+            try {
+                c.reset(new Connection(id));
+            } catch (...) {
+                lock.lock();
+                freeSlots_++;                    // never lose a slot
+                alive_--;
+                slotFreed_.notify_one();
+                throw;
+            }
+            lock.lock();
+        }
+        Connection* raw = c.get();
+        inUse_[raw] = Borrow{std::move(c), who, Clock::now()};
+        return Lease(this, raw);
+    }
+
+    void release(Connection* raw) {
+        {
+            std::lock_guard&lt;std::mutex&gt; lock(mu_);
+            auto it = inUse_.find(raw);
+            if (it == inUse_.end()) throw std::logic_error("double release");
+            std::unique_ptr&lt;Connection&gt; c = std::move(it-&gt;second.conn);
+            inUse_.erase(it);
+            if (c-&gt;broken) {                     // check on return
+                alive_--;
+                std::cout &lt;&lt; "  [evict] broken on return, destroyed\n";
+            } else {
+                c-&gt;user = "";                    // reset: wipe the last user's data
+                idle_.push_back(std::move(c));   // &lt;-- the pattern: keep it for reuse
+            }
+            freeSlots_++;
+        }
+        slotFreed_.notify_one();                 // wakes one waiting caller
+    }
+
+    // Leak check: list every lease held longer than the limit.
+    std::string suspectedLeaks(Ms limit) {
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+        std::string out;
+        for (const auto&amp; entry : inUse_) {
+            if (Clock::now() - entry.second.at &gt; limit) {
+                out += (out.empty() ? "" : ", ") + std::string("held by ") + entry.second.who;
+            }
+        }
+        return "[" + out + "]";
+    }
+
+    std::string stats() {
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+        return "alive=" + std::to_string(alive_) + " idle=" + std::to_string(idle_.size()) +
+               " inUse=" + std::to_string(inUse_.size());
+    }
+};
+
+void Lease::close() {
+    if (pool_) {
+        Pool* p = pool_;
+        pool_ = nullptr;
+        p-&gt;release(conn_);
+    }
+}
+
+int main() {
+    Pool pool(2);
+
+    std::cout &lt;&lt; "1) Borrow, use, give back:\n";
+    {
+        Lease l = pool.acquire("main", Ms(1000));
+        l.get().user = "asha";
+        std::cout &lt;&lt; "  " &lt;&lt; l.get().query("SELECT 1") &lt;&lt; "\n";
+    }                                            // l's destructor gives it back here
+    {
+        Lease l = pool.acquire("main", Ms(1000));
+        std::cout &lt;&lt; "  reused conn-" &lt;&lt; l.get().id &lt;&lt; ", user reset to '" &lt;&lt; l.get().user &lt;&lt; "'\n";
+    }
+    std::cout &lt;&lt; "  " &lt;&lt; pool.stats() &lt;&lt; "\n";
+
+    std::cout &lt;&lt; "2) Pool empty: 2 held, a third caller times out:\n";
+    Lease a = pool.acquire("main", Ms(1000));
+    Lease b = pool.acquire("main", Ms(1000));
+    try {
+        pool.acquire("main", Ms(200));
+    } catch (const std::runtime_error&amp; e) {
+        std::cout &lt;&lt; "  " &lt;&lt; e.what() &lt;&lt; "\n";
+    }
+
+    std::cout &lt;&lt; "3) A waiting caller wakes up when someone gives back:\n";
+    std::string result;
+    std::thread worker([&amp;pool, &amp;result] {
+        try {
+            Lease l = pool.acquire("worker-1", Ms(2000));
+            result = "worker-1 got conn-" + std::to_string(l.get().id);
+        } catch (const std::exception&amp; e) {
+            result = std::string("worker-1 failed: ") + e.what();
+        }
+    });
+    std::this_thread::sleep_for(Ms(100));        // let the worker start waiting
+    a.close();                                   // this wakes the worker
+    worker.join();
+    std::cout &lt;&lt; "  " &lt;&lt; result &lt;&lt; "\n";
+
+    std::cout &lt;&lt; "4) Leak check (b was never given back):\n";
+    std::this_thread::sleep_for(Ms(60));
+    std::cout &lt;&lt; "  held longer than 50 ms: " &lt;&lt; pool.suspectedLeaks(Ms(50)) &lt;&lt; "\n";
+
+    std::cout &lt;&lt; "5) A broken connection is thrown away, the pool heals:\n";
+    b.get().broken = true;
+    b.close();
+    {
+        Lease l1 = pool.acquire("main", Ms(1000));
+        Lease l2 = pool.acquire("main", Ms(1000));
+        std::cout &lt;&lt; "  two at once: conn-" &lt;&lt; l1.get().id &lt;&lt; ", conn-" &lt;&lt; l2.get().id &lt;&lt; "\n";
+    }
+    std::cout &lt;&lt; "  " &lt;&lt; pool.stats() &lt;&lt; "\n";
+}</code></pre>
+</div>
+</div>
+<pre class="terminal"><code>$ javac PoolDemo.java &amp;&amp; java PoolDemo      (Go: go run ./demo,  C++: g++ -std=c++14 -pthread pool.cpp)
+1) Borrow, use, give back:
+  [create] conn-1 (slow handshake)
+  conn-1 ran 'SELECT 1' as asha
+  reused conn-1, user reset to ''
+  alive=1 idle=1 inUse=0
+2) Pool empty: 2 held, a third caller times out:
+  [create] conn-2 (slow handshake)
+  pool exhausted: 2 in use
+3) A waiting caller wakes up when someone gives back:
+  worker-1 got conn-1
+4) Leak check (b was never given back):
+  held longer than 50 ms: [held by main]
+5) A broken connection is thrown away, the pool heals:
+  [evict] broken on return, destroyed
+  [create] conn-3 (slow handshake)
+  two at once: conn-1, conn-3
+  alive=2 idle=2 inUse=0</code></pre>
+  <p>What this code does, scene by scene:</p>
+  <ul>
+    <li><b>1) Reuse.</b> One slow handshake served two requests. The second borrower sees <code>user</code> reset to <code>''</code>: Asha's data did not leak to the next user.</li>
+    <li><b>2) The limit.</b> With 2 connections lent out, a third caller waits 200 ms and then gets a clear error instead of hanging for ever. Java uses a fair <code>Semaphore</code> (waiters are served in arrival order); Go uses a buffered channel holding <code>max</code> tokens; C++ uses a counter, a mutex and a condition variable.</li>
+    <li><b>3) Waking a waiter.</b> A second thread (<code>worker-1</code>) waits for a slot. As soon as <code>a</code> is closed, the pool gives the slot back and the worker gets conn-1.</li>
+    <li><b>4) Leak check.</b> <code>b</code> was never given back, so it is reported with the name of its borrower. Real pools such as HikariCP do the same and print the borrower's stack trace.</li>
+    <li><b>5) Healing.</b> A broken connection is destroyed on return instead of being reused. The next time two are needed, the pool quietly makes conn-3.</li>
+    <li><b>Never lose a slot.</b> If creating a connection fails after a slot was taken, the <code>catch</code> in <code>acquire</code> gives the slot back. Otherwise every failure would shrink the pool by one, for ever. Go's version cannot fail here, so it has no such branch.</li>
+    <li><b>Slow work outside the lock.</b> The slow <code>new Connection(...)</code> runs without holding the lock, so other threads can still borrow and return meanwhile.</li>
+    <li><b>Build note for C++:</b> the C++ tab uses <code>std::thread</code>, so it needs a compiler with thread support (<code>g++ -std=c++14 -pthread</code> on Linux or macOS). The old MinGW.org g++ 6.3 on Windows has no <code>std::thread</code>; use MSYS2 or WSL there.</li>
+  </ul>

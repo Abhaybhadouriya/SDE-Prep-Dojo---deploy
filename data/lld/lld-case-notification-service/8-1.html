@@ -1,0 +1,1296 @@
+<h3 id="code-service">Part 2: the service and the demo</h3>
+  <p>The facade with its queue, worker, delivery and history, then <code>main</code> with the checks.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p><b>NotificationService.java</b> - the facade: queue, worker, delivery, history</p>
+<pre><code class="language-java">import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
+
+/**
+ * Facade: accept requests (dedupe, validate), keep them in a time + priority queue, and deliver due ones
+ * through one ChannelSender per channel, honouring user preferences. Every outcome goes to history.
+ */
+final class NotificationService {
+    private record Job(String id, NotificationRequest req, long seq) {}
+
+    /** Queue order: earliest send time first, then HIGH before LOW, then first come first served. */
+    private static int order(Job a, Job b) {
+        if (a.req().sendAtMs() != b.req().sendAtMs()) return Long.compare(a.req().sendAtMs(), b.req().sendAtMs());
+        if (a.req().priority() != b.req().priority()) return a.req().priority().compareTo(b.req().priority());
+        return Long.compare(a.seq(), b.seq());
+    }
+
+    private final Clock clock;
+    private final TemplateRegistry templates;
+    private final Map&lt;String, User&gt; users = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Set&lt;Channel&gt;&gt; optedOut = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;Channel, ChannelSender&gt; senders = new ConcurrentHashMap&lt;&gt;();
+    private final Set&lt;String&gt; seenKeys = ConcurrentHashMap.newKeySet();
+    private final List&lt;DeliveryRecord&gt; history = Collections.synchronizedList(new ArrayList&lt;&gt;());
+    private final PriorityQueue&lt;Job&gt; queue = new PriorityQueue&lt;&gt;(NotificationService::order);
+    private final ReentrantLock lock = new ReentrantLock();
+    private final Condition changed = lock.newCondition();
+    private final AtomicLong seq = new AtomicLong();
+    private volatile boolean running;
+    private Thread worker;
+
+    NotificationService(Clock clock, TemplateRegistry templates) {
+        this.clock = clock;
+        this.templates = templates;
+    }
+
+    void registerUser(User u) { users.put(u.id(), u); }
+
+    void registerSender(Channel c, ChannelSender s) { senders.put(c, s); }
+
+    void optOut(String userId, Channel c) {
+        optedOut.computeIfAbsent(userId, k -&gt; ConcurrentHashMap.newKeySet()).add(c);
+    }
+
+    /** Returns the notification id, or empty if this idempotency key was already accepted. */
+    Optional&lt;String&gt; submit(NotificationRequest r) {
+        if (!users.containsKey(r.userId())) throw new IllegalArgumentException("unknown user " + r.userId());
+        if (!templates.exists(r.templateId())) throw new IllegalArgumentException("unknown template " + r.templateId());
+        for (Channel c : r.channels())                      // fail fast on missing params, not at 3 a.m.
+            if (templates.supports(r.templateId(), c)) templates.render(r.templateId(), c, r.params());
+        if (r.idempotencyKey() != null &amp;&amp; !seenKeys.add(r.idempotencyKey())) return Optional.empty();
+        long s = seq.incrementAndGet();
+        Job job = new Job("n" + s, r, s);
+        lock.lock();
+        try {
+            queue.add(job);
+            changed.signal();                               // wake the worker: maybe a new earliest job
+        } finally {
+            lock.unlock();
+        }
+        return Optional.of(job.id());
+    }
+
+    /** Synchronous mode (tests, demos): deliver every job that is due now. */
+    int processDue() {
+        int n = 0;
+        for (Job j; (j = pollDue()) != null; n++) deliver(j);
+        return n;
+    }
+
+    private Job pollDue() {
+        lock.lock();
+        try {
+            Job head = queue.peek();
+            return head != null &amp;&amp; head.req().sendAtMs() &lt;= clock.nowMs() ? queue.poll() : null;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Background mode: one worker sleeps until the earliest job is due or a new job arrives. */
+    void start() {
+        running = true;
+        worker = new Thread(() -&gt; {
+            while (running) {
+                Job j;
+                lock.lock();
+                try {
+                    while (running &amp;&amp; (queue.isEmpty() || queue.peek().req().sendAtMs() &gt; clock.nowMs())) {
+                        long wait = queue.isEmpty() ? 1000 : queue.peek().req().sendAtMs() - clock.nowMs();
+                        changed.await(Math.max(1, wait), TimeUnit.MILLISECONDS);
+                    }
+                    if (!running) return;
+                    j = queue.poll();
+                } catch (InterruptedException e) {
+                    return;
+                } finally {
+                    lock.unlock();
+                }
+                deliver(j);                                  // outside the lock: senders are slow
+            }
+        }, "notification-worker");
+        worker.start();
+    }
+
+    void stop() throws InterruptedException {
+        running = false;
+        lock.lock();
+        try { changed.signalAll(); } finally { lock.unlock(); }
+        if (worker != null) worker.join(2000);
+    }
+
+    int pending() {
+        lock.lock();
+        try { return queue.size(); } finally { lock.unlock(); }
+    }
+
+    private void deliver(Job j) {
+        NotificationRequest r = j.req();
+        User u = users.get(r.userId());
+        for (Channel c : r.channels()) {
+            DeliveryStatus status;
+            String detail = "";
+            String to = u.addressFor(c);
+            if (optedOut.getOrDefault(u.id(), Set.of()).contains(c)) {
+                status = DeliveryStatus.SKIPPED_OPT_OUT;
+            } else if (to == null || !senders.containsKey(c) || !templates.supports(r.templateId(), c)) {
+                status = DeliveryStatus.NO_ADDRESS;
+                detail = to == null ? "no " + c + " address" : "no sender/template for " + c;
+            } else {
+                Message m = new Message(j.id(), u.id(), c, to, templates.render(r.templateId(), c, r.params()),
+                                        r.priority());
+                try {
+                    detail = "via " + senders.get(c).send(m);
+                    status = DeliveryStatus.SENT;
+                } catch (RateLimitedException e) {
+                    status = DeliveryStatus.RATE_LIMITED;
+                    detail = e.getMessage();
+                } catch (DeliveryException e) {
+                    status = DeliveryStatus.FAILED;
+                    detail = e.getMessage();
+                }
+            }
+            history.add(new DeliveryRecord(j.id(), u.id(), c, status, detail, clock.nowMs()));
+        }
+    }
+
+    List&lt;DeliveryRecord&gt; historyOf(String userId) {
+        List&lt;DeliveryRecord&gt; out = new ArrayList&lt;&gt;();
+        synchronized (history) {                            // copy under the list's lock
+            for (DeliveryRecord d : history)
+                if (d.userId().equals(userId)) out.add(d);
+        }
+        return out;
+    }
+
+    List&lt;DeliveryRecord&gt; history() {
+        synchronized (history) { return List.copyOf(history); }
+    }
+}</code></pre>
+      <p><b>Main.java</b> - the demo with checks</p>
+<pre><code class="language-java">import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/** Demo driver with simple assertions. Build: javac -d out *.java   Run: java -cp out Main */
+public class Main {
+    static int checks = 0;
+
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError("FAILED: " + what);
+        checks++;
+    }
+
+    static int printed = 0;
+
+    /** How many records have this status. */
+    static int count(List&lt;DeliveryRecord&gt; records, DeliveryStatus status) {
+        int n = 0;
+        for (DeliveryRecord d : records)
+            if (d.status() == status) n++;
+        return n;
+    }
+
+    /** Print history lines added since the last call. */
+    static List&lt;DeliveryRecord&gt; newRecords(NotificationService svc) {
+        List&lt;DeliveryRecord&gt; all = svc.history();
+        List&lt;DeliveryRecord&gt; fresh = all.subList(printed, all.size());
+        for (DeliveryRecord d : fresh) System.out.println("  " + d.userId() + ": " + d);
+        printed = all.size();
+        return fresh;
+    }
+
+    public static void main(String[] args) throws Exception {
+        FakeClock clock = new FakeClock(0);
+        TemplateRegistry t = new TemplateRegistry()
+            .register("order_placed", Channel.EMAIL, "Hi {name}, order {orderId} is confirmed. Total Rs {amount}.")
+            .register("order_placed", Channel.SMS, "Order {orderId} confirmed.")
+            .register("order_placed", Channel.PUSH, "Order {orderId} confirmed")
+            .register("seller_new_order", Channel.IN_APP, "New order {orderId}: please pack it")
+            .register("order_shipped", Channel.SMS, "Order {orderId} shipped")
+            .register("order_shipped", Channel.PUSH, "Order {orderId} is on its way")
+            .register("pickup_request", Channel.IN_APP, "Pick up {orderId} from {seller}")
+            .register("rate_order", Channel.EMAIL, "How was order {orderId}?")
+            .register("otp", Channel.SMS, "OTP {otp}, valid 5 min")
+            .register("promo", Channel.PUSH, "{name}, 20% off today");
+
+        NotificationService svc = new NotificationService(clock, t);
+        svc.registerUser(new User("asha", "Asha", "asha@example.com", "+91-90000-00001", "dev-asha"));
+        svc.registerUser(new User("ravi", "Ravi", "ravi@example.com", "+91-90000-00002", null));
+        svc.registerUser(new User("seller-7", "Kirana 7", null, null, null));
+        svc.registerUser(new User("ekart", "Ekart", null, null, null));
+        svc.optOut("ravi", Channel.SMS);
+
+        FakeProvider ses = new FakeProvider("ses").failNext(1);              // one transient failure
+        FakeProvider smsA = new FakeProvider("sms-A").down(true);            // primary gateway is down
+        FakeProvider smsB = new FakeProvider("sms-B");
+        FakeProvider fcm = new FakeProvider("fcm"), inbox = new FakeProvider("inbox");
+        RetryingSender email = new RetryingSender(ses, 3, 100, Sleeper.NONE);
+        ChannelSender sms = new RateLimitingSender(
+            new RetryingSender(new FailoverSender(List.of(smsA, smsB)), 3, 100, Sleeper.NONE), 3, 60_000, clock);
+        svc.registerSender(Channel.EMAIL, email);
+        svc.registerSender(Channel.SMS, sms);
+        svc.registerSender(Channel.PUSH, fcm);
+        svc.registerSender(Channel.IN_APP, inbox);
+
+        // Observer: who hears about which order event is configuration, not code in OrderService.
+        EventBus bus = new EventBus();
+        AtomicInteger duplicates = new AtomicInteger();
+        // submit, and count the requests that were dropped as duplicates
+        java.util.function.Consumer&lt;NotificationRequest&gt; submit = r -&gt; {
+            if (svc.submit(r).isEmpty()) duplicates.incrementAndGet();
+        };
+        bus.subscribe("ORDER_PLACED", e -&gt; submit.accept(NotificationRequest.of(
+            e.data().get("orderId") + "/placed/customer", e.data().get("customer"), "order_placed", e.data(),
+            Priority.MEDIUM, 0, Channel.EMAIL, Channel.SMS, Channel.PUSH)));
+        bus.subscribe("ORDER_PLACED", e -&gt; submit.accept(NotificationRequest.of(
+            e.data().get("orderId") + "/placed/seller", e.data().get("seller"), "seller_new_order", e.data(),
+            Priority.MEDIUM, 0, Channel.IN_APP)));
+        bus.subscribe("ORDER_SHIPPED", e -&gt; submit.accept(NotificationRequest.of(
+            e.data().get("orderId") + "/shipped/customer", e.data().get("customer"), "order_shipped", e.data(),
+            Priority.MEDIUM, 0, Channel.SMS, Channel.PUSH)));
+        bus.subscribe("ORDER_SHIPPED", e -&gt; submit.accept(NotificationRequest.of(
+            e.data().get("orderId") + "/shipped/logistics", "ekart", "pickup_request", e.data(),
+            Priority.MEDIUM, 0, Channel.IN_APP)));
+        bus.subscribe("ORDER_DELIVERED", e -&gt; submit.accept(NotificationRequest.of(
+            e.data().get("orderId") + "/rate", e.data().get("customer"), "rate_order", e.data(),
+            Priority.LOW, clock.nowMs() + 3_600_000, Channel.EMAIL)));          // ask for a rating in 1 hour
+
+        Map&lt;String, String&gt; o101 = Map.of("orderId", "101", "customer", "asha", "name", "Asha",
+                                          "seller", "seller-7", "amount", "499");
+        System.out.println("== ORDER_PLACED 101 (published twice by an upstream retry) ==");
+        bus.publish(new DomainEvent("ORDER_PLACED", o101));
+        bus.publish(new DomainEvent("ORDER_PLACED", o101));
+        System.out.println("  duplicates suppressed: " + duplicates.get());
+        svc.processDue();
+        List&lt;DeliveryRecord&gt; r1 = newRecords(svc);
+        check(duplicates.get() == 2 &amp;&amp; r1.size() == 4, "dedupe: 3 channels + seller, once");
+        check(count(r1, DeliveryStatus.SENT) == 4, "all sent");
+        check(email.retries.get() == 1, "email retried once");
+        check(smsB.delivered.size() == 1 &amp;&amp; smsA.delivered.isEmpty(), "sms failed over to B");
+
+        System.out.println("== ORDER_PLACED 102 for ravi (opted out of SMS, no push device) ==");
+        bus.publish(new DomainEvent("ORDER_PLACED", Map.of("orderId", "102", "customer", "ravi", "name", "Ravi",
+                                                           "seller", "seller-7", "amount", "120")));
+        svc.processDue();
+        List&lt;DeliveryRecord&gt; r2 = newRecords(svc);
+        check(count(r2, DeliveryStatus.SKIPPED_OPT_OUT) == 1, "opt-out honoured");
+        check(count(r2, DeliveryStatus.NO_ADDRESS) == 1, "no device token");
+
+        System.out.println("== Priority: LOW promo submitted before HIGH OTP, both due now ==");
+        svc.submit(NotificationRequest.of(null, "asha", "promo", Map.of("name", "Asha"), Priority.LOW, 0, Channel.PUSH));
+        svc.submit(NotificationRequest.of(null, "asha", "otp", Map.of("otp", "4321"), Priority.HIGH, 0, Channel.SMS));
+        svc.processDue();
+        List&lt;DeliveryRecord&gt; r3 = newRecords(svc);
+        check(r3.get(0).channel() == Channel.SMS &amp;&amp; r3.get(1).channel() == Channel.PUSH, "HIGH first");
+
+        System.out.println("== Rate limit: 3 non-urgent SMS per minute per user ==");
+        bus.publish(new DomainEvent("ORDER_SHIPPED", o101));                  // asha's 2nd non-urgent SMS
+        for (String id : List.of("103", "104"))                               // 3rd ok, 4th limited
+            svc.submit(NotificationRequest.of(null, "asha", "order_shipped", Map.of("orderId", id),
+                                              Priority.MEDIUM, 0, Channel.SMS));
+        svc.submit(NotificationRequest.of(null, "asha", "otp", Map.of("otp", "9876"), Priority.HIGH, 0, Channel.SMS));
+        svc.processDue();
+        List&lt;DeliveryRecord&gt; r4 = newRecords(svc);
+        check(count(r4, DeliveryStatus.RATE_LIMITED) == 1, "one limited");
+        check(r4.get(0).status() == DeliveryStatus.SENT &amp;&amp; r4.get(0).detail().equals("via sms-B"), "OTP exempt");
+
+        System.out.println("== Scheduling: ORDER_DELIVERED asks for a rating 1 hour later ==");
+        bus.publish(new DomainEvent("ORDER_DELIVERED", o101));
+        System.out.println("  now: delivered " + svc.processDue() + ", pending " + svc.pending());
+        clock.advance(3_600_000);
+        System.out.println("  +1h: delivered " + svc.processDue() + ", pending " + svc.pending());
+        List&lt;DeliveryRecord&gt; r5 = newRecords(svc);
+        check(r5.size() == 1 &amp;&amp; r5.get(0).status() == DeliveryStatus.SENT, "scheduled send");
+
+        System.out.println("== Validation ==");
+        try {
+            svc.submit(NotificationRequest.of(null, "asha", "order_placed", Map.of("orderId", "105"),
+                                              Priority.MEDIUM, 0, Channel.EMAIL));
+        } catch (IllegalArgumentException e) {
+            System.out.println("  rejected: " + e.getMessage());
+            checks++;
+        }
+        System.out.println("asha's history: " + svc.historyOf("asha").size() + " records");
+        check(svc.historyOf("asha").size() == 11, "history by user");
+
+        System.out.println("== Concurrency: worker thread, 4 producers x 50 requests, same keys ==");
+        FakeProvider inbox2 = new FakeProvider("inbox");
+        NotificationService live = new NotificationService(Clock.SYSTEM,
+            new TemplateRegistry().register("ping", Channel.IN_APP, "ping {i}"));
+        live.registerUser(new User("u1", "U1", null, null, null));
+        live.registerSender(Channel.IN_APP, inbox2);
+        live.start();
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        AtomicInteger accepted = new AtomicInteger(), dupes = new AtomicInteger();
+        for (int th = 0; th &lt; 4; th++)
+            pool.submit(() -&gt; {
+                for (int i = 0; i &lt; 50; i++) {
+                    NotificationRequest r = NotificationRequest.of("bulk-" + i, "u1", "ping", Map.of("i", "" + i),
+                                                   Priority.MEDIUM, 0, Channel.IN_APP);
+                    if (live.submit(r).isPresent()) accepted.incrementAndGet(); else dupes.incrementAndGet();
+                }
+            });
+        pool.shutdown();
+        pool.awaitTermination(5, TimeUnit.SECONDS);
+        for (int i = 0; i &lt; 200 &amp;&amp; live.history().size() &lt; 50; i++) Thread.sleep(10);
+        live.stop();
+        System.out.println("  accepted " + accepted + ", duplicates " + dupes + ", delivered " + inbox2.delivered.size()
+                           + ", pending " + live.pending());
+        check(accepted.get() == 50 &amp;&amp; dupes.get() == 150 &amp;&amp; inbox2.delivered.size() == 50, "exactly once per key");
+
+        System.out.println("ALL " + checks + " CHECKS PASSED");
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p><b>service.go</b> - the facade: queue, worker, delivery, history</p>
+<pre><code class="language-go">package main
+
+import (
+	"container/heap"
+	"errors"
+	"fmt"
+	"strconv"
+	"sync"
+	"time"
+)
+
+// job is one accepted request waiting in the queue.
+type job struct {
+	id  string
+	req NotificationRequest
+	seq int64
+}
+
+// before is the queue order: earliest send time first, then HIGH before LOW, then first come first served.
+func before(a, b job) bool {
+	if a.req.SendAtMs != b.req.SendAtMs {
+		return a.req.SendAtMs &lt; b.req.SendAtMs
+	}
+	if a.req.Priority != b.req.Priority {
+		return a.req.Priority &lt; b.req.Priority
+	}
+	return a.seq &lt; b.seq
+}
+
+// jobQueue is a min-heap for container/heap (the five methods it needs).
+type jobQueue []job
+
+func (q jobQueue) Len() int           { return len(q) }
+func (q jobQueue) Less(i, j int) bool { return before(q[i], q[j]) }
+func (q jobQueue) Swap(i, j int)      { q[i], q[j] = q[j], q[i] }
+func (q *jobQueue) Push(x any)        { *q = append(*q, x.(job)) }
+func (q *jobQueue) Pop() any {
+	old := *q
+	j := old[len(old)-1]
+	*q = old[:len(old)-1]
+	return j
+}
+
+// NotificationService is the Facade: accept requests (dedupe, validate), keep them in a
+// time + priority queue, and deliver due ones through one ChannelSender per channel.
+// Every outcome goes to history.
+type NotificationService struct {
+	clock     Clock
+	templates *TemplateRegistry
+
+	mu       sync.Mutex // guards everything below
+	users    map[string]User
+	optedOut map[string]map[Channel]bool
+	senders  map[Channel]ChannelSender
+	seenKeys map[string]bool
+	queue    jobQueue
+	history  []DeliveryRecord
+	seq      int64
+
+	wake chan struct{} // "the queue changed": wakes the worker
+	stop chan struct{} // closed by Stop
+	done chan struct{} // closed when the worker has finished
+}
+
+func NewNotificationService(clock Clock, templates *TemplateRegistry) *NotificationService {
+	return &amp;NotificationService{
+		clock: clock, templates: templates,
+		users: map[string]User{}, optedOut: map[string]map[Channel]bool{},
+		senders: map[Channel]ChannelSender{}, seenKeys: map[string]bool{},
+		wake: make(chan struct{}, 1),
+	}
+}
+
+func (s *NotificationService) RegisterUser(u User) { s.mu.Lock(); s.users[u.ID] = u; s.mu.Unlock() }
+
+func (s *NotificationService) RegisterSender(c Channel, cs ChannelSender) {
+	s.mu.Lock()
+	s.senders[c] = cs
+	s.mu.Unlock()
+}
+
+func (s *NotificationService) OptOut(userID string, c Channel) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.optedOut[userID] == nil {
+		s.optedOut[userID] = map[Channel]bool{}
+	}
+	s.optedOut[userID][c] = true
+}
+
+// Submit returns the notification id, or "" if this idempotency key was already accepted.
+func (s *NotificationService) Submit(r NotificationRequest) (string, error) {
+	s.mu.Lock()
+	_, known := s.users[r.UserID]
+	s.mu.Unlock()
+	if !known {
+		return "", errors.New("unknown user " + r.UserID)
+	}
+	if !s.templates.Exists(r.TemplateID) {
+		return "", errors.New("unknown template " + r.TemplateID)
+	}
+	for _, c := range r.Channels { // fail fast on missing params, not at 3 a.m.
+		if s.templates.Supports(r.TemplateID, c) {
+			if _, err := s.templates.Render(r.TemplateID, c, r.Params); err != nil {
+				return "", err
+			}
+		}
+	}
+	s.mu.Lock()
+	if r.IdempotencyKey != "" {
+		if s.seenKeys[r.IdempotencyKey] { // check and add under one lock
+			s.mu.Unlock()
+			return "", nil
+		}
+		s.seenKeys[r.IdempotencyKey] = true
+	}
+	s.seq++
+	j := job{id: "n" + strconv.FormatInt(s.seq, 10), req: r, seq: s.seq}
+	heap.Push(&amp;s.queue, j)
+	s.mu.Unlock()
+	select { // wake the worker: maybe a new earliest job (never blocks)
+	case s.wake &lt;- struct{}{}:
+	default:
+	}
+	return j.id, nil
+}
+
+// pollDue removes and returns the head if it is due. Otherwise it says how long to wait.
+func (s *NotificationService) pollDue() (job, bool, time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.queue) == 0 {
+		return job{}, false, time.Second
+	}
+	wait := s.queue[0].req.SendAtMs - s.clock.NowMs()
+	if wait &gt; 0 {
+		return job{}, false, time.Duration(wait) * time.Millisecond
+	}
+	return heap.Pop(&amp;s.queue).(job), true, 0
+}
+
+// ProcessDue is the synchronous mode (tests, demos): deliver every job that is due now.
+func (s *NotificationService) ProcessDue() int {
+	n := 0
+	for {
+		j, ok, _ := s.pollDue()
+		if !ok {
+			return n
+		}
+		s.deliver(j)
+		n++
+	}
+}
+
+// Start runs one worker goroutine. It sleeps until the earliest job is due or a new job arrives.
+func (s *NotificationService) Start() {
+	s.stop = make(chan struct{})
+	s.done = make(chan struct{})
+	go func() {
+		defer close(s.done)
+		for {
+			j, ok, wait := s.pollDue()
+			if ok {
+				s.deliver(j) // the lock is not held here: senders are slow
+				continue
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case &lt;-s.wake: // a new job: look at the head again
+			case &lt;-timer.C: // the head is due now
+			case &lt;-s.stop:
+				timer.Stop()
+				return
+			}
+			timer.Stop()
+		}
+	}()
+}
+
+// Stop asks the worker to finish and waits up to 2 seconds for it.
+func (s *NotificationService) Stop() {
+	close(s.stop)
+	select {
+	case &lt;-s.done:
+	case &lt;-time.After(2 * time.Second):
+	}
+}
+
+func (s *NotificationService) Pending() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.queue)
+}
+
+func (s *NotificationService) deliver(j job) {
+	r := j.req
+	s.mu.Lock() // copy what we need, then send without the lock
+	u := s.users[r.UserID]
+	opted := s.optedOut[u.ID]
+	senders := map[Channel]ChannelSender{}
+	for c, cs := range s.senders {
+		senders[c] = cs
+	}
+	s.mu.Unlock()
+	for _, c := range r.Channels {
+		var status DeliveryStatus
+		detail := ""
+		to := u.AddressFor(c)
+		sender, hasSender := senders[c]
+		if opted[c] {
+			status = SkippedOptOut
+		} else if to == "" || !hasSender || !s.templates.Supports(r.TemplateID, c) {
+			status = NoAddress
+			if to == "" {
+				detail = fmt.Sprintf("no %s address", c)
+			} else {
+				detail = fmt.Sprintf("no sender/template for %s", c)
+			}
+		} else {
+			body, _ := s.templates.Render(r.TemplateID, c, r.Params) // checked at submit
+			name, err := sender.Send(Message{j.id, u.ID, c, to, body, r.Priority})
+			var limited *RateLimitedError
+			switch {
+			case err == nil:
+				status, detail = Sent, "via "+name
+			case errors.As(err, &amp;limited):
+				status, detail = RateLimited, err.Error()
+			default:
+				status, detail = Failed, err.Error()
+			}
+		}
+		rec := DeliveryRecord{j.id, u.ID, c, status, detail, s.clock.NowMs()}
+		s.mu.Lock()
+		s.history = append(s.history, rec)
+		s.mu.Unlock()
+	}
+}
+
+// HistoryOf returns a copy of one user's records.
+func (s *NotificationService) HistoryOf(userID string) []DeliveryRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []DeliveryRecord
+	for _, d := range s.history {
+		if d.UserID == userID {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// History returns a copy of every record.
+func (s *NotificationService) History() []DeliveryRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]DeliveryRecord(nil), s.history...)
+}</code></pre>
+      <p><b>main.go</b> - the demo with checks</p>
+<pre><code class="language-go">// Notification service demo with simple checks. Run: go run .
+package main
+
+import (
+	"fmt"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+var checks = 0
+
+func check(ok bool, what string) {
+	if !ok {
+		fmt.Println("FAILED: " + what)
+		os.Exit(1)
+	}
+	checks++
+}
+
+var printed = 0
+
+// newRecords prints and returns the history lines added since the last call.
+func newRecords(svc *NotificationService) []DeliveryRecord {
+	all := svc.History()
+	fresh := all[printed:]
+	for _, d := range fresh {
+		fmt.Printf("  %s: %s\n", d.UserID, d)
+	}
+	printed = len(all)
+	return fresh
+}
+
+// count says how many records have this status.
+func count(records []DeliveryRecord, status DeliveryStatus) int {
+	n := 0
+	for _, d := range records {
+		if d.Status == status {
+			n++
+		}
+	}
+	return n
+}
+
+// req builds a request; key "" means "no idempotency key".
+func req(key, user, template string, params map[string]string, p Priority, sendAt int64, chans ...Channel) NotificationRequest {
+	return NotificationRequest{key, user, template, params, chans, p, sendAt}
+}
+
+func main() {
+	clock := NewFakeClock(0)
+	t := NewTemplateRegistry().
+		Register("order_placed", Email, "Hi {name}, order {orderId} is confirmed. Total Rs {amount}.").
+		Register("order_placed", SMS, "Order {orderId} confirmed.").
+		Register("order_placed", Push, "Order {orderId} confirmed").
+		Register("seller_new_order", InApp, "New order {orderId}: please pack it").
+		Register("order_shipped", SMS, "Order {orderId} shipped").
+		Register("order_shipped", Push, "Order {orderId} is on its way").
+		Register("pickup_request", InApp, "Pick up {orderId} from {seller}").
+		Register("rate_order", Email, "How was order {orderId}?").
+		Register("otp", SMS, "OTP {otp}, valid 5 min").
+		Register("promo", Push, "{name}, 20% off today")
+
+	svc := NewNotificationService(clock, t)
+	svc.RegisterUser(User{"asha", "Asha", "asha@example.com", "+91-90000-00001", "dev-asha"})
+	svc.RegisterUser(User{"ravi", "Ravi", "ravi@example.com", "+91-90000-00002", ""})
+	svc.RegisterUser(User{"seller-7", "Kirana 7", "", "", ""})
+	svc.RegisterUser(User{"ekart", "Ekart", "", "", ""})
+	svc.OptOut("ravi", SMS)
+
+	ses := NewFakeProvider("ses").FailNext(1)   // one short failure
+	smsA := NewFakeProvider("sms-A").Down(true) // primary gateway is down
+	smsB := NewFakeProvider("sms-B")
+	fcm, inbox := NewFakeProvider("fcm"), NewFakeProvider("inbox")
+	email := NewRetryingSender(ses, 3, 100, NoSleep)
+	sms := NewRateLimitingSender(
+		NewRetryingSender(NewFailoverSender(smsA, smsB), 3, 100, NoSleep), 3, 60_000, clock)
+	svc.RegisterSender(Email, email)
+	svc.RegisterSender(SMS, sms)
+	svc.RegisterSender(Push, fcm)
+	svc.RegisterSender(InApp, inbox)
+
+	// Observer: who hears about which order event is set up here, not coded inside the order service.
+	bus := NewEventBus()
+	duplicates := 0
+	// submit, and count the requests that were dropped as duplicates
+	submit := func(r NotificationRequest) error {
+		id, err := svc.Submit(r)
+		if err == nil &amp;&amp; id == "" {
+			duplicates++
+		}
+		return err
+	}
+	bus.Subscribe("ORDER_PLACED", func(e DomainEvent) error {
+		return submit(req(e.Data["orderId"]+"/placed/customer", e.Data["customer"], "order_placed", e.Data,
+			Medium, 0, Email, SMS, Push))
+	})
+	bus.Subscribe("ORDER_PLACED", func(e DomainEvent) error {
+		return submit(req(e.Data["orderId"]+"/placed/seller", e.Data["seller"], "seller_new_order", e.Data,
+			Medium, 0, InApp))
+	})
+	bus.Subscribe("ORDER_SHIPPED", func(e DomainEvent) error {
+		return submit(req(e.Data["orderId"]+"/shipped/customer", e.Data["customer"], "order_shipped", e.Data,
+			Medium, 0, SMS, Push))
+	})
+	bus.Subscribe("ORDER_SHIPPED", func(e DomainEvent) error {
+		return submit(req(e.Data["orderId"]+"/shipped/logistics", "ekart", "pickup_request", e.Data,
+			Medium, 0, InApp))
+	})
+	bus.Subscribe("ORDER_DELIVERED", func(e DomainEvent) error {
+		return submit(req(e.Data["orderId"]+"/rate", e.Data["customer"], "rate_order", e.Data,
+			Low, clock.NowMs()+3_600_000, Email)) // ask for a rating in 1 hour
+	})
+
+	o101 := map[string]string{"orderId": "101", "customer": "asha", "name": "Asha",
+		"seller": "seller-7", "amount": "499"}
+	fmt.Println("== ORDER_PLACED 101 (published twice by an upstream retry) ==")
+	bus.Publish(DomainEvent{"ORDER_PLACED", o101})
+	bus.Publish(DomainEvent{"ORDER_PLACED", o101})
+	fmt.Printf("  duplicates suppressed: %d\n", duplicates)
+	svc.ProcessDue()
+	r1 := newRecords(svc)
+	check(duplicates == 2 &amp;&amp; len(r1) == 4, "dedupe: 3 channels + seller, once")
+	check(count(r1, Sent) == 4, "all sent")
+	check(email.Retries.Load() == 1, "email retried once")
+	check(smsB.Delivered() == 1 &amp;&amp; smsA.Delivered() == 0, "sms failed over to B")
+
+	fmt.Println("== ORDER_PLACED 102 for ravi (opted out of SMS, no push device) ==")
+	bus.Publish(DomainEvent{"ORDER_PLACED", map[string]string{"orderId": "102", "customer": "ravi",
+		"name": "Ravi", "seller": "seller-7", "amount": "120"}})
+	svc.ProcessDue()
+	r2 := newRecords(svc)
+	check(count(r2, SkippedOptOut) == 1, "opt-out honoured")
+	check(count(r2, NoAddress) == 1, "no device token")
+
+	fmt.Println("== Priority: LOW promo submitted before HIGH OTP, both due now ==")
+	svc.Submit(req("", "asha", "promo", map[string]string{"name": "Asha"}, Low, 0, Push))
+	svc.Submit(req("", "asha", "otp", map[string]string{"otp": "4321"}, High, 0, SMS))
+	svc.ProcessDue()
+	r3 := newRecords(svc)
+	check(r3[0].Channel == SMS &amp;&amp; r3[1].Channel == Push, "HIGH first")
+
+	fmt.Println("== Rate limit: 3 non-urgent SMS per minute per user ==")
+	bus.Publish(DomainEvent{"ORDER_SHIPPED", o101}) // asha's 2nd non-urgent SMS
+	for _, id := range []string{"103", "104"} {     // 3rd ok, 4th limited
+		svc.Submit(req("", "asha", "order_shipped", map[string]string{"orderId": id}, Medium, 0, SMS))
+	}
+	svc.Submit(req("", "asha", "otp", map[string]string{"otp": "9876"}, High, 0, SMS))
+	svc.ProcessDue()
+	r4 := newRecords(svc)
+	check(count(r4, RateLimited) == 1, "one limited")
+	check(r4[0].Status == Sent &amp;&amp; r4[0].Detail == "via sms-B", "OTP exempt")
+
+	fmt.Println("== Scheduling: ORDER_DELIVERED asks for a rating 1 hour later ==")
+	bus.Publish(DomainEvent{"ORDER_DELIVERED", o101})
+	n := svc.ProcessDue()
+	fmt.Printf("  now: delivered %d, pending %d\n", n, svc.Pending())
+	clock.Advance(3_600_000)
+	n = svc.ProcessDue()
+	fmt.Printf("  +1h: delivered %d, pending %d\n", n, svc.Pending())
+	r5 := newRecords(svc)
+	check(len(r5) == 1 &amp;&amp; r5[0].Status == Sent, "scheduled send")
+
+	fmt.Println("== Validation ==")
+	if _, err := svc.Submit(req("", "asha", "order_placed", map[string]string{"orderId": "105"}, Medium, 0, Email)); err != nil {
+		fmt.Println("  rejected: " + err.Error())
+		checks++
+	}
+	fmt.Printf("asha's history: %d records\n", len(svc.HistoryOf("asha")))
+	check(len(svc.HistoryOf("asha")) == 11, "history by user")
+
+	fmt.Println("== Concurrency: worker thread, 4 producers x 50 requests, same keys ==")
+	inbox2 := NewFakeProvider("inbox")
+	live := NewNotificationService(SystemClock{}, NewTemplateRegistry().Register("ping", InApp, "ping {i}"))
+	live.RegisterUser(User{"u1", "U1", "", "", ""})
+	live.RegisterSender(InApp, inbox2)
+	live.Start()
+	var accepted, dupes atomic.Int32
+	var wg sync.WaitGroup
+	for th := 0; th &lt; 4; th++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i &lt; 50; i++ {
+				r := req(fmt.Sprintf("bulk-%d", i), "u1", "ping", map[string]string{"i": fmt.Sprint(i)}, Medium, 0, InApp)
+				if id, _ := live.Submit(r); id != "" {
+					accepted.Add(1)
+				} else {
+					dupes.Add(1)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	for i := 0; i &lt; 200 &amp;&amp; len(live.History()) &lt; 50; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	live.Stop()
+	fmt.Printf("  accepted %d, duplicates %d, delivered %d, pending %d\n",
+		accepted.Load(), dupes.Load(), inbox2.Delivered(), live.Pending())
+	check(accepted.Load() == 50 &amp;&amp; dupes.Load() == 150 &amp;&amp; inbox2.Delivered() == 50, "exactly once per key")
+
+	fmt.Printf("ALL %d CHECKS PASSED\n", checks)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p><b>main.cpp</b> - the facade and the demo with checks</p>
+<pre><code class="language-cpp">// Notification service in C++14: Observer event bus, one ChannelSender (Strategy) per channel,
+// Decorators for retry / failover / rate limit, a time + priority queue, history.
+// Windows (MinGW g++ 6.3, no std::thread): g++ -std=c++14 -Wall -Wextra -O2 main.cpp -o notify &amp;&amp; ./notify
+// Linux (real worker thread):              g++ -std=c++14 -Wall -Wextra -O2 -pthread -DHAVE_STD_MUTEX main.cpp -o notify &amp;&amp; ./notify
+// Without HAVE_STD_MUTEX there is no worker thread: stop() delivers what is left, and the
+// "producer threads" in the demo run one after another. The output is the same.
+#include "notify.h"
+
+// ---------- the service (Facade) ----------
+class NotificationService {
+    struct Job { std::string id; NotificationRequest req; long long seq; };
+    // std::priority_queue keeps the LARGEST on top, so "a comes after b" is the less-than here.
+    struct After {
+        bool operator()(const Job&amp; a, const Job&amp; b) const {
+            if (a.req.sendAtMs != b.req.sendAtMs) return a.req.sendAtMs &gt; b.req.sendAtMs;   // earliest first
+            if (a.req.priority != b.req.priority) return a.req.priority &gt; b.req.priority;   // then HIGH first
+            return a.seq &gt; b.seq;                                                           // then FIFO
+        }
+    };
+    const Clock&amp; clock_;
+    const TemplateRegistry&amp; templates_;
+    Mutex mu_;                                          // guards everything below
+    std::map&lt;std::string, User&gt; users_;
+    std::map&lt;std::string, std::set&lt;Channel&gt;&gt; optedOut_;
+    std::map&lt;Channel, SenderPtr&gt; senders_;
+    std::set&lt;std::string&gt; seenKeys_;
+    std::priority_queue&lt;Job, std::vector&lt;Job&gt;, After&gt; queue_;
+    std::vector&lt;DeliveryRecord&gt; history_;
+    long long seq_ = 0;
+    bool running_ = false;
+#ifdef HAVE_STD_MUTEX
+    std::condition_variable changed_;
+    std::thread worker_;
+#endif
+
+    // Remove and return the head if it is due.
+    bool pollDue(Job&amp; out) {
+        Lock g(mu_);
+        if (queue_.empty() || queue_.top().req.sendAtMs &gt; clock_.nowMs()) return false;
+        out = queue_.top();
+        queue_.pop();
+        return true;
+    }
+
+    void deliver(const Job&amp; j) {
+        const NotificationRequest&amp; r = j.req;
+        User u;
+        std::set&lt;Channel&gt; opted;
+        std::map&lt;Channel, SenderPtr&gt; senders;
+        {
+            Lock g(mu_);                                // copy what we need, then send without the lock
+            u = users_[r.userId];
+            opted = optedOut_[u.id];
+            senders = senders_;
+        }
+        for (Channel c : r.channels) {
+            Status status;
+            std::string detail;
+            std::string to = u.addressFor(c);
+            if (opted.count(c)) {
+                status = Status::SKIPPED_OPT_OUT;
+            } else if (to.empty() || !senders.count(c) || !templates_.supports(r.templateId, c)) {
+                status = Status::NO_ADDRESS;
+                detail = to.empty() ? "no " + str(c) + " address" : "no sender/template for " + str(c);
+            } else {
+                Message m{j.id, u.id, c, to, templates_.render(r.templateId, c, r.params), r.priority};
+                try {
+                    detail = "via " + senders[c]-&gt;send(m);
+                    status = Status::SENT;
+                } catch (const RateLimitedError&amp; e) {
+                    status = Status::RATE_LIMITED;
+                    detail = e.what();
+                } catch (const DeliveryError&amp; e) {
+                    status = Status::FAILED;
+                    detail = e.what();
+                }
+            }
+            Lock g(mu_);
+            history_.push_back(DeliveryRecord{j.id, u.id, c, status, detail, clock_.nowMs()});
+        }
+    }
+
+#ifdef HAVE_STD_MUTEX
+    // The worker sleeps until the earliest job is due or a new job arrives.
+    void workerLoop() {
+        while (true) {
+            Job j;
+            {
+                std::unique_lock&lt;std::mutex&gt; g(mu_);
+                while (running_ &amp;&amp; (queue_.empty() || queue_.top().req.sendAtMs &gt; clock_.nowMs())) {
+                    long long wait = queue_.empty() ? 1000 : queue_.top().req.sendAtMs - clock_.nowMs();
+                    changed_.wait_for(g, std::chrono::milliseconds(wait &lt; 1 ? 1 : wait));
+                }
+                if (!running_) return;
+                j = queue_.top();
+                queue_.pop();
+            }
+            deliver(j);                                 // outside the lock: senders are slow
+        }
+    }
+#endif
+
+public:
+    NotificationService(const Clock&amp; clock, const TemplateRegistry&amp; templates) : clock_(clock), templates_(templates) {}
+    ~NotificationService() { stop(); }
+
+    void registerUser(const User&amp; u) { Lock g(mu_); users_[u.id] = u; }
+    void registerSender(Channel c, SenderPtr s) { Lock g(mu_); senders_[c] = s; }
+    void optOut(const std::string&amp; userId, Channel c) { Lock g(mu_); optedOut_[userId].insert(c); }
+
+    // Returns the notification id, or "" if this idempotency key was already accepted.
+    std::string submit(const NotificationRequest&amp; r) {
+        {
+            Lock g(mu_);
+            if (!users_.count(r.userId)) throw std::invalid_argument("unknown user " + r.userId);
+        }
+        if (!templates_.exists(r.templateId)) throw std::invalid_argument("unknown template " + r.templateId);
+        for (Channel c : r.channels)                    // fail fast on missing params, not at 3 a.m.
+            if (templates_.supports(r.templateId, c)) templates_.render(r.templateId, c, r.params);
+        std::string id;
+        {
+            Lock g(mu_);
+            if (!r.idempotencyKey.empty() &amp;&amp; !seenKeys_.insert(r.idempotencyKey).second) return "";
+            ++seq_;
+            id = "n" + std::to_string(seq_);
+            queue_.push(Job{id, r, seq_});
+        }
+#ifdef HAVE_STD_MUTEX
+        changed_.notify_one();                          // wake the worker: maybe a new earliest job
+#endif
+        return id;
+    }
+
+    // Synchronous mode (tests, demos): deliver every job that is due now.
+    int processDue() {
+        int n = 0;
+        Job j;
+        while (pollDue(j)) { deliver(j); ++n; }
+        return n;
+    }
+
+    void start() {
+        Lock g(mu_);
+        running_ = true;
+#ifdef HAVE_STD_MUTEX
+        worker_ = std::thread([this] { workerLoop(); });
+#endif
+    }
+
+    void stop() {
+        {
+            Lock g(mu_);
+            if (!running_) return;
+            running_ = false;
+        }
+#ifdef HAVE_STD_MUTEX
+        changed_.notify_all();
+        worker_.join();
+#else
+        processDue();                                   // no worker thread: deliver what is due now
+#endif
+    }
+
+    size_t pending() { Lock g(mu_); return queue_.size(); }
+
+    std::vector&lt;DeliveryRecord&gt; historyOf(const std::string&amp; userId) {
+        Lock g(mu_);
+        std::vector&lt;DeliveryRecord&gt; out;
+        for (auto&amp; d : history_)
+            if (d.userId == userId) out.push_back(d);
+        return out;
+    }
+    std::vector&lt;DeliveryRecord&gt; history() { Lock g(mu_); return history_; }
+};
+
+// ---------- demo with simple checks ----------
+static int checks = 0;
+static void check(bool ok, const char* what) {
+    if (!ok) { std::printf("FAILED: %s\n", what); std::exit(1); }
+    ++checks;
+}
+static size_t printed = 0;
+
+// Print and return the history lines added since the last call.
+static std::vector&lt;DeliveryRecord&gt; newRecords(NotificationService&amp; svc) {
+    std::vector&lt;DeliveryRecord&gt; all = svc.history();
+    std::vector&lt;DeliveryRecord&gt; fresh(all.begin() + printed, all.end());
+    for (auto&amp; d : fresh) std::printf("  %s: %s\n", d.userId.c_str(), d.toString().c_str());
+    printed = all.size();
+    return fresh;
+}
+
+// How many records have this status.
+static int count(const std::vector&lt;DeliveryRecord&gt;&amp; records, Status status) {
+    int n = 0;
+    for (auto&amp; d : records)
+        if (d.status == status) ++n;
+    return n;
+}
+
+static void noSleep(long long) {}                       // tests: retry without waiting
+
+int main() {
+    FakeClock clock(0);
+    TemplateRegistry t;
+    t.add("order_placed", Channel::EMAIL, "Hi {name}, order {orderId} is confirmed. Total Rs {amount}.")
+     .add("order_placed", Channel::SMS, "Order {orderId} confirmed.")
+     .add("order_placed", Channel::PUSH, "Order {orderId} confirmed")
+     .add("seller_new_order", Channel::IN_APP, "New order {orderId}: please pack it")
+     .add("order_shipped", Channel::SMS, "Order {orderId} shipped")
+     .add("order_shipped", Channel::PUSH, "Order {orderId} is on its way")
+     .add("pickup_request", Channel::IN_APP, "Pick up {orderId} from {seller}")
+     .add("rate_order", Channel::EMAIL, "How was order {orderId}?")
+     .add("otp", Channel::SMS, "OTP {otp}, valid 5 min")
+     .add("promo", Channel::PUSH, "{name}, 20% off today");
+
+    NotificationService svc(clock, t);
+    svc.registerUser(User{"asha", "Asha", "asha@example.com", "+91-90000-00001", "dev-asha"});
+    svc.registerUser(User{"ravi", "Ravi", "ravi@example.com", "+91-90000-00002", ""});
+    svc.registerUser(User{"seller-7", "Kirana 7", "", "", ""});
+    svc.registerUser(User{"ekart", "Ekart", "", "", ""});
+    svc.optOut("ravi", Channel::SMS);
+
+    auto ses = std::make_shared&lt;FakeProvider&gt;("ses");
+    ses-&gt;failNext(1);                                   // one short failure
+    auto smsA = std::make_shared&lt;FakeProvider&gt;("sms-A");
+    smsA-&gt;down(true);                                   // primary gateway is down
+    auto smsB = std::make_shared&lt;FakeProvider&gt;("sms-B");
+    auto email = std::make_shared&lt;RetryingSender&gt;(ses, 3, 100, noSleep);
+    auto sms = std::make_shared&lt;RateLimitingSender&gt;(
+        std::make_shared&lt;RetryingSender&gt;(
+            std::make_shared&lt;FailoverSender&gt;(std::vector&lt;SenderPtr&gt;{smsA, smsB}), 3, 100, noSleep),
+        3, 60000, clock);
+    svc.registerSender(Channel::EMAIL, email);
+    svc.registerSender(Channel::SMS, sms);
+    svc.registerSender(Channel::PUSH, std::make_shared&lt;FakeProvider&gt;("fcm"));
+    svc.registerSender(Channel::IN_APP, std::make_shared&lt;FakeProvider&gt;("inbox"));
+
+    // Observer: who hears about which order event is set up here, not coded inside the order service.
+    EventBus bus;
+    int duplicates = 0;
+    // submit, and count the requests that were dropped as duplicates
+    auto submit = [&amp;](const NotificationRequest&amp; r) {
+        if (svc.submit(r).empty()) ++duplicates;
+    };
+    bus.subscribe("ORDER_PLACED", [&amp;](const DomainEvent&amp; e) {
+        submit({e.data.at("orderId") + "/placed/customer", e.data.at("customer"), "order_placed", e.data,
+                {Channel::EMAIL, Channel::SMS, Channel::PUSH}, Priority::MEDIUM, 0});
+    });
+    bus.subscribe("ORDER_PLACED", [&amp;](const DomainEvent&amp; e) {
+        submit({e.data.at("orderId") + "/placed/seller", e.data.at("seller"), "seller_new_order", e.data,
+                {Channel::IN_APP}, Priority::MEDIUM, 0});
+    });
+    bus.subscribe("ORDER_SHIPPED", [&amp;](const DomainEvent&amp; e) {
+        submit({e.data.at("orderId") + "/shipped/customer", e.data.at("customer"), "order_shipped", e.data,
+                {Channel::SMS, Channel::PUSH}, Priority::MEDIUM, 0});
+    });
+    bus.subscribe("ORDER_SHIPPED", [&amp;](const DomainEvent&amp; e) {
+        submit({e.data.at("orderId") + "/shipped/logistics", "ekart", "pickup_request", e.data,
+                {Channel::IN_APP}, Priority::MEDIUM, 0});
+    });
+    bus.subscribe("ORDER_DELIVERED", [&amp;](const DomainEvent&amp; e) {
+        submit({e.data.at("orderId") + "/rate", e.data.at("customer"), "rate_order", e.data,
+                {Channel::EMAIL}, Priority::LOW, clock.nowMs() + 3600000});   // ask for a rating in 1 hour
+    });
+
+    Params o101{{"orderId", "101"}, {"customer", "asha"}, {"name", "Asha"}, {"seller", "seller-7"}, {"amount", "499"}};
+    std::printf("== ORDER_PLACED 101 (published twice by an upstream retry) ==\n");
+    bus.publish({"ORDER_PLACED", o101});
+    bus.publish({"ORDER_PLACED", o101});
+    std::printf("  duplicates suppressed: %d\n", duplicates);
+    svc.processDue();
+    auto r1 = newRecords(svc);
+    check(duplicates == 2 &amp;&amp; r1.size() == 4, "dedupe: 3 channels + seller, once");
+    check(count(r1, Status::SENT) == 4, "all sent");
+    check(email-&gt;retries == 1, "email retried once");
+    check(smsB-&gt;delivered() == 1 &amp;&amp; smsA-&gt;delivered() == 0, "sms failed over to B");
+
+    std::printf("== ORDER_PLACED 102 for ravi (opted out of SMS, no push device) ==\n");
+    bus.publish({"ORDER_PLACED", Params{{"orderId", "102"}, {"customer", "ravi"}, {"name", "Ravi"},
+                                        {"seller", "seller-7"}, {"amount", "120"}}});
+    svc.processDue();
+    auto r2 = newRecords(svc);
+    check(count(r2, Status::SKIPPED_OPT_OUT) == 1, "opt-out honoured");
+    check(count(r2, Status::NO_ADDRESS) == 1, "no device token");
+
+    std::printf("== Priority: LOW promo submitted before HIGH OTP, both due now ==\n");
+    svc.submit({"", "asha", "promo", {{"name", "Asha"}}, {Channel::PUSH}, Priority::LOW, 0});
+    svc.submit({"", "asha", "otp", {{"otp", "4321"}}, {Channel::SMS}, Priority::HIGH, 0});
+    svc.processDue();
+    auto r3 = newRecords(svc);
+    check(r3[0].channel == Channel::SMS &amp;&amp; r3[1].channel == Channel::PUSH, "HIGH first");
+
+    std::printf("== Rate limit: 3 non-urgent SMS per minute per user ==\n");
+    bus.publish({"ORDER_SHIPPED", o101});               // asha's 2nd non-urgent SMS
+    for (const char* id : {"103", "104"})               // 3rd ok, 4th limited
+        svc.submit({"", "asha", "order_shipped", {{"orderId", id}}, {Channel::SMS}, Priority::MEDIUM, 0});
+    svc.submit({"", "asha", "otp", {{"otp", "9876"}}, {Channel::SMS}, Priority::HIGH, 0});
+    svc.processDue();
+    auto r4 = newRecords(svc);
+    check(count(r4, Status::RATE_LIMITED) == 1, "one limited");
+    check(r4[0].status == Status::SENT &amp;&amp; r4[0].detail == "via sms-B", "OTP exempt");
+
+    std::printf("== Scheduling: ORDER_DELIVERED asks for a rating 1 hour later ==\n");
+    bus.publish({"ORDER_DELIVERED", o101});
+    int n = svc.processDue();
+    std::printf("  now: delivered %d, pending %d\n", n, static_cast&lt;int&gt;(svc.pending()));
+    clock.advance(3600000);
+    n = svc.processDue();
+    std::printf("  +1h: delivered %d, pending %d\n", n, static_cast&lt;int&gt;(svc.pending()));
+    auto r5 = newRecords(svc);
+    check(r5.size() == 1 &amp;&amp; r5[0].status == Status::SENT, "scheduled send");
+
+    std::printf("== Validation ==\n");
+    try {
+        svc.submit({"", "asha", "order_placed", {{"orderId", "105"}}, {Channel::EMAIL}, Priority::MEDIUM, 0});
+    } catch (const std::invalid_argument&amp; e) {
+        std::printf("  rejected: %s\n", e.what());
+        ++checks;
+    }
+    std::printf("asha's history: %d records\n", static_cast&lt;int&gt;(svc.historyOf("asha").size()));
+    check(svc.historyOf("asha").size() == 11, "history by user");
+
+    std::printf("== Concurrency: worker thread, 4 producers x 50 requests, same keys ==\n");
+    struct SystemClock : Clock {
+        long long nowMs() const override {
+#ifdef HAVE_STD_MUTEX
+            return std::chrono::duration_cast&lt;std::chrono::milliseconds&gt;(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+#else
+            return 0;                                   // no worker thread: every job is due at once
+#endif
+        }
+    } systemClock;
+    TemplateRegistry pingTemplates;
+    pingTemplates.add("ping", Channel::IN_APP, "ping {i}");
+    auto inbox2 = std::make_shared&lt;FakeProvider&gt;("inbox");
+    NotificationService live(systemClock, pingTemplates);
+    live.registerUser(User{"u1", "U1", "", "", ""});
+    live.registerSender(Channel::IN_APP, inbox2);
+    live.start();
+    std::atomic&lt;int&gt; accepted{0}, dupes{0};
+    auto producer = [&amp;] {
+        for (int i = 0; i &lt; 50; ++i) {
+            NotificationRequest r{"bulk-" + std::to_string(i), "u1", "ping", {{"i", std::to_string(i)}},
+                                  {Channel::IN_APP}, Priority::MEDIUM, 0};
+            if (!live.submit(r).empty()) ++accepted; else ++dupes;
+        }
+    };
+#ifdef HAVE_STD_MUTEX
+    std::vector&lt;std::thread&gt; producers;
+    for (int th = 0; th &lt; 4; ++th) producers.emplace_back(producer);
+    for (auto&amp; p : producers) p.join();
+    for (int i = 0; i &lt; 200 &amp;&amp; live.history().size() &lt; 50; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+#else
+    for (int th = 0; th &lt; 4; ++th) producer();          // one after another
+#endif
+    live.stop();
+    std::printf("  accepted %d, duplicates %d, delivered %d, pending %d\n", accepted.load(), dupes.load(),
+                static_cast&lt;int&gt;(inbox2-&gt;delivered()), static_cast&lt;int&gt;(live.pending()));
+    check(accepted == 50 &amp;&amp; dupes == 150 &amp;&amp; inbox2-&gt;delivered() == 50, "exactly once per key");
+
+    std::printf("ALL %d CHECKS PASSED\n", checks);
+    return 0;
+}</code></pre>
+    </div>
+  </div>
+  <h3 id="demo-output">Demo output</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre class="terminal"><code>$ javac -d out *.java &amp;&amp; java -cp out Main
+== ORDER_PLACED 101 (published twice by an upstream retry) ==
+  duplicates suppressed: 2
+  asha: n1 EMAIL SENT (via ses)
+  asha: n1 SMS SENT (via sms-B)
+  asha: n1 PUSH SENT (via fcm)
+  seller-7: n2 IN_APP SENT (via inbox)
+== ORDER_PLACED 102 for ravi (opted out of SMS, no push device) ==
+  ravi: n3 EMAIL SENT (via ses)
+  ravi: n3 SMS SKIPPED_OPT_OUT
+  ravi: n3 PUSH NO_ADDRESS (no PUSH address)
+  seller-7: n4 IN_APP SENT (via inbox)
+== Priority: LOW promo submitted before HIGH OTP, both due now ==
+  asha: n6 SMS SENT (via sms-B)
+  asha: n5 PUSH SENT (via fcm)
+== Rate limit: 3 non-urgent SMS per minute per user ==
+  asha: n11 SMS SENT (via sms-B)
+  asha: n7 SMS SENT (via sms-B)
+  asha: n7 PUSH SENT (via fcm)
+  ekart: n8 IN_APP SENT (via inbox)
+  asha: n9 SMS SENT (via sms-B)
+  asha: n10 SMS RATE_LIMITED (3 per 60s for asha)
+== Scheduling: ORDER_DELIVERED asks for a rating 1 hour later ==
+  now: delivered 0, pending 1
+  +1h: delivered 1, pending 0
+  asha: n12 EMAIL SENT (via ses)
+== Validation ==
+  rejected: missing {name} for order_placed
+asha's history: 11 records
+== Concurrency: worker thread, 4 producers x 50 requests, same keys ==
+  accepted 50, duplicates 150, delivered 50, pending 0
+ALL 13 CHECKS PASSED</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre class="terminal"><code>$ go run .
+== ORDER_PLACED 101 (published twice by an upstream retry) ==
+  duplicates suppressed: 2
+  asha: n1 EMAIL SENT (via ses)
+  asha: n1 SMS SENT (via sms-B)
+  asha: n1 PUSH SENT (via fcm)
+  seller-7: n2 IN_APP SENT (via inbox)
+== ORDER_PLACED 102 for ravi (opted out of SMS, no push device) ==
+  ravi: n3 EMAIL SENT (via ses)
+  ravi: n3 SMS SKIPPED_OPT_OUT
+  ravi: n3 PUSH NO_ADDRESS (no PUSH address)
+  seller-7: n4 IN_APP SENT (via inbox)
+== Priority: LOW promo submitted before HIGH OTP, both due now ==
+  asha: n6 SMS SENT (via sms-B)
+  asha: n5 PUSH SENT (via fcm)
+== Rate limit: 3 non-urgent SMS per minute per user ==
+  asha: n11 SMS SENT (via sms-B)
+  asha: n7 SMS SENT (via sms-B)
+  asha: n7 PUSH SENT (via fcm)
+  ekart: n8 IN_APP SENT (via inbox)
+  asha: n9 SMS SENT (via sms-B)
+  asha: n10 SMS RATE_LIMITED (3 per 60s for asha)
+== Scheduling: ORDER_DELIVERED asks for a rating 1 hour later ==
+  now: delivered 0, pending 1
+  +1h: delivered 1, pending 0
+  asha: n12 EMAIL SENT (via ses)
+== Validation ==
+  rejected: missing {name} for order_placed
+asha's history: 11 records
+== Concurrency: worker thread, 4 producers x 50 requests, same keys ==
+  accepted 50, duplicates 150, delivered 50, pending 0
+ALL 13 CHECKS PASSED</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre class="terminal"><code>$ g++ -std=c++14 -Wall -Wextra -O2 -pthread -DHAVE_STD_MUTEX main.cpp -o notify &amp;&amp; ./notify    # Linux, g++ 13.3: real worker thread
+== ORDER_PLACED 101 (published twice by an upstream retry) ==
+  duplicates suppressed: 2
+  asha: n1 EMAIL SENT (via ses)
+  asha: n1 SMS SENT (via sms-B)
+  asha: n1 PUSH SENT (via fcm)
+  seller-7: n2 IN_APP SENT (via inbox)
+== ORDER_PLACED 102 for ravi (opted out of SMS, no push device) ==
+  ravi: n3 EMAIL SENT (via ses)
+  ravi: n3 SMS SKIPPED_OPT_OUT
+  ravi: n3 PUSH NO_ADDRESS (no PUSH address)
+  seller-7: n4 IN_APP SENT (via inbox)
+== Priority: LOW promo submitted before HIGH OTP, both due now ==
+  asha: n6 SMS SENT (via sms-B)
+  asha: n5 PUSH SENT (via fcm)
+== Rate limit: 3 non-urgent SMS per minute per user ==
+  asha: n11 SMS SENT (via sms-B)
+  asha: n7 SMS SENT (via sms-B)
+  asha: n7 PUSH SENT (via fcm)
+  ekart: n8 IN_APP SENT (via inbox)
+  asha: n9 SMS SENT (via sms-B)
+  asha: n10 SMS RATE_LIMITED (3 per 60s for asha)
+== Scheduling: ORDER_DELIVERED asks for a rating 1 hour later ==
+  now: delivered 0, pending 1
+  +1h: delivered 1, pending 0
+  asha: n12 EMAIL SENT (via ses)
+== Validation ==
+  rejected: missing {name} for order_placed
+asha's history: 11 records
+== Concurrency: worker thread, 4 producers x 50 requests, same keys ==
+  accepted 50, duplicates 150, delivered 50, pending 0
+ALL 13 CHECKS PASSED</code></pre>
+    </div>
+  </div>
+  <p>What the demo shows:</p>
+  <ul>
+    <li><b>ORDER_PLACED 101</b> is published twice, but each rule's key is accepted once (2 duplicates dropped). E-mail needed one retry. SMS failed over from sms-A (down) to sms-B.</li>
+    <li><b>Ravi</b> opted out of SMS and has no push device, so those channels get SKIPPED_OPT_OUT and NO_ADDRESS. E-mail still goes out.</li>
+    <li><b>Priority</b>: the LOW promo was submitted first, but the HIGH OTP (n6) is sent first.</li>
+    <li><b>Rate limit</b>: Asha's 4th non-urgent SMS in a minute (n10) is RATE_LIMITED. The OTP (n11) is HIGH, so it is not counted and goes first.</li>
+    <li><b>Scheduling</b>: the "rate your order" e-mail waits until the fake clock moves 1 hour.</li>
+    <li><b>Validation</b>: a request without <code>{name}</code> is rejected at <code>submit</code>.</li>
+    <li><b>Concurrency</b>: 4 threads each submit the same 50 keys. Exactly 50 are accepted and delivered by the worker; 150 are duplicates.</li>
+  </ul>

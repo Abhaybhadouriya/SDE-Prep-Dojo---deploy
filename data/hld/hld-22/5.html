@@ -1,0 +1,64 @@
+
+        <h2>Deletes are writes: tombstones</h2>
+        <p><b>A tiny example first.</b> You cannot erase pen from an old notebook page. So to "delete" Ravi's phone number, you write on today's page: "forget Ravi's number". Anyone who reads from the newest page backwards stops at that note. If someone tears the note out <b>before</b> the old page with the number is thrown away, the next reader finds Ravi's number again.</p>
+        <p>SSTables never change, so a delete cannot remove a key from them. A delete instead <b>writes</b> a special entry, a <b>tombstone</b>, which is newer than the old value. Reads find the tombstone first and answer "not found". The old value is physically removed only when compaction merges the tombstone with it. Then the tombstone itself must stay until no older copy can exist anywhere.</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 820 270" role="img" aria-label="Correct: the tombstone in L1 hides the old value in L3. Wrong: the tombstone is dropped too early and the deleted value comes back">
+            <rect class="zone kafka" x="10" y="10" width="390" height="250"/>
+            <text class="zone-label" x="26" y="32">Correct</text>
+            <rect class="box fail" x="40" y="50" width="330" height="40"/>
+            <text class="label small" x="205" y="74">L1: user:7 = DELETED (newer)</text>
+            <rect class="box db" x="40" y="120" width="330" height="40"/>
+            <text class="label small" x="205" y="144">L3: user:7 = "Ravi" (older)</text>
+            <path class="arrow" d="M205 90 L205 116"/>
+            <text class="label small left" x="214" y="108">hides</text>
+            <rect class="box ok" x="40" y="190" width="330" height="40"/>
+            <text class="label small" x="205" y="214">GET user:7 -&gt; not found (right)</text>
+            <rect class="zone db" x="420" y="10" width="390" height="250"/>
+            <text class="zone-label" x="436" y="32">Tombstone dropped too early</text>
+            <rect class="box ghost" x="450" y="50" width="330" height="40"/>
+            <text class="label small" x="615" y="74">L1 compacted alone: tombstone gone</text>
+            <rect class="box db" x="450" y="120" width="330" height="40"/>
+            <text class="label small" x="615" y="144">L3: user:7 = "Ravi" (older)</text>
+            <rect class="box fail" x="450" y="190" width="330" height="40"/>
+            <text class="label small bad" x="615" y="214">GET user:7 -&gt; "Ravi" (deleted data is back)</text>
+          </svg>
+          <figcaption>A tombstone must outlive every older copy of its key; drop it too soon and the deleted value "comes back to life".</figcaption>
+        </figure>
+        <h3>When is it safe to drop a tombstone?</h3>
+        <ul>
+          <li><b>On one machine:</b> only when compaction reaches the bottom level, or can prove that no older file below still holds that key. Dropping it earlier brings the old value back, as in the picture.</li>
+          <li><b>With replicas</b> (copies of the data on other machines, <a href="{{BASE}}interview/glossary#replication">glossary</a>): a replica that was down during the delete still has the old value. If every other replica has already removed the tombstone, <b>repair</b> (anti-entropy: replicas compare data and copy over what the other side is missing) sees "Ravi" on one replica and nothing on the others, and copies "Ravi" back everywhere. These are called <b>zombie rows</b>.</li>
+        </ul>
+        <p><b>Cassandra's rule:</b> a tombstone is kept for at least <code>gc_grace_seconds</code>, default <b>864,000 seconds</b>. In days: 864,000 / 86,400 seconds per day = <b>10 days</b>. You must run a full repair on every node within that window, so every replica learns about every delete before the tombstone can be purged.</p>
+        <h3>Worked example: a zombie row, day by day</h3>
+        <p>Two words first. <b>Hint</b> (hinted handoff): when a replica is down, another node keeps a note of the missed write and replays it when the replica returns, but only for <code>max_hint_window</code>. <b>Quorum</b>: a majority of the copies, here 2 of 3. Both are explained with numbers in <a href="{{BASE}}hld/hld-08#quorums">hld-08: N, W and R</a>.</p>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Day</th><th>What happens</th><th>Replica A</th><th>Replica B</th><th>Replica C</th></tr></thead>
+            <tbody>
+              <tr><td>0</td><td>Node C goes down (bad disk). Hints are kept only for <code>max_hint_window</code> (default 3 hours).</td><td>Ravi</td><td>Ravi</td><td>Ravi (offline)</td></tr>
+              <tr><td>1</td><td><code>DELETE user:7</code> succeeds on A and B (quorum = 2 of 3).</td><td>tombstone</td><td>tombstone</td><td>Ravi (offline)</td></tr>
+              <tr><td>11</td><td>10 days (gc_grace) have passed; compaction on A and B purges the tombstone and the old value.</td><td>(nothing)</td><td>(nothing)</td><td>Ravi (offline)</td></tr>
+              <tr><td>13</td><td>C is fixed and rejoins after 13 days. Repair runs.</td><td>Ravi</td><td>Ravi</td><td>Ravi</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>The deleted user is back on all three replicas. <b>Fixes:</b> run repair more often than gc_grace (for example every 7 days with a 10-day gc_grace); never let a node that was down longer than gc_grace rejoin with its old data (wipe it and rebuild it from the others instead); lower gc_grace only if repairs reliably run more often.</p>
+        <h3>Tombstone pile-ups</h3>
+        <p><b>Queue-like workloads</b> (insert, read, delete, repeat) leave long runs of tombstones. A range read must step over every tombstone before it finds a live row, so reads slow down even though the table looks almost empty.</p>
+        <ul>
+          <li>Arithmetic: a "jobs" table gets 1,000 jobs per second, and each job is deleted a few seconds later. Tombstones live for gc_grace: 1,000 per second x 864,000 seconds = <b>864 million tombstones</b> waiting at any time.</li>
+          <li>If the jobs share one partition, a "give me the oldest job" query can scan thousands of tombstones per call. Cassandra logs a warning when one query reads 1,000 tombstones (<code>tombstone_warn_threshold</code>) and aborts it at 100,000 (<code>tombstone_failure_threshold</code>).</li>
+          <li>Fixes: use a real queue (Kafka, SQS) for queue work; partition by time bucket so old buckets are never read; use range deletes (one range tombstone instead of millions); use <b>TTL</b> (time to live, <a href="{{BASE}}interview/glossary#ttl">glossary</a>) with time-window compaction so whole expired files are dropped.</li>
+        </ul>
+<pre><code class="language-sql">-- Cassandra (CQL): how long tombstones must survive before compaction may purge them
+ALTER TABLE app.users WITH gc_grace_seconds = 864000;   -- 10 days (the default)
+
+-- A delete is just a write of a tombstone
+DELETE FROM app.users WHERE user_id = 7;
+
+-- TTL: the row turns into a tombstone by itself after 7 days (604,800 s)
+INSERT INTO app.sessions (id, user_id) VALUES (uuid(), 7) USING TTL 604800;</code></pre>
+        <p>RocksDB has the same ideas in its C++ API: <code>Delete</code> writes a tombstone, <code>SingleDelete</code> is a cheaper tombstone for keys written only once, and <code>DeleteRange</code> writes one range tombstone that hides a whole key range.</p>
+      

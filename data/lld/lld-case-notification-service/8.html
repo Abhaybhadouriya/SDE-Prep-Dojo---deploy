@@ -1,0 +1,964 @@
+
+  <h2>Full code</h2>
+  <p>The same design in three languages. Each program ends with a demo that also checks itself: if any check fails, it stops with an error. All three were compiled and run, and they print exactly the same output (shown below the code).</p>
+  <ul>
+    <li><b>Java</b> (21): eight small files. <code>javac -d out *.java &amp;&amp; java -cp out Main</code>.</li>
+    <li><b>Go</b> (1.22 or newer): eight files in one package. <code>go run .</code>.</li>
+    <li><b>C++</b> (C++14): two files, <code>notify.h</code> (building blocks) and <code>main.cpp</code> (service and demo). On Linux, build with <code>-pthread -DHAVE_STD_MUTEX</code> to get a real worker thread. The old MinGW g++ 6.3 compiler on Windows has no <code>std::thread</code>, so without that flag there is no worker: <code>stop()</code> delivers what is left, and the demo's "producer threads" run one after another. The output is the same.</li>
+  </ul>
+  <p>Files: <code>lld-code/lld-case-notification-service/</code> (folders <code>java/</code>, <code>go/</code>, <code>cpp/</code>). The code is shown in two parts: first the building blocks, then the service and the demo.</p>
+  <div class="callout tip"><p><b>Read in this order</b> (the files are long; this is the 10-minute path):</p><ol><li>The demo in <code>main</code>: the delivery records it prints.</li><li><code>NotificationService.submit</code> and <code>processDue</code>: check, queue by time and priority, send.</li><li><code>ChannelSender</code> and the three decorators <code>RetryingSender</code>, <code>FailoverSender</code>, <code>RateLimitingSender</code>. This stacking is the heart of the design.</li><li><code>EventBus</code>: business events become notifications (Observer).</li><li>Skip on first read: the records and enums, the clock, the template registry.</li></ol></div>
+  <div class="callout info">
+    <p><b>How the three versions differ</b> (same design, different tools):</p>
+    <ul>
+      <li><b>Interfaces.</b> Java writes <code>implements ChannelSender</code>. Go has no such word: any type with a <code>Send</code> method <i>is</i> a <code>ChannelSender</code>. C++ uses a class whose methods are all <code>virtual ... = 0</code> (no body).</li>
+      <li><b>No classes in Go.</b> Go has structs (groups of fields) and methods, but no inheritance. The decorators are structs that hold another <code>ChannelSender</code> in a field. That is composition, which is all a decorator needs.</li>
+      <li><b>Errors.</b> Java and C++ throw exceptions (<code>DeliveryException</code>, <code>DeliveryError</code>). Go returns an <code>error</code> value as a second result and checks it with <code>if err != nil</code>. <code>errors.As</code> asks "is this error a rate-limit error?".</li>
+      <li><b>Lambdas.</b> In Java, <code>e -&gt; ...</code> is a small function with no name (a <a href="{{BASE}}interview/glossary#lambda">lambda</a>). The event rules are lambdas. Go writes <code>func(e DomainEvent) error { ... }</code>; C++ writes <code>[&amp;](const DomainEvent&amp; e) { ... }</code>.</li>
+      <li><b>The queue.</b> Java uses <code>PriorityQueue</code>. Go uses the standard <code>container/heap</code> package, which needs five small methods on a slice. C++ uses <code>std::priority_queue</code>, which puts the <i>largest</i> item on top, so its compare rule is written "a comes after b".</li>
+      <li><b>The worker's wait.</b> Java uses a lock plus a <a href="{{BASE}}interview/glossary#condition-variable">condition variable</a> (<code>changed.await(timeout)</code>). C++ does the same with <code>std::condition_variable::wait_for</code>. Go uses a goroutine (Go's light thread) that waits in a <code>select</code> on three channels: "new job", "timer fired" and "stop".</li>
+      <li><b>No address.</b> Java uses <code>null</code> for "no phone number". Go and C++ use an empty string <code>""</code>.</li>
+    </ul>
+    <p>Coming from C? See <a href="{{BASE}}lld/lld-oop-from-c">OOP for C programmers</a>.</p>
+  </div>
+
+  <h3 id="code-blocks">Part 1: the building blocks</h3>
+  <p>Data types, the clock, templates, the sender interface with its three decorators, and the event bus.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p><b>Domain.java</b> - enums and records (data that never changes)</p>
+<pre><code class="language-java">import java.util.EnumSet;
+import java.util.Map;
+import java.util.Set;
+
+enum Channel { EMAIL, SMS, PUSH, IN_APP }
+
+/** Declaration order is queue order: HIGH first among jobs due at the same time. */
+enum Priority { HIGH, MEDIUM, LOW }
+
+enum DeliveryStatus { SENT, FAILED, SKIPPED_OPT_OUT, NO_ADDRESS, RATE_LIMITED }
+
+record User(String id, String name, String email, String phone, String deviceToken) {
+    /** Where a message for this channel goes; null = user has no address for it. */
+    String addressFor(Channel c) {
+        return switch (c) {
+            case EMAIL -&gt; email;
+            case SMS -&gt; phone;
+            case PUSH -&gt; deviceToken;
+            case IN_APP -&gt; id;                       // in-app inbox is keyed by user id
+        };
+    }
+}
+
+/** What a caller asks for. sendAtMs = 0 means "now". idempotencyKey makes retries by the caller safe. */
+record NotificationRequest(String idempotencyKey, String userId, String templateId, Map&lt;String, String&gt; params,
+                           Set&lt;Channel&gt; channels, Priority priority, long sendAtMs) {
+    static NotificationRequest of(String key, String userId, String templateId, Map&lt;String, String&gt; params,
+                                  Priority priority, long sendAtMs, Channel first, Channel... rest) {
+        return new NotificationRequest(key, userId, templateId, Map.copyOf(params), EnumSet.of(first, rest),
+                                       priority, sendAtMs);
+    }
+}
+
+/** One rendered message for one channel, handed to a sender. */
+record Message(String notificationId, String userId, Channel channel, String to, String body, Priority priority) {}
+
+/** One line of history: what happened to one channel of one notification. */
+record DeliveryRecord(String notificationId, String userId, Channel channel, DeliveryStatus status, String detail,
+                      long atMs) {
+    @Override
+    public String toString() {
+        return notificationId + " " + channel + " " + status + (detail.isEmpty() ? "" : " (" + detail + ")");
+    }
+}</code></pre>
+      <p><b>Clock.java</b> - time and sleep, passed in so tests need not wait</p>
+<pre><code class="language-java">import java.util.concurrent.atomic.AtomicLong;
+
+/** Time is injected so scheduling and rate limits can be tested without sleeping. */
+interface Clock {
+    long nowMs();
+
+    Clock SYSTEM = System::currentTimeMillis;
+}
+
+final class FakeClock implements Clock {
+    private final AtomicLong now = new AtomicLong();
+
+    FakeClock(long startMs) { now.set(startMs); }
+
+    @Override public long nowMs() { return now.get(); }
+
+    void advance(long ms) { now.addAndGet(ms); }
+}
+
+interface Sleeper {
+    void sleep(long ms) throws InterruptedException;
+
+    Sleeper REAL = Thread::sleep;
+    Sleeper NONE = ms -&gt; { };                    // tests: retry without waiting
+}</code></pre>
+      <p><b>Templates.java</b> - fill in <code>{name}</code> blanks</p>
+<pre><code class="language-java">import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/** One template id, one body per channel: "Hi {name}, order {orderId} is on its way". */
+final class TemplateRegistry {
+    private static final Pattern VAR = Pattern.compile("\\{(\\w+)}");
+    private final Map&lt;String, Map&lt;Channel, String&gt;&gt; bodies = new ConcurrentHashMap&lt;&gt;();
+
+    TemplateRegistry register(String templateId, Channel channel, String body) {
+        bodies.computeIfAbsent(templateId, k -&gt; new ConcurrentHashMap&lt;&gt;()).put(channel, body);
+        return this;
+    }
+
+    boolean exists(String templateId) { return bodies.containsKey(templateId); }
+
+    boolean supports(String templateId, Channel c) {
+        Map&lt;Channel, String&gt; m = bodies.get(templateId);
+        return m != null &amp;&amp; m.containsKey(c);
+    }
+
+    String render(String templateId, Channel c, Map&lt;String, String&gt; params) {
+        String body = bodies.get(templateId).get(c);
+        Matcher mt = VAR.matcher(body);
+        StringBuilder out = new StringBuilder();
+        while (mt.find()) {
+            String v = params.get(mt.group(1));
+            if (v == null) throw new IllegalArgumentException("missing {" + mt.group(1) + "} for " + templateId);
+            mt.appendReplacement(out, Matcher.quoteReplacement(v));
+        }
+        return mt.appendTail(out).toString();
+    }
+}</code></pre>
+      <p><b>Senders.java</b> - the Strategy interface and a fake provider</p>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+class DeliveryException extends Exception {
+    final boolean retryable;
+
+    DeliveryException(String msg, boolean retryable) {
+        super(msg);
+        this.retryable = retryable;
+    }
+}
+
+final class RateLimitedException extends DeliveryException {
+    RateLimitedException(String msg) { super(msg, false); }
+}
+
+/** Strategy per channel. Returns the name of the provider that actually delivered. */
+interface ChannelSender {
+    String send(Message m) throws DeliveryException;
+}
+
+/** Stand-in for a real gateway (SES, Twilio, FCM ...). Can be told to fail. */
+final class FakeProvider implements ChannelSender {
+    private final String name;
+    private int failNext;                 // fail this many calls with a retryable error
+    private boolean down;                 // fail every call
+    final List&lt;String&gt; delivered = Collections.synchronizedList(new ArrayList&lt;&gt;());
+
+    FakeProvider(String name) { this.name = name; }
+
+    synchronized FakeProvider failNext(int n) { failNext = n; return this; }
+
+    synchronized FakeProvider down(boolean d) { down = d; return this; }
+
+    @Override
+    public String send(Message m) throws DeliveryException {
+        synchronized (this) {
+            if (down) throw new DeliveryException(name + " is down", true);
+            if (failNext &gt; 0) {
+                failNext--;
+                throw new DeliveryException(name + " timeout", true);
+            }
+        }
+        delivered.add(m.to() + ": " + m.body());
+        return name;
+    }
+}</code></pre>
+      <p><b>Decorators.java</b> - retry, failover, rate limit</p>
+<pre><code class="language-java">import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/** Decorator: same interface, adds retries with exponential backoff for retryable errors. */
+final class RetryingSender implements ChannelSender {
+    private final ChannelSender inner;
+    private final int maxAttempts;
+    private final long baseBackoffMs;
+    private final Sleeper sleeper;
+    final AtomicInteger retries = new AtomicInteger();
+
+    RetryingSender(ChannelSender inner, int maxAttempts, long baseBackoffMs, Sleeper sleeper) {
+        this.inner = inner;
+        this.maxAttempts = maxAttempts;
+        this.baseBackoffMs = baseBackoffMs;
+        this.sleeper = sleeper;
+    }
+
+    @Override
+    public String send(Message m) throws DeliveryException {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return inner.send(m);
+            } catch (DeliveryException e) {
+                if (!e.retryable || attempt &gt;= maxAttempts) throw e;
+                retries.incrementAndGet();
+                try {
+                    sleeper.sleep(baseBackoffMs &lt;&lt; (attempt - 1));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new DeliveryException("interrupted", false);
+                }
+            }
+        }
+    }
+}
+
+/** Tries providers in order; the first success wins (PhonePe: many providers per channel). */
+final class FailoverSender implements ChannelSender {
+    private final List&lt;ChannelSender&gt; providers;
+
+    FailoverSender(List&lt;ChannelSender&gt; providers) {
+        if (providers.isEmpty()) throw new IllegalArgumentException("need at least one provider");
+        this.providers = List.copyOf(providers);
+    }
+
+    @Override
+    public String send(Message m) throws DeliveryException {
+        DeliveryException last = null;
+        for (ChannelSender p : providers) {
+            try {
+                return p.send(m);
+            } catch (DeliveryException e) {
+                last = e;
+            }
+        }
+        throw new DeliveryException("all providers failed, last: " + last.getMessage(), true);
+    }
+}
+
+/** Decorator: at most maxPerWindow messages per user per window. HIGH priority (OTP) is exempt. */
+final class RateLimitingSender implements ChannelSender {
+    private final ChannelSender inner;
+    private final int maxPerWindow;
+    private final long windowMs;
+    private final Clock clock;
+    private final Map&lt;String, Deque&lt;Long&gt;&gt; sentAt = new HashMap&lt;&gt;();
+
+    RateLimitingSender(ChannelSender inner, int maxPerWindow, long windowMs, Clock clock) {
+        this.inner = inner;
+        this.maxPerWindow = maxPerWindow;
+        this.windowMs = windowMs;
+        this.clock = clock;
+    }
+
+    @Override
+    public String send(Message m) throws DeliveryException {
+        if (m.priority() != Priority.HIGH) {
+            synchronized (this) {                                    // sliding-window log per user
+                long now = clock.nowMs();
+                Deque&lt;Long&gt; q = sentAt.computeIfAbsent(m.userId(), k -&gt; new ArrayDeque&lt;&gt;());
+                while (!q.isEmpty() &amp;&amp; q.peekFirst() &lt;= now - windowMs) q.pollFirst();
+                if (q.size() &gt;= maxPerWindow)
+                    throw new RateLimitedException(maxPerWindow + " per " + windowMs / 1000 + "s for " + m.userId());
+                q.addLast(now);
+            }
+        }
+        return inner.send(m);
+    }
+}</code></pre>
+      <p><b>EventBus.java</b> - Observer</p>
+<pre><code class="language-java">import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+record DomainEvent(String type, Map&lt;String, String&gt; data) {}
+
+/** Observer: business services publish events; notification rules subscribe to the types they care about. */
+interface EventListener {
+    void onEvent(DomainEvent e);
+}
+
+final class EventBus {
+    private final Map&lt;String, List&lt;EventListener&gt;&gt; listeners = new ConcurrentHashMap&lt;&gt;();
+
+    void subscribe(String type, EventListener l) {
+        listeners.computeIfAbsent(type, k -&gt; new CopyOnWriteArrayList&lt;&gt;()).add(l);
+    }
+
+    void publish(DomainEvent e) {
+        for (EventListener l : listeners.getOrDefault(e.type(), List.of())) {
+            try {
+                l.onEvent(e);
+            } catch (RuntimeException ex) {                 // one bad rule must not stop the others
+                System.out.println("  [bus] listener failed on " + e.type() + ": " + ex.getMessage());
+            }
+        }
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p><b>go.mod</b>: <code>module notify</code>, <code>go 1.22</code>.</p>
+      <p><b>domain.go</b> - enums and plain data</p>
+<pre><code class="language-go">package main
+
+import "fmt"
+
+// Channel is one way to reach a person.
+type Channel int
+
+const (
+	Email Channel = iota
+	SMS
+	Push
+	InApp
+)
+
+func (c Channel) String() string { return [...]string{"EMAIL", "SMS", "PUSH", "IN_APP"}[c] }
+
+// Priority: a smaller number is more urgent, so HIGH sorts first among jobs due at the same time.
+type Priority int
+
+const (
+	High Priority = iota
+	Medium
+	Low
+)
+
+// DeliveryStatus is what happened to one channel of one notification.
+type DeliveryStatus int
+
+const (
+	Sent DeliveryStatus = iota
+	Failed
+	SkippedOptOut
+	NoAddress
+	RateLimited
+)
+
+func (s DeliveryStatus) String() string {
+	return [...]string{"SENT", "FAILED", "SKIPPED_OPT_OUT", "NO_ADDRESS", "RATE_LIMITED"}[s]
+}
+
+// User holds one address per channel. "" means the user has no address for that channel.
+type User struct {
+	ID, Name, Email, Phone, DeviceToken string
+}
+
+// AddressFor says where a message for this channel goes.
+func (u User) AddressFor(c Channel) string {
+	switch c {
+	case Email:
+		return u.Email
+	case SMS:
+		return u.Phone
+	case Push:
+		return u.DeviceToken
+	default:
+		return u.ID // the in-app inbox is keyed by user id
+	}
+}
+
+// NotificationRequest is what a caller asks for. SendAtMs = 0 means "now".
+// IdempotencyKey ("" = none) makes retries by the caller safe.
+type NotificationRequest struct {
+	IdempotencyKey string
+	UserID         string
+	TemplateID     string
+	Params         map[string]string
+	Channels       []Channel
+	Priority       Priority
+	SendAtMs       int64
+}
+
+// Message is one rendered message for one channel, handed to a sender.
+type Message struct {
+	NotificationID, UserID string
+	Channel                Channel
+	To, Body               string
+	Priority               Priority
+}
+
+// DeliveryRecord is one line of history.
+type DeliveryRecord struct {
+	NotificationID, UserID string
+	Channel                Channel
+	Status                 DeliveryStatus
+	Detail                 string
+	AtMs                   int64
+}
+
+func (d DeliveryRecord) String() string {
+	s := fmt.Sprintf("%s %s %s", d.NotificationID, d.Channel, d.Status)
+	if d.Detail != "" {
+		s += " (" + d.Detail + ")"
+	}
+	return s
+}</code></pre>
+      <p><b>clock.go</b> - time and sleep, passed in so tests need not wait</p>
+<pre><code class="language-go">package main
+
+import (
+	"sync/atomic"
+	"time"
+)
+
+// Clock is injected so scheduling and rate limits can be tested without sleeping.
+type Clock interface {
+	NowMs() int64
+}
+
+// SystemClock is the real time.
+type SystemClock struct{}
+
+func (SystemClock) NowMs() int64 { return time.Now().UnixMilli() }
+
+// FakeClock only moves when a test calls Advance.
+type FakeClock struct{ now atomic.Int64 }
+
+func NewFakeClock(startMs int64) *FakeClock {
+	c := &amp;FakeClock{}
+	c.now.Store(startMs)
+	return c
+}
+
+func (c *FakeClock) NowMs() int64     { return c.now.Load() }
+func (c *FakeClock) Advance(ms int64) { c.now.Add(ms) }
+
+// Sleeper waits between retries. NoSleep is for tests: retry without waiting.
+type Sleeper func(ms int64)
+
+var (
+	RealSleep Sleeper = func(ms int64) { time.Sleep(time.Duration(ms) * time.Millisecond) }
+	NoSleep   Sleeper = func(ms int64) {}
+)</code></pre>
+      <p><b>templates.go</b> - fill in <code>{name}</code> blanks</p>
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+)
+
+// TemplateRegistry keeps one body per (template id, channel):
+// "Hi {name}, order {orderId} is on its way".
+type TemplateRegistry struct {
+	mu     sync.RWMutex
+	bodies map[string]map[Channel]string
+}
+
+func NewTemplateRegistry() *TemplateRegistry {
+	return &amp;TemplateRegistry{bodies: map[string]map[Channel]string{}}
+}
+
+func (t *TemplateRegistry) Register(templateID string, c Channel, body string) *TemplateRegistry {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.bodies[templateID] == nil {
+		t.bodies[templateID] = map[Channel]string{}
+	}
+	t.bodies[templateID][c] = body
+	return t
+}
+
+func (t *TemplateRegistry) Exists(templateID string) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	_, ok := t.bodies[templateID]
+	return ok
+}
+
+func (t *TemplateRegistry) Supports(templateID string, c Channel) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	_, ok := t.bodies[templateID][c]
+	return ok
+}
+
+// Render fills every {name} with params["name"]. A missing value is an error.
+func (t *TemplateRegistry) Render(templateID string, c Channel, params map[string]string) (string, error) {
+	t.mu.RLock()
+	body := t.bodies[templateID][c]
+	t.mu.RUnlock()
+	var out strings.Builder
+	for {
+		open := strings.Index(body, "{")
+		if open &lt; 0 {
+			break
+		}
+		end := strings.Index(body[open:], "}")
+		if end &lt; 0 {
+			break
+		}
+		name := body[open+1 : open+end]
+		v, ok := params[name]
+		if !ok {
+			return "", fmt.Errorf("missing {%s} for %s", name, templateID)
+		}
+		out.WriteString(body[:open])
+		out.WriteString(v)
+		body = body[open+end+1:]
+	}
+	out.WriteString(body)
+	return out.String(), nil
+}</code></pre>
+      <p><b>senders.go</b> - the Strategy interface, errors and a fake provider</p>
+<pre><code class="language-go">package main
+
+import "sync"
+
+// DeliveryError is a failed send. Retryable says if trying again may help.
+type DeliveryError struct {
+	Msg       string
+	Retryable bool
+}
+
+func (e *DeliveryError) Error() string { return e.Msg }
+
+// RateLimitedError means "too many messages for this user right now". Never retried.
+type RateLimitedError struct{ Msg string }
+
+func (e *RateLimitedError) Error() string { return e.Msg }
+
+// ChannelSender is the Strategy: one per channel.
+// Send returns the name of the provider that actually delivered.
+type ChannelSender interface {
+	Send(m Message) (string, error)
+}
+
+// FakeProvider stands in for a real gateway (an e-mail or SMS company). It can be told to fail.
+type FakeProvider struct {
+	name      string
+	mu        sync.Mutex
+	failNext  int  // fail this many calls with a retryable error
+	down      bool // fail every call
+	delivered []string
+}
+
+func NewFakeProvider(name string) *FakeProvider { return &amp;FakeProvider{name: name} }
+
+func (p *FakeProvider) FailNext(n int) *FakeProvider {
+	p.mu.Lock()
+	p.failNext = n
+	p.mu.Unlock()
+	return p
+}
+func (p *FakeProvider) Down(d bool) *FakeProvider { p.mu.Lock(); p.down = d; p.mu.Unlock(); return p }
+
+func (p *FakeProvider) Send(m Message) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.down {
+		return "", &amp;DeliveryError{p.name + " is down", true}
+	}
+	if p.failNext &gt; 0 {
+		p.failNext--
+		return "", &amp;DeliveryError{p.name + " timeout", true}
+	}
+	p.delivered = append(p.delivered, m.To+": "+m.Body)
+	return p.name, nil
+}
+
+// Delivered is how many messages this provider accepted.
+func (p *FakeProvider) Delivered() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.delivered)
+}</code></pre>
+      <p><b>decorators.go</b> - retry, failover, rate limit</p>
+<pre><code class="language-go">package main
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+)
+
+// RetryingSender is a Decorator: same interface, adds retries with exponential backoff
+// (wait 100 ms, then 200 ms, ...) for retryable errors only.
+type RetryingSender struct {
+	inner         ChannelSender
+	maxAttempts   int
+	baseBackoffMs int64
+	sleep         Sleeper
+	Retries       atomic.Int32
+}
+
+func NewRetryingSender(inner ChannelSender, maxAttempts int, baseBackoffMs int64, sleep Sleeper) *RetryingSender {
+	return &amp;RetryingSender{inner: inner, maxAttempts: maxAttempts, baseBackoffMs: baseBackoffMs, sleep: sleep}
+}
+
+func (r *RetryingSender) Send(m Message) (string, error) {
+	for attempt := 1; ; attempt++ {
+		name, err := r.inner.Send(m)
+		if err == nil {
+			return name, nil
+		}
+		var de *DeliveryError
+		if !errors.As(err, &amp;de) || !de.Retryable || attempt &gt;= r.maxAttempts {
+			return "", err
+		}
+		r.Retries.Add(1)
+		r.sleep(r.baseBackoffMs &lt;&lt; (attempt - 1))
+	}
+}
+
+// FailoverSender tries providers in order; the first success wins.
+type FailoverSender struct {
+	providers []ChannelSender
+}
+
+func NewFailoverSender(providers ...ChannelSender) *FailoverSender {
+	if len(providers) == 0 {
+		panic("need at least one provider")
+	}
+	return &amp;FailoverSender{providers: providers}
+}
+
+func (f *FailoverSender) Send(m Message) (string, error) {
+	var last error
+	for _, p := range f.providers {
+		name, err := p.Send(m)
+		if err == nil {
+			return name, nil
+		}
+		last = err
+	}
+	return "", &amp;DeliveryError{"all providers failed, last: " + last.Error(), true}
+}
+
+// RateLimitingSender is a Decorator: at most maxPerWindow messages per user per window.
+// HIGH priority (an OTP) is exempt.
+type RateLimitingSender struct {
+	inner        ChannelSender
+	maxPerWindow int
+	windowMs     int64
+	clock        Clock
+	mu           sync.Mutex
+	sentAt       map[string][]int64 // user -&gt; send times inside the window, oldest first
+}
+
+func NewRateLimitingSender(inner ChannelSender, maxPerWindow int, windowMs int64, clock Clock) *RateLimitingSender {
+	return &amp;RateLimitingSender{inner: inner, maxPerWindow: maxPerWindow, windowMs: windowMs, clock: clock,
+		sentAt: map[string][]int64{}}
+}
+
+func (r *RateLimitingSender) Send(m Message) (string, error) {
+	if m.Priority != High {
+		r.mu.Lock() // check and record in one step
+		now := r.clock.NowMs()
+		q := r.sentAt[m.UserID]
+		for len(q) &gt; 0 &amp;&amp; q[0] &lt;= now-r.windowMs {
+			q = q[1:] // drop times that left the window
+		}
+		if len(q) &gt;= r.maxPerWindow {
+			r.sentAt[m.UserID] = q
+			r.mu.Unlock()
+			return "", &amp;RateLimitedError{fmt.Sprintf("%d per %ds for %s", r.maxPerWindow, r.windowMs/1000, m.UserID)}
+		}
+		r.sentAt[m.UserID] = append(q, now)
+		r.mu.Unlock()
+	}
+	return r.inner.Send(m)
+}</code></pre>
+      <p><b>eventbus.go</b> - Observer</p>
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"sync"
+)
+
+// DomainEvent is something that happened in another part of the business ("ORDER_PLACED").
+type DomainEvent struct {
+	Type string
+	Data map[string]string
+}
+
+// EventListener is the Observer: a function called for every event of the type it subscribed to.
+type EventListener func(e DomainEvent) error
+
+type EventBus struct {
+	mu        sync.RWMutex
+	listeners map[string][]EventListener
+}
+
+func NewEventBus() *EventBus { return &amp;EventBus{listeners: map[string][]EventListener{}} }
+
+func (b *EventBus) Subscribe(eventType string, l EventListener) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.listeners[eventType] = append(b.listeners[eventType], l)
+}
+
+func (b *EventBus) Publish(e DomainEvent) {
+	b.mu.RLock()
+	list := b.listeners[e.Type]
+	b.mu.RUnlock()
+	for _, l := range list {
+		if err := l(e); err != nil { // one bad rule must not stop the others
+			fmt.Printf("  [bus] listener failed on %s: %v\n", e.Type, err)
+		}
+	}
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p><b>notify.h</b> - the same building blocks in one header file</p>
+<pre><code class="language-cpp">// notify.h - the building blocks of the notification service in C++14:
+// domain types, clock, templates, the ChannelSender Strategy, the Decorators and the Observer event bus.
+// The service and the demo are in main.cpp.
+#ifndef NOTIFY_H
+#define NOTIFY_H
+#include &lt;atomic&gt;
+#include &lt;cstdio&gt;
+#include &lt;cstdlib&gt;
+#include &lt;deque&gt;
+#include &lt;functional&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;mutex&gt;   // std::lock_guard (MinGW has it even without std::mutex)
+#include &lt;queue&gt;
+#include &lt;set&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+#ifdef HAVE_STD_MUTEX
+#include &lt;chrono&gt;
+#include &lt;condition_variable&gt;
+#include &lt;thread&gt;
+typedef std::mutex Mutex;
+#else
+// MinGW g++ 6.3 has no std::mutex. This do-nothing Mutex has the same lock()/unlock(),
+// so the same code compiles both ways and runs single-threaded here.
+struct Mutex { void lock() {} void unlock() {} };
+#endif
+typedef std::lock_guard&lt;Mutex&gt; Lock;   // locks now, unlocks at the end of the block
+
+// ---------- domain ----------
+enum class Channel { EMAIL, SMS, PUSH, IN_APP };
+enum class Priority { HIGH, MEDIUM, LOW };   // smaller = more urgent
+enum class Status { SENT, FAILED, SKIPPED_OPT_OUT, NO_ADDRESS, RATE_LIMITED };
+
+std::string str(Channel c) {
+    const char* n[] = {"EMAIL", "SMS", "PUSH", "IN_APP"};
+    return n[static_cast&lt;int&gt;(c)];
+}
+std::string str(Status s) {
+    const char* n[] = {"SENT", "FAILED", "SKIPPED_OPT_OUT", "NO_ADDRESS", "RATE_LIMITED"};
+    return n[static_cast&lt;int&gt;(s)];
+}
+typedef std::map&lt;std::string, std::string&gt; Params;
+
+struct User {
+    std::string id, name, email, phone, deviceToken;   // "" = no address for that channel
+    std::string addressFor(Channel c) const {
+        switch (c) {
+            case Channel::EMAIL: return email;
+            case Channel::SMS: return phone;
+            case Channel::PUSH: return deviceToken;
+            default: return id;                         // the in-app inbox is keyed by user id
+        }
+    }
+};
+
+// What a caller asks for. sendAtMs = 0 means "now". key "" = no idempotency key.
+struct NotificationRequest {
+    std::string idempotencyKey, userId, templateId;
+    Params params;
+    std::vector&lt;Channel&gt; channels;
+    Priority priority;
+    long long sendAtMs;
+};
+
+struct Message { std::string notificationId, userId; Channel channel; std::string to, body; Priority priority; };
+
+struct DeliveryRecord {
+    std::string notificationId, userId;
+    Channel channel;
+    Status status;
+    std::string detail;
+    long long atMs;
+    std::string toString() const {
+        return notificationId + " " + str(channel) + " " + str(status) + (detail.empty() ? "" : " (" + detail + ")");
+    }
+};
+
+// ---------- clock ----------
+struct Clock {                                          // injected time
+    virtual ~Clock() {}
+    virtual long long nowMs() const = 0;
+};
+struct FakeClock : Clock {
+    std::atomic&lt;long long&gt; now;
+    explicit FakeClock(long long start) : now(start) {}
+    long long nowMs() const override { return now.load(); }
+    void advance(long long ms) { now += ms; }
+};
+
+// ---------- templates ----------
+class TemplateRegistry {
+    std::map&lt;std::string, std::map&lt;Channel, std::string&gt;&gt; bodies_;
+public:
+    TemplateRegistry&amp; add(const std::string&amp; id, Channel c, const std::string&amp; body) {
+        bodies_[id][c] = body;
+        return *this;
+    }
+    bool exists(const std::string&amp; id) const { return bodies_.count(id) &gt; 0; }
+    bool supports(const std::string&amp; id, Channel c) const {
+        auto it = bodies_.find(id);
+        return it != bodies_.end() &amp;&amp; it-&gt;second.count(c) &gt; 0;
+    }
+    // Fill every {name} with params["name"]. A missing value throws.
+    std::string render(const std::string&amp; id, Channel c, const Params&amp; p) const {
+        const std::string&amp; b = bodies_.at(id).at(c);
+        std::string out;
+        for (size_t i = 0; i &lt; b.size(); ++i) {
+            size_t end = b.find('}', i);
+            if (b[i] != '{' || end == std::string::npos) { out += b[i]; continue; }
+            std::string var = b.substr(i + 1, end - i - 1);
+            auto it = p.find(var);
+            if (it == p.end()) throw std::invalid_argument("missing {" + var + "} for " + id);
+            out += it-&gt;second;
+            i = end;
+        }
+        return out;
+    }
+};
+
+// ---------- senders ----------
+struct DeliveryError : std::runtime_error {
+    bool retryable;
+    DeliveryError(const std::string&amp; m, bool r) : std::runtime_error(m), retryable(r) {}
+};
+struct RateLimitedError : DeliveryError {
+    explicit RateLimitedError(const std::string&amp; m) : DeliveryError(m, false) {}
+};
+
+// Strategy: one per channel. Returns the name of the provider that actually delivered.
+struct ChannelSender {
+    virtual ~ChannelSender() {}
+    virtual std::string send(const Message&amp; m) = 0;
+};
+typedef std::shared_ptr&lt;ChannelSender&gt; SenderPtr;
+
+// Stand-in for a real gateway (an e-mail or SMS company). Can be told to fail.
+class FakeProvider : public ChannelSender {
+    std::string name_;
+    Mutex mu_;
+    int failNext_ = 0;                                 // fail this many calls with a retryable error
+    bool down_ = false;                                // fail every call
+    std::vector&lt;std::string&gt; delivered_;
+public:
+    explicit FakeProvider(const std::string&amp; name) : name_(name) {}
+    void failNext(int n) { Lock g(mu_); failNext_ = n; }
+    void down(bool d) { Lock g(mu_); down_ = d; }
+    size_t delivered() { Lock g(mu_); return delivered_.size(); }
+    std::string send(const Message&amp; m) override {
+        Lock g(mu_);
+        if (down_) throw DeliveryError(name_ + " is down", true);
+        if (failNext_ &gt; 0) { --failNext_; throw DeliveryError(name_ + " timeout", true); }
+        delivered_.push_back(m.to + ": " + m.body);
+        return name_;
+    }
+};
+
+// ---------- decorators ----------
+// Same interface, adds retries with exponential backoff (100 ms, 200 ms, ...) for retryable errors.
+class RetryingSender : public ChannelSender {
+    SenderPtr inner_;
+    int maxAttempts_;
+    long long baseBackoffMs_;
+    std::function&lt;void(long long)&gt; sleep_;
+public:
+    std::atomic&lt;int&gt; retries{0};
+    RetryingSender(SenderPtr inner, int maxAttempts, long long baseBackoffMs, std::function&lt;void(long long)&gt; sleep)
+        : inner_(inner), maxAttempts_(maxAttempts), baseBackoffMs_(baseBackoffMs), sleep_(sleep) {}
+    std::string send(const Message&amp; m) override {
+        for (int attempt = 1;; ++attempt) {
+            try {
+                return inner_-&gt;send(m);
+            } catch (const DeliveryError&amp; e) {
+                if (!e.retryable || attempt &gt;= maxAttempts_) throw;
+                ++retries;
+                sleep_(baseBackoffMs_ &lt;&lt; (attempt - 1));
+            }
+        }
+    }
+};
+
+// Tries providers in order; the first success wins.
+class FailoverSender : public ChannelSender {
+    std::vector&lt;SenderPtr&gt; providers_;
+public:
+    explicit FailoverSender(const std::vector&lt;SenderPtr&gt;&amp; providers) : providers_(providers) {
+        if (providers_.empty()) throw std::invalid_argument("need at least one provider");
+    }
+    std::string send(const Message&amp; m) override {
+        std::string last;
+        for (auto&amp; p : providers_) {
+            try { return p-&gt;send(m); } catch (const DeliveryError&amp; e) { last = e.what(); }
+        }
+        throw DeliveryError("all providers failed, last: " + last, true);
+    }
+};
+
+// At most maxPerWindow messages per user per window. HIGH priority (an OTP) is exempt.
+class RateLimitingSender : public ChannelSender {
+    SenderPtr inner_;
+    size_t maxPerWindow_;
+    long long windowMs_;
+    const Clock&amp; clock_;
+    Mutex mu_;
+    std::map&lt;std::string, std::deque&lt;long long&gt;&gt; sentAt_;   // user -&gt; send times, oldest first
+public:
+    RateLimitingSender(SenderPtr inner, size_t maxPerWindow, long long windowMs, const Clock&amp; clock)
+        : inner_(inner), maxPerWindow_(maxPerWindow), windowMs_(windowMs), clock_(clock) {}
+    std::string send(const Message&amp; m) override {
+        if (m.priority != Priority::HIGH) {
+            Lock g(mu_);                                // check and record in one step
+            long long now = clock_.nowMs();
+            std::deque&lt;long long&gt;&amp; q = sentAt_[m.userId];
+            while (!q.empty() &amp;&amp; q.front() &lt;= now - windowMs_) q.pop_front();
+            if (q.size() &gt;= maxPerWindow_)
+                throw RateLimitedError(std::to_string(maxPerWindow_) + " per " + std::to_string(windowMs_ / 1000) +
+                                       "s for " + m.userId);
+            q.push_back(now);
+        }
+        return inner_-&gt;send(m);
+    }
+};
+
+// ---------- event bus (Observer) ----------
+struct DomainEvent { std::string type; Params data; };
+typedef std::function&lt;void(const DomainEvent&amp;)&gt; EventListener;
+
+class EventBus {
+    std::map&lt;std::string, std::vector&lt;EventListener&gt;&gt; listeners_;
+public:
+    void subscribe(const std::string&amp; type, EventListener l) { listeners_[type].push_back(l); }
+    void publish(const DomainEvent&amp; e) {
+        auto it = listeners_.find(e.type);
+        if (it == listeners_.end()) return;
+        for (auto&amp; l : it-&gt;second) {
+            try { l(e); }                              // one bad rule must not stop the others
+            catch (const std::exception&amp; ex) { std::printf("  [bus] listener failed on %s: %s\n", e.type.c_str(), ex.what()); }
+        }
+    }
+};
+
+#endif</code></pre>
+    </div>
+  </div>
+  

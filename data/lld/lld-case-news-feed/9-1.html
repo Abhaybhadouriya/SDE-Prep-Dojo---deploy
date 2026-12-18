@@ -1,0 +1,1534 @@
+<h3>Part 4: the facade</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicLong;
+
+/** Facade: the one entry point. Owns the stores, tells listeners about events, applies generator + ranker. */
+final class SocialNetwork {
+    static final int CANDIDATE_LIMIT = 500;   // never rank more than this many posts for one page
+
+    private final Clock clock;
+    private final Map&lt;String, User&gt; users = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Comment&gt; comments = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, FeedRanker&gt; rankerOf = new ConcurrentHashMap&lt;&gt;();   // each user's chosen order
+    private final List&lt;FeedListener&gt; listeners = new CopyOnWriteArrayList&lt;&gt;();
+    private final AtomicLong postSeq = new AtomicLong();
+    private final AtomicLong commentSeq = new AtomicLong();
+    final PostStore posts = new PostStore();
+    final FollowGraph graph = new FollowGraph();
+    private volatile FeedGenerator generator;
+    private final FeedRanker defaultRanker;
+
+    SocialNetwork(Clock clock, FeedRanker defaultRanker) {
+        this.clock = clock;
+        this.defaultRanker = defaultRanker;
+        this.generator = new PullFeedGenerator(posts, graph);   // pull is the default
+    }
+
+    /** Swap the feed strategy. A generator that also listens (push, hybrid) is registered as a listener. */
+    void useGenerator(FeedGenerator g) {
+        this.generator = g;
+        if (g instanceof FeedListener) listeners.add((FeedListener) g);
+    }
+
+    // ---------- users and follows ----------
+    User signup(String id) {
+        if (id == null || id.isBlank()) throw new FeedException("user id required");
+        User u = new User(id);
+        if (users.putIfAbsent(id, u) != null) throw new FeedException("user exists: " + id);
+        return u;
+    }
+
+    void requireUser(String id) {
+        if (!users.containsKey(id)) throw new FeedException("no such user: " + id);
+    }
+
+    void follow(String a, String b) {
+        requireUser(a);
+        requireUser(b);
+        if (a.equals(b)) throw new FeedException("cannot follow yourself");
+        if (graph.follows(a, b)) return;                       // following twice changes nothing
+        graph.follow(a, b);
+        for (FeedListener l : listeners) l.onFollow(a, b);
+    }
+
+    void unfollow(String a, String b) {
+        requireUser(a);
+        graph.unfollow(a, b);
+    }
+
+    void setRanking(String userId, FeedRanker r) {
+        requireUser(userId);
+        rankerOf.put(userId, r);
+    }
+
+    // ---------- posts, comments, votes ----------
+    Post post(String authorId, String text) {
+        requireUser(authorId);
+        if (text == null || text.isBlank()) throw new FeedException("empty post");
+        long seq = postSeq.incrementAndGet();
+        Post p = new Post(String.format("%03d", seq), seq, authorId, text, clock.now());
+        posts.add(p);
+        for (FeedListener l : listeners) l.onPost(p);         // Observer: push fan-out, notifications ...
+        return p;
+    }
+
+    void deletePost(String userId, String postId) {
+        Post p = posts.get(postId);
+        if (!p.authorId.equals(userId)) throw new FeedException("only the author can delete " + postId);
+        p.deleted = true;                                      // a "tombstone": the post stays, feeds skip it
+    }
+
+    Comment comment(String userId, String postId, String text) {
+        requireUser(userId);
+        Post p = posts.get(postId);
+        Comment c = newComment(userId, text);
+        p.comments.add(c);
+        return c;
+    }
+
+    Comment reply(String userId, String commentId, String text) {
+        requireUser(userId);
+        Comment parent = comments.get(commentId);
+        if (parent == null) throw new FeedException("no such comment: " + commentId);
+        Comment c = newComment(userId, text);
+        parent.replies.add(c);
+        return c;
+    }
+
+    private Comment newComment(String userId, String text) {
+        if (text == null || text.isBlank()) throw new FeedException("empty comment");
+        Comment c = new Comment("c" + commentSeq.incrementAndGet(), userId, text);
+        comments.put(c.id, c);
+        return c;
+    }
+
+    void votePost(String userId, String postId, int direction) {
+        requireUser(userId);
+        posts.get(postId).vote(userId, direction);
+    }
+
+    void voteComment(String userId, String commentId, int direction) {
+        requireUser(userId);
+        Comment c = comments.get(commentId);
+        if (c == null) throw new FeedException("no such comment: " + commentId);
+        c.vote(userId, direction);
+    }
+
+    // ---------- the feed ----------
+    /** cursor = null for page 1, else the nextCursor of the page before (an offset as text here). */
+    FeedPage feed(String userId, int pageSize, String cursor) {
+        requireUser(userId);
+        if (pageSize &lt;= 0) throw new FeedException("page size must be positive");
+        int from;
+        try {
+            from = cursor == null ? 0 : Integer.parseInt(cursor);
+        } catch (NumberFormatException e) {
+            from = -1;
+        }
+        if (from &lt; 0) throw new FeedException("bad cursor: " + cursor);
+        // 1. which posts (Strategy 1)
+        List&lt;FeedItem&gt; items = new ArrayList&lt;&gt;();
+        for (Post p : generator.candidates(userId, CANDIDATE_LIMIT))
+            items.add(new FeedItem(p, p.score(), p.commentCount(), graph.follows(userId, p.authorId)));
+        // 2. in what order (Strategy 2, chosen per user)
+        FeedRanker ranker = rankerOf.getOrDefault(userId, defaultRanker);
+        items.sort(ranker::compare);
+        // 3. cut one page
+        List&lt;Post&gt; page = new ArrayList&lt;&gt;();
+        for (int i = from; i &lt; items.size() &amp;&amp; page.size() &lt; pageSize; i++) page.add(items.get(i).post());
+        int to = from + page.size();
+        return new FeedPage(page, to &lt; items.size() ? String.valueOf(to) : null);
+    }
+
+    long now() { return clock.now(); }
+
+    /** "2m ago" style (the Flipkart bonus). */
+    static String ago(long now, long then) {
+        long s = Math.max(0, (now - then) / 1000);
+        if (s &lt; 60) return "just now";
+        if (s &lt; 3600) return (s / 60) + "m ago";
+        if (s &lt; 86400) return (s / 3600) + " hr ago";
+        return (s / 86400) + "d ago";
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+// The facade: the one entry point for the console, the demo and tests.
+
+import (
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+const CandidateLimit = 500 // never rank more than this many posts for one page
+
+// SocialNetwork is the facade: the one entry point. Owns the stores, tells listeners about events,
+// applies generator + ranker.
+type SocialNetwork struct {
+	clock         Clock
+	defaultRanker FeedRanker
+	Posts         *PostStore
+	Graph         *FollowGraph
+	postSeq       atomic.Int64
+	commentSeq    atomic.Int64
+
+	mu        sync.Mutex // guards the fields below
+	users     map[string]bool
+	comments  map[string]*Comment
+	rankerOf  map[string]FeedRanker // each user's chosen order
+	listeners []FeedListener
+	generator FeedGenerator
+}
+
+func NewSocialNetwork(clock Clock, defaultRanker FeedRanker) *SocialNetwork {
+	n := &amp;SocialNetwork{clock: clock, defaultRanker: defaultRanker, Posts: NewPostStore(), Graph: NewFollowGraph(),
+		users: map[string]bool{}, comments: map[string]*Comment{}, rankerOf: map[string]FeedRanker{}}
+	n.generator = &amp;PullFeedGenerator{n.Posts, n.Graph} // pull is the default
+	return n
+}
+
+// UseGenerator swaps the feed strategy. A generator that also listens (push, hybrid) is registered as a listener.
+func (n *SocialNetwork) UseGenerator(g FeedGenerator) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.generator = g
+	if l, ok := g.(FeedListener); ok {
+		n.listeners = append(n.listeners, l)
+	}
+}
+
+func (n *SocialNetwork) listenersCopy() []FeedListener {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return slices.Clone(n.listeners)
+}
+
+// ----- users and follows -----
+
+func (n *SocialNetwork) Signup(id string) error {
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("user id required")
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.users[id] {
+		return fmt.Errorf("user exists: %s", id)
+	}
+	n.users[id] = true
+	return nil
+}
+
+func (n *SocialNetwork) RequireUser(id string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.users[id] {
+		return fmt.Errorf("no such user: %s", id)
+	}
+	return nil
+}
+
+func (n *SocialNetwork) Follow(a, b string) error {
+	if err := n.RequireUser(a); err != nil {
+		return err
+	}
+	if err := n.RequireUser(b); err != nil {
+		return err
+	}
+	if a == b {
+		return fmt.Errorf("cannot follow yourself")
+	}
+	if n.Graph.Follows(a, b) {
+		return nil // following twice changes nothing
+	}
+	n.Graph.Follow(a, b)
+	for _, l := range n.listenersCopy() {
+		l.OnFollow(a, b)
+	}
+	return nil
+}
+
+func (n *SocialNetwork) Unfollow(a, b string) error {
+	if err := n.RequireUser(a); err != nil {
+		return err
+	}
+	n.Graph.Unfollow(a, b)
+	return nil
+}
+
+func (n *SocialNetwork) SetRanking(userID string, r FeedRanker) error {
+	if err := n.RequireUser(userID); err != nil {
+		return err
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.rankerOf[userID] = r
+	return nil
+}
+
+// ----- posts, comments, votes -----
+
+func (n *SocialNetwork) Post(authorID, text string) (*Post, error) {
+	if err := n.RequireUser(authorID); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(text) == "" {
+		return nil, fmt.Errorf("empty post")
+	}
+	seq := n.postSeq.Add(1)
+	p := &amp;Post{ID: fmt.Sprintf("%03d", seq), Seq: seq, AuthorID: authorID, Text: text, CreatedAt: n.clock.Now()}
+	n.Posts.Add(p)
+	for _, l := range n.listenersCopy() {
+		l.OnPost(p) // Observer: push fan-out, notifications ...
+	}
+	return p, nil
+}
+
+func (n *SocialNetwork) DeletePost(userID, postID string) error {
+	p, err := n.Posts.Get(postID)
+	if err != nil {
+		return err
+	}
+	if p.AuthorID != userID {
+		return fmt.Errorf("only the author can delete %s", postID)
+	}
+	p.deleted.Store(true) // a "tombstone": the post stays, feeds skip it
+	return nil
+}
+
+func (n *SocialNetwork) Comment(userID, postID, text string) (*Comment, error) {
+	if err := n.RequireUser(userID); err != nil {
+		return nil, err
+	}
+	p, err := n.Posts.Get(postID)
+	if err != nil {
+		return nil, err
+	}
+	c, err := n.newComment(userID, text)
+	if err != nil {
+		return nil, err
+	}
+	p.AddComment(c)
+	return c, nil
+}
+
+func (n *SocialNetwork) Reply(userID, commentID, text string) (*Comment, error) {
+	if err := n.RequireUser(userID); err != nil {
+		return nil, err
+	}
+	n.mu.Lock()
+	parent := n.comments[commentID]
+	n.mu.Unlock()
+	if parent == nil {
+		return nil, fmt.Errorf("no such comment: %s", commentID)
+	}
+	c, err := n.newComment(userID, text)
+	if err != nil {
+		return nil, err
+	}
+	parent.AddReply(c)
+	return c, nil
+}
+
+func (n *SocialNetwork) newComment(userID, text string) (*Comment, error) {
+	if strings.TrimSpace(text) == "" {
+		return nil, fmt.Errorf("empty comment")
+	}
+	c := &amp;Comment{ID: fmt.Sprintf("c%d", n.commentSeq.Add(1)), AuthorID: userID, Text: text}
+	n.mu.Lock()
+	n.comments[c.ID] = c
+	n.mu.Unlock()
+	return c, nil
+}
+
+func (n *SocialNetwork) VotePost(userID, postID string, direction int) error {
+	if err := n.RequireUser(userID); err != nil {
+		return err
+	}
+	p, err := n.Posts.Get(postID)
+	if err != nil {
+		return err
+	}
+	p.Vote(userID, direction)
+	return nil
+}
+
+// ----- the feed -----
+
+// Feed: cursor = "" for page 1, else the NextCursor of the page before (an offset as text here).
+func (n *SocialNetwork) Feed(userID string, pageSize int, cursor string) (FeedPage, error) {
+	if err := n.RequireUser(userID); err != nil {
+		return FeedPage{}, err
+	}
+	if pageSize &lt;= 0 {
+		return FeedPage{}, fmt.Errorf("page size must be positive")
+	}
+	from := 0
+	if cursor != "" {
+		v, err := strconv.Atoi(cursor)
+		if err != nil || v &lt; 0 {
+			return FeedPage{}, fmt.Errorf("bad cursor: %s", cursor)
+		}
+		from = v
+	}
+	n.mu.Lock()
+	gen := n.generator
+	ranker, ok := n.rankerOf[userID]
+	n.mu.Unlock()
+	if !ok {
+		ranker = n.defaultRanker
+	}
+	// 1. which posts (Strategy 1)
+	items := []FeedItem{}
+	for _, p := range gen.Candidates(userID, CandidateLimit) {
+		items = append(items, FeedItem{p, p.Score(), p.CommentCount(), n.Graph.Follows(userID, p.AuthorID)})
+	}
+	// 2. in what order (Strategy 2, chosen per user)
+	slices.SortStableFunc(items, ranker.Compare)
+	// 3. cut one page
+	page := []*Post{}
+	for i := from; i &lt; len(items) &amp;&amp; len(page) &lt; pageSize; i++ {
+		page = append(page, items[i].Post)
+	}
+	to := from + len(page)
+	next := ""
+	if to &lt; len(items) {
+		next = strconv.Itoa(to)
+	}
+	return FeedPage{page, next}, nil
+}
+
+func (n *SocialNetwork) Now() int64 { return n.clock.Now() }
+
+// Ago formats "2m ago" style times (the Flipkart bonus).
+func Ago(now, then int64) string {
+	s := max(0, (now-then)/1000)
+	switch {
+	case s &lt; 60:
+		return "just now"
+	case s &lt; 3600:
+		return fmt.Sprintf("%dm ago", s/60)
+	case s &lt; 86400:
+		return fmt.Sprintf("%d hr ago", s/3600)
+	}
+	return fmt.Sprintf("%dd ago", s/86400)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// The facade: the one entry point for the console, the demo and tests.
+#ifndef NETWORK_H
+#define NETWORK_H
+
+#include "feeds.h"
+
+// The one entry point. Owns the stores, tells listeners about events, applies generator + ranker.
+class SocialNetwork {
+public:
+    static const size_t CANDIDATE_LIMIT = 500;   // never rank more than this many posts for one page
+    PostStore posts;
+    FollowGraph graph;
+
+    SocialNetwork(const Clock&amp; clock, RankerPtr defaultRanker)
+        : clock_(clock), defaultRanker_(defaultRanker),
+          generator_(std::make_shared&lt;PullFeedGenerator&gt;(posts, graph)) {}   // pull is the default
+
+    // Swap the feed strategy. A generator that also listens (push, hybrid) is registered as a listener.
+    void useGenerator(const std::shared_ptr&lt;FeedGenerator&gt;&amp; g) {
+        Guard lock(mu_);
+        generator_ = g;
+        auto l = std::dynamic_pointer_cast&lt;FeedListener&gt;(g);
+        if (l) listeners_.push_back(l);
+    }
+
+    // ----- users and follows -----
+    void signup(const string&amp; id) {
+        if (blank(id)) throw FeedError("user id required");
+        Guard lock(mu_);
+        if (!users_.insert(id).second) throw FeedError("user exists: " + id);
+    }
+    void requireUser(const string&amp; id) const {
+        Guard lock(mu_);
+        if (!users_.count(id)) throw FeedError("no such user: " + id);
+    }
+    void follow(const string&amp; a, const string&amp; b) {
+        requireUser(a);
+        requireUser(b);
+        if (a == b) throw FeedError("cannot follow yourself");
+        if (graph.follows(a, b)) return;                     // following twice changes nothing
+        graph.follow(a, b);
+        for (const auto&amp; l : listenersCopy()) l-&gt;onFollow(a, b);
+    }
+    void unfollow(const string&amp; a, const string&amp; b) {
+        requireUser(a);
+        graph.unfollow(a, b);
+    }
+    void setRanking(const string&amp; userId, RankerPtr r) {
+        requireUser(userId);
+        Guard lock(mu_);
+        rankerOf_[userId] = r;
+    }
+
+    // ----- posts, comments, votes -----
+    PostPtr post(const string&amp; authorId, const string&amp; text) {
+        requireUser(authorId);
+        if (blank(text)) throw FeedError("empty post");
+        long long seq = ++postSeq_;
+        string id = std::to_string(seq);
+        if (id.size() &lt; 3) id = string(3 - id.size(), '0') + id;   // 7 -&gt; "007"
+        auto p = std::make_shared&lt;Post&gt;(id, seq, authorId, text, clock_.now());
+        posts.add(p);
+        for (const auto&amp; l : listenersCopy()) l-&gt;onPost(p);   // Observer: push fan-out, notifications ...
+        return p;
+    }
+    void deletePost(const string&amp; userId, const string&amp; postId) {
+        PostPtr p = posts.get(postId);
+        if (p-&gt;authorId != userId) throw FeedError("only the author can delete " + postId);
+        p-&gt;deleted = true;                                   // a "tombstone": the post stays, feeds skip it
+    }
+    CommentPtr comment(const string&amp; userId, const string&amp; postId, const string&amp; text) {
+        requireUser(userId);
+        PostPtr p = posts.get(postId);
+        CommentPtr c = newComment(userId, text);
+        p-&gt;addComment(c);
+        return c;
+    }
+    CommentPtr reply(const string&amp; userId, const string&amp; commentId, const string&amp; text) {
+        requireUser(userId);
+        CommentPtr parent;
+        {
+            Guard lock(mu_);
+            auto it = comments_.find(commentId);
+            if (it != comments_.end()) parent = it-&gt;second;
+        }
+        if (!parent) throw FeedError("no such comment: " + commentId);
+        CommentPtr c = newComment(userId, text);
+        parent-&gt;addReply(c);
+        return c;
+    }
+    void votePost(const string&amp; userId, const string&amp; postId, int direction) {
+        requireUser(userId);
+        posts.get(postId)-&gt;vote(userId, direction);
+    }
+
+    // ----- the feed -----
+    // cursor = "" for page 1, else the nextCursor of the page before (an offset as text here).
+    FeedPage feed(const string&amp; userId, size_t pageSize, const string&amp; cursor) {
+        requireUser(userId);
+        if (pageSize == 0) throw FeedError("page size must be positive");
+        size_t from = 0;
+        if (!cursor.empty()) {
+            if (cursor.size() &gt; 9 || !std::all_of(cursor.begin(), cursor.end(), ::isdigit))
+                throw FeedError("bad cursor: " + cursor);
+            from = std::stoul(cursor);
+        }
+        std::shared_ptr&lt;FeedGenerator&gt; gen;
+        RankerPtr ranker = defaultRanker_;
+        {
+            Guard lock(mu_);
+            gen = generator_;
+            auto it = rankerOf_.find(userId);
+            if (it != rankerOf_.end()) ranker = it-&gt;second;
+        }
+        // 1. which posts (Strategy 1)
+        vector&lt;FeedItem&gt; items;
+        for (const PostPtr&amp; p : gen-&gt;candidates(userId, CANDIDATE_LIMIT))
+            items.push_back(FeedItem{p, p-&gt;score(), p-&gt;commentCount(), graph.follows(userId, p-&gt;authorId)});
+        // 2. in what order (Strategy 2, chosen per user)
+        std::stable_sort(items.begin(), items.end(),
+                         [&amp;ranker](const FeedItem&amp; a, const FeedItem&amp; b) { return ranker-&gt;compare(a, b) &lt; 0; });
+        // 3. cut one page
+        FeedPage page;
+        for (size_t i = from; i &lt; items.size() &amp;&amp; page.items.size() &lt; pageSize; i++) page.items.push_back(items[i].post);
+        size_t to = from + page.items.size();
+        if (to &lt; items.size()) page.nextCursor = std::to_string(to);
+        return page;
+    }
+
+    long long now() const { return clock_.now(); }
+
+    // "2m ago" style (the Flipkart bonus).
+    static string ago(long long now, long long then) {
+        long long s = std::max(0LL, (now - then) / 1000);
+        if (s &lt; 60) return "just now";
+        if (s &lt; 3600) return std::to_string(s / 60) + "m ago";
+        if (s &lt; 86400) return std::to_string(s / 3600) + " hr ago";
+        return std::to_string(s / 86400) + "d ago";
+    }
+
+    static bool blank(const string&amp; s) {
+        return std::all_of(s.begin(), s.end(), [](char ch) { return std::isspace(static_cast&lt;unsigned char&gt;(ch)); });
+    }
+
+private:
+    const Clock&amp; clock_;
+    const RankerPtr defaultRanker_;
+    mutable Mutex mu_;                            // guards the fields below
+    std::set&lt;string&gt; users_;
+    std::map&lt;string, CommentPtr&gt; comments_;
+    std::map&lt;string, RankerPtr&gt; rankerOf_;        // each user's chosen order
+    vector&lt;std::shared_ptr&lt;FeedListener&gt;&gt; listeners_;
+    std::shared_ptr&lt;FeedGenerator&gt; generator_;
+    std::atomic&lt;long long&gt; postSeq_{0}, commentSeq_{0};
+
+    vector&lt;std::shared_ptr&lt;FeedListener&gt;&gt; listenersCopy() const { Guard lock(mu_); return listeners_; }
+
+    CommentPtr newComment(const string&amp; userId, const string&amp; text) {
+        if (blank(text)) throw FeedError("empty comment");
+        auto c = std::make_shared&lt;Comment&gt;("c" + std::to_string(++commentSeq_), userId, text);
+        Guard lock(mu_);
+        comments_[c-&gt;id] = c;
+        return c;
+    }
+};
+
+#endif</code></pre>
+    </div>
+  </div>
+  <ul>
+    <li><code>useGenerator</code> swaps the Strategy. If the new generator is also a <code>FeedListener</code>, it is signed up for events.</li>
+    <li><code>follow</code> checks both users, refuses "follow yourself", ignores a second follow, then tells the listeners (that is how push backfills).</li>
+    <li><code>deletePost</code> only sets the tombstone. The post stays in the store; every feed skips it.</li>
+    <li><code>ago</code> turns a time difference into "just now", "2m ago", "3 hr ago" or "1d ago".</li>
+  </ul>
+  <h3>Part 5: the console</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * The Flipkart-style console: one line = "command~arg~arg". A map from command word to handler,
+ * so a new command is one new entry. It holds only the logged-in user; all rules live in SocialNetwork.
+ */
+final class Console {
+    interface Command {
+        String run(String[] args);
+    }
+
+    private final SocialNetwork net;
+    private final Map&lt;String, Command&gt; commands = new HashMap&lt;&gt;();
+    private String current;   // the logged-in user, or null
+
+    Console(SocialNetwork net) {
+        this.net = net;
+        commands.put("signup", a -&gt; { net.signup(arg(a, 1)); return "signed up " + a[1]; });
+        commands.put("login", a -&gt; { net.requireUser(arg(a, 1)); current = a[1]; return show(); });
+        commands.put("post", a -&gt; "posted " + net.post(me(), arg(a, 1)).id);
+        commands.put("follow", a -&gt; { net.follow(me(), arg(a, 1)); return "following " + a[1]; });
+        commands.put("unfollow", a -&gt; { net.unfollow(me(), arg(a, 1)); return "unfollowed " + a[1]; });
+        commands.put("reply", a -&gt; "comment " + net.comment(me(), arg(a, 1), arg(a, 2)).id);
+        commands.put("upvote", a -&gt; { net.votePost(me(), arg(a, 1), +1); return "upvoted " + a[1]; });
+        commands.put("downvote", a -&gt; { net.votePost(me(), arg(a, 1), -1); return "downvoted " + a[1]; });
+        commands.put("shownewsfeed", a -&gt; show());
+        commands.put("ranking", a -&gt; { net.setRanking(me(), Rankers.byName(arg(a, 1))); return "ranking " + a[1]; });
+    }
+
+    /** The i-th argument, or a clear error if it is missing. */
+    private static String arg(String[] a, int i) {
+        if (i &gt;= a.length || a[i].isBlank()) throw new FeedException("bad arguments for " + a[0]);
+        return a[i];
+    }
+
+    private String me() {
+        if (current == null) throw new FeedException("login first");
+        return current;
+    }
+
+    private String show() {
+        List&lt;Post&gt; items = net.feed(me(), 10, null).items();
+        if (items.isEmpty()) return "(feed is empty)";
+        StringBuilder sb = new StringBuilder();
+        for (Post p : items) {
+            if (sb.length() &gt; 0) sb.append('\n');
+            sb.append(String.format("id: %s (%d up, %d down, %d comments) %s: %s [%s]", p.id, p.upvotes(),
+                    p.downvotes(), p.commentCount(), p.authorId, p.text, SocialNetwork.ago(net.now(), p.createdAt)));
+        }
+        return sb.toString();
+    }
+
+    /** Run one line. Never throws: every problem becomes an "error: ..." line. */
+    String run(String line) {
+        String[] args = line.trim().split("~");
+        Command cmd = commands.get(args[0].toLowerCase());
+        if (cmd == null) return "unknown command: " + args[0];
+        try {
+            return cmd.run(args);
+        } catch (FeedException e) {
+            return "error: " + e.getMessage();
+        }
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+// command handles one console word. It gets the split line and returns the text to print.
+type command func(args []string) (string, error)
+
+// Console is the Flipkart-style console: one line = "command~arg~arg". A map from command word to handler,
+// so a new command is one new entry. It holds only the logged-in user; all rules live in SocialNetwork.
+type Console struct {
+	net      *SocialNetwork
+	commands map[string]command
+	current  string // the logged-in user, or ""
+}
+
+func NewConsole(net *SocialNetwork) *Console {
+	c := &amp;Console{net: net}
+	c.commands = map[string]command{
+		"signup": func(a []string) (string, error) {
+			name, err := arg(a, 1)
+			if err == nil {
+				err = net.Signup(name)
+			}
+			return "signed up " + name, err
+		},
+		"login": func(a []string) (string, error) {
+			name, err := arg(a, 1)
+			if err == nil {
+				err = net.RequireUser(name)
+			}
+			if err != nil {
+				return "", err
+			}
+			c.current = name
+			return c.show()
+		},
+		"post": func(a []string) (string, error) {
+			me, text, err := c.meAnd(a)
+			if err != nil {
+				return "", err
+			}
+			p, err := net.Post(me, text)
+			if err != nil {
+				return "", err
+			}
+			return "posted " + p.ID, nil
+		},
+		"follow": func(a []string) (string, error) {
+			me, who, err := c.meAnd(a)
+			if err == nil {
+				err = net.Follow(me, who)
+			}
+			return "following " + who, err
+		},
+		"unfollow": func(a []string) (string, error) {
+			me, who, err := c.meAnd(a)
+			if err == nil {
+				err = net.Unfollow(me, who)
+			}
+			return "unfollowed " + who, err
+		},
+		"reply": func(a []string) (string, error) {
+			me, postID, err := c.meAnd(a)
+			if err != nil {
+				return "", err
+			}
+			text, err := arg(a, 2)
+			if err != nil {
+				return "", err
+			}
+			cm, err := net.Comment(me, postID, text)
+			if err != nil {
+				return "", err
+			}
+			return "comment " + cm.ID, nil
+		},
+		"upvote": func(a []string) (string, error) {
+			me, postID, err := c.meAnd(a)
+			if err == nil {
+				err = net.VotePost(me, postID, +1)
+			}
+			return "upvoted " + postID, err
+		},
+		"downvote": func(a []string) (string, error) {
+			me, postID, err := c.meAnd(a)
+			if err == nil {
+				err = net.VotePost(me, postID, -1)
+			}
+			return "downvoted " + postID, err
+		},
+		"shownewsfeed": func(a []string) (string, error) { return c.show() },
+		"ranking": func(a []string) (string, error) {
+			me, name, err := c.meAnd(a)
+			if err != nil {
+				return "", err
+			}
+			r, err := RankerByName(name)
+			if err == nil {
+				err = net.SetRanking(me, r)
+			}
+			return "ranking " + name, err
+		},
+	}
+	return c
+}
+
+// arg returns the i-th argument, or a clear error if it is missing.
+func arg(a []string, i int) (string, error) {
+	if i &gt;= len(a) || strings.TrimSpace(a[i]) == "" {
+		return "", fmt.Errorf("bad arguments for %s", a[0])
+	}
+	return a[i], nil
+}
+
+func (c *Console) me() (string, error) {
+	if c.current == "" {
+		return "", fmt.Errorf("login first")
+	}
+	return c.current, nil
+}
+
+// meAnd returns the logged-in user and the first argument (the shape most commands need).
+func (c *Console) meAnd(a []string) (string, string, error) {
+	me, err := c.me()
+	if err != nil {
+		return "", "", err
+	}
+	x, err := arg(a, 1)
+	return me, x, err
+}
+
+func (c *Console) show() (string, error) {
+	me, err := c.me()
+	if err != nil {
+		return "", err
+	}
+	page, err := c.net.Feed(me, 10, "")
+	if err != nil {
+		return "", err
+	}
+	if len(page.Items) == 0 {
+		return "(feed is empty)", nil
+	}
+	lines := []string{}
+	for _, p := range page.Items {
+		lines = append(lines, fmt.Sprintf("id: %s (%d up, %d down, %d comments) %s: %s [%s]", p.ID, p.Upvotes(),
+			p.Downvotes(), p.CommentCount(), p.AuthorID, p.Text, Ago(c.net.Now(), p.CreatedAt)))
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+// Run runs one line. Every problem becomes an "error: ..." line.
+func (c *Console) Run(line string) string {
+	args := strings.Split(strings.TrimSpace(line), "~")
+	cmd, ok := c.commands[strings.ToLower(args[0])]
+	if !ok {
+		return "unknown command: " + args[0]
+	}
+	out, err := cmd(args)
+	if err != nil {
+		return "error: " + err.Error()
+	}
+	return out
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// The Flipkart-style console: one line = "command~arg~arg". A map from command word to handler,
+// so a new command is one new entry. It holds only the logged-in user; all rules live in SocialNetwork.
+#ifndef CONSOLE_H
+#define CONSOLE_H
+
+#include &lt;cctype&gt;
+#include &lt;cstdio&gt;
+#include &lt;functional&gt;
+#include &lt;map&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+#include "network.h"
+
+class Console {
+    typedef std::function&lt;string(const vector&lt;string&gt;&amp;)&gt; Command;
+    SocialNetwork&amp; net_;
+    std::map&lt;string, Command&gt; commands_;
+    string current_;   // the logged-in user, or ""
+
+    // The i-th argument, or a clear error if it is missing.
+    static string arg(const vector&lt;string&gt;&amp; a, size_t i) {
+        if (i &gt;= a.size() || SocialNetwork::blank(a[i])) throw FeedError("bad arguments for " + a[0]);
+        return a[i];
+    }
+    string me() const {
+        if (current_.empty()) throw FeedError("login first");
+        return current_;
+    }
+    string show() {
+        vector&lt;PostPtr&gt; items = net_.feed(me(), 10, "").items;
+        if (items.empty()) return "(feed is empty)";
+        string out;
+        for (const PostPtr&amp; p : items) {
+            char head[96];
+            std::snprintf(head, sizeof head, "id: %s (%d up, %d down, %d comments) ", p-&gt;id.c_str(), p-&gt;upvotes(),
+                          p-&gt;downvotes(), p-&gt;commentCount());
+            if (!out.empty()) out += "\n";
+            out += head + p-&gt;authorId + ": " + p-&gt;text + " [" + SocialNetwork::ago(net_.now(), p-&gt;createdAt) + "]";
+        }
+        return out;
+    }
+    static vector&lt;string&gt; split(const string&amp; line, char sep) {
+        vector&lt;string&gt; out(1);
+        for (char ch : line) {
+            if (ch == sep) out.push_back("");
+            else out.back() += ch;
+        }
+        return out;
+    }
+    static string trim(const string&amp; s) {
+        size_t b = s.find_first_not_of(" \t\r\n"), e = s.find_last_not_of(" \t\r\n");
+        return b == string::npos ? "" : s.substr(b, e - b + 1);
+    }
+
+public:
+    explicit Console(SocialNetwork&amp; net) : net_(net) {
+        commands_["signup"] = [this](const vector&lt;string&gt;&amp; a) { net_.signup(arg(a, 1)); return "signed up " + a[1]; };
+        commands_["login"] = [this](const vector&lt;string&gt;&amp; a) {
+            net_.requireUser(arg(a, 1));
+            current_ = a[1];
+            return show();
+        };
+        commands_["post"] = [this](const vector&lt;string&gt;&amp; a) {
+            string user = me();
+            return "posted " + net_.post(user, arg(a, 1))-&gt;id;
+        };
+        commands_["follow"] = [this](const vector&lt;string&gt;&amp; a) {
+            string user = me();
+            net_.follow(user, arg(a, 1));
+            return "following " + a[1];
+        };
+        commands_["unfollow"] = [this](const vector&lt;string&gt;&amp; a) {
+            string user = me();
+            net_.unfollow(user, arg(a, 1));
+            return "unfollowed " + a[1];
+        };
+        commands_["reply"] = [this](const vector&lt;string&gt;&amp; a) {
+            string user = me();
+            string postId = arg(a, 1);
+            return "comment " + net_.comment(user, postId, arg(a, 2))-&gt;id;
+        };
+        commands_["upvote"] = [this](const vector&lt;string&gt;&amp; a) {
+            string user = me();
+            net_.votePost(user, arg(a, 1), +1);
+            return "upvoted " + a[1];
+        };
+        commands_["downvote"] = [this](const vector&lt;string&gt;&amp; a) {
+            string user = me();
+            net_.votePost(user, arg(a, 1), -1);
+            return "downvoted " + a[1];
+        };
+        commands_["shownewsfeed"] = [this](const vector&lt;string&gt;&amp;) { return show(); };
+        commands_["ranking"] = [this](const vector&lt;string&gt;&amp; a) {
+            string user = me();
+            net_.setRanking(user, rankerByName(arg(a, 1)));
+            return "ranking " + a[1];
+        };
+    }
+
+    // Run one line. Never throws: every problem becomes an "error: ..." line.
+    string run(const string&amp; line) {
+        vector&lt;string&gt; args = split(trim(line), '~');
+        string word = args[0];
+        for (char&amp; ch : word) ch = static_cast&lt;char&gt;(std::tolower(static_cast&lt;unsigned char&gt;(ch)));
+        auto it = commands_.find(word);
+        if (it == commands_.end()) return "unknown command: " + args[0];
+        try {
+            return it-&gt;second(args);
+        } catch (const FeedError&amp; e) {
+            return string("error: ") + e.what();
+        }
+    }
+};
+
+#endif</code></pre>
+    </div>
+  </div>
+  <ul>
+    <li>The constructor fills a map from command word (<code>signup</code>, <code>post</code>, <code>upvote</code> ...) to a small function. A new command is one new line.</li>
+    <li><code>run</code> splits the line on <code>~</code>, finds the command, runs it, and turns every rule error into an <code>error: ...</code> line. The program never crashes on bad input.</li>
+    <li>The console keeps only the logged-in user. All rules live in the facade, so tests can use the facade directly.</li>
+  </ul>
+  <h3>Part 6: the demo with checks</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+public class Main {
+    static int passed = 0;
+
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError("FAILED: " + what);
+        passed++;
+    }
+
+    static String indent(String text) { return "  " + text.replace("\n", "\n  "); }
+
+    static String orNone(String cursor) { return cursor == null ? "none" : cursor; }
+
+    public static void main(String[] args) throws Exception {
+        System.out.println("== 1. Flipkart console: post, follow, reply, vote, shownewsfeed ==");
+        ManualClock clock = new ManualClock(0);
+        SocialNetwork flip = new SocialNetwork(clock, Rankers.ENGAGEMENT);
+        flip.useGenerator(new GlobalFeedGenerator(flip.posts));
+        Console con = new Console(flip);
+        String[] script = {
+            "signup~lucius", "signup~albus", "signup~tom",
+            "login~tom", "post~I will be the greatest wizard", "post~call me Voldemort",
+            "login~albus", "post~Lemon drops for everyone",
+            "login~lucius", "follow~tom", "upvote~001", "reply~001~so modest",
+            "login~albus", "downvote~002", "shownewsfeed",
+            "login~lucius", "shownewsfeed", "follow~lucius", "reply~001", "fly~away"
+        };
+        for (String line : script) {
+            clock.advanceMinutes(2);
+            System.out.println("&gt; " + line);
+            System.out.println(indent(con.run(line)));
+        }
+        List&lt;Post&gt; lucius = flip.feed("lucius", 10, null).items();
+        check(lucius.get(0).id.equals("001") &amp;&amp; lucius.get(1).id.equals("002"), "followed author first, by score");
+        check(lucius.get(2).authorId.equals("albus"), "author not followed comes last");
+
+        System.out.println("== 2. pull vs push give the same feed ==");
+        ManualClock c2 = new ManualClock(0);
+        SocialNetwork pull = new SocialNetwork(c2, Rankers.RECENT);
+        SocialNetwork push = new SocialNetwork(c2, Rankers.RECENT);
+        push.useGenerator(new PushFeedGenerator(push.posts, push.graph, 100));
+        String[] names = {"ana", "bo", "cy", "dee"};
+        for (SocialNetwork n : List.of(pull, push)) {
+            for (String u : names) n.signup(u);
+            n.follow("ana", "bo");
+            n.follow("ana", "cy");
+        }
+        String[] authors = {"bo", "cy", "dee", "ana"};
+        for (int i = 0; i &lt; 12; i++) {
+            c2.advanceMinutes(1);
+            pull.post(authors[i % 4], "msg " + i);
+            push.post(authors[i % 4], "msg " + i);
+        }
+        String a = pull.feed("ana", 50, null).ids();
+        String b = push.feed("ana", 50, null).ids();
+        System.out.println("  pull: " + a);
+        System.out.println("  push: " + b);
+        check(a.equals(b) &amp;&amp; a.split(",").length == 9, "same 9 posts (dee is not followed)");
+
+        System.out.println("== 3. pages with a cursor ==");
+        FeedPage p1 = pull.feed("ana", 4, null);
+        FeedPage p2 = pull.feed("ana", 4, p1.nextCursor());
+        FeedPage p3 = pull.feed("ana", 4, p2.nextCursor());
+        System.out.println("  page1 " + p1.ids() + " next=" + orNone(p1.nextCursor()));
+        System.out.println("  page2 " + p2.ids() + " next=" + orNone(p2.nextCursor()));
+        System.out.println("  page3 " + p3.ids() + " next=" + orNone(p3.nextCursor()));
+        check(p3.nextCursor() == null &amp;&amp; p3.items().size() == 1, "last page has no cursor");
+
+        System.out.println("== 4. each user picks a ranking (Uber follow-up) ==");
+        pull.votePost("bo", "005", +1);
+        pull.votePost("cy", "005", +1);
+        pull.setRanking("ana", Rankers.TOP);
+        String top = pull.feed("ana", 3, null).ids();
+        System.out.println("  ana with TOP ranking: " + top);
+        check(top.startsWith("005"), "most upvoted first");
+
+        System.out.println("== 5. unfollow, delete, follow ==");
+        pull.unfollow("ana", "cy");
+        push.unfollow("ana", "cy");
+        pull.deletePost("bo", "009");
+        push.deletePost("bo", "009");
+        pull.setRanking("ana", Rankers.RECENT);
+        String a2 = pull.feed("ana", 50, null).ids();
+        String b2 = push.feed("ana", 50, null).ids();
+        System.out.println("  pull: " + a2);
+        System.out.println("  push: " + b2);
+        check(a2.equals(b2) &amp;&amp; !a2.contains("009"), "unfollow and delete respected in both");
+        push.follow("ana", "dee");
+        System.out.println("  push after follow dee (backfill): " + push.feed("ana", 5, null).ids());
+        check(push.feed("ana", 50, null).ids().contains("011"), "dee's post 011 was backfilled");
+
+        System.out.println("== 6. errors ==");
+        List&lt;Runnable&gt; bad = new ArrayList&lt;&gt;();
+        bad.add(() -&gt; pull.follow("ana", "ana"));
+        bad.add(() -&gt; pull.post("zed", "hi"));
+        bad.add(() -&gt; pull.deletePost("ana", "001"));
+        bad.add(() -&gt; pull.feed("ana", 5, "x"));
+        bad.add(() -&gt; pull.signup("ana"));
+        for (Runnable r : bad) {
+            try {
+                r.run();
+                check(false, "expected an error");
+            } catch (FeedException e) {
+                passed++;
+                System.out.println("  error ok: " + e.getMessage());
+            }
+        }
+
+        System.out.println("== 7. hybrid: push for most authors, pull for stars ==");
+        ManualClock c3 = new ManualClock(0);
+        SocialNetwork pl = new SocialNetwork(c3, Rankers.RECENT);
+        SocialNetwork ps = new SocialNetwork(c3, Rankers.RECENT);
+        SocialNetwork hy = new SocialNetwork(c3, Rankers.RECENT);
+        PushFeedGenerator pushGen = new PushFeedGenerator(ps.posts, ps.graph, 100);
+        HybridFeedGenerator hybridGen = new HybridFeedGenerator(hy.posts, hy.graph, 100, 3);
+        ps.useGenerator(pushGen);
+        hy.useGenerator(hybridGen);
+        for (SocialNetwork n : List.of(pl, ps, hy)) {
+            for (String u : new String[] {"star", "ana", "bo", "cy", "dee"}) n.signup(u);
+            for (String u : new String[] {"ana", "bo", "cy", "dee"}) n.follow(u, "star");   // 4 followers: a star
+            n.follow("ana", "dee");                                                        // 1 follower: normal
+            String[][] posts = {{"star", "s1"}, {"dee", "d1"}, {"star", "s2"}, {"ana", "a1"}, {"dee", "d2"}};
+            for (String[] p : posts) {
+                c3.advanceMinutes(1);
+                n.post(p[0], p[1]);
+            }
+        }
+        String hp = pl.feed("ana", 10, null).ids();
+        String hh = hy.feed("ana", 10, null).ids();
+        System.out.println("  pull:   " + hp);
+        System.out.println("  hybrid: " + hh);
+        System.out.println("  inbox copies: push " + pushGen.copies() + ", hybrid " + hybridGen.copies());
+        check(hp.equals(hh), "hybrid feed equals pull feed");
+        check(hybridGen.copies() &lt; pushGen.copies(), "hybrid makes fewer copies");
+
+        System.out.println("== 8. 8 threads: 400 users vote twice on one post, 400 posts ==");
+        SocialNetwork busy = new SocialNetwork(new ManualClock(0), Rankers.RECENT);
+        busy.useGenerator(new PushFeedGenerator(busy.posts, busy.graph, 1000));
+        busy.signup("star");
+        for (int i = 0; i &lt; 400; i++) {
+            busy.signup("u" + i);
+            busy.follow("u" + i, "star");
+        }
+        Post hot = busy.post("star", "hello");
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        for (int t = 0; t &lt; 8; t++) {
+            final int id = t;
+            pool.submit(() -&gt; {
+                for (int i = id; i &lt; 400; i += 8) {
+                    busy.votePost("u" + i, hot.id, -1);
+                    busy.votePost("u" + i, hot.id, +1);       // changes the vote, never adds a second one
+                }
+                for (int i = 0; i &lt; 50; i++) busy.post("star", "t" + id + "-" + i);
+            });
+        }
+        pool.shutdown();
+        check(pool.awaitTermination(10, TimeUnit.SECONDS), "threads finished");
+        int inbox = busy.feed("u7", 1000, null).items().size();
+        System.out.println("  upvotes=" + hot.upvotes() + " downvotes=" + hot.downvotes() + " u7 inbox=" + inbox);
+        check(hot.upvotes() == 400 &amp;&amp; hot.downvotes() == 0, "one vote per user");
+        check(inbox == 401, "every post reached the follower");
+
+        System.out.println("ALL " + passed + " CHECKS PASSED");
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+var passed = 0
+
+func check(ok bool, what string) {
+	if !ok {
+		panic("FAILED: " + what)
+	}
+	passed++
+}
+
+// must stops the demo if a call that should work returns an error.
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+func ok(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func indent(text string) string { return "  " + strings.ReplaceAll(text, "\n", "\n  ") }
+
+func orNone(cursor string) string {
+	if cursor == "" {
+		return "none"
+	}
+	return cursor
+}
+
+func main() {
+	fmt.Println("== 1. Flipkart console: post, follow, reply, vote, shownewsfeed ==")
+	clock := &amp;ManualClock{}
+	flip := NewSocialNetwork(clock, EngagementRanker{})
+	flip.UseGenerator(&amp;GlobalFeedGenerator{flip.Posts})
+	con := NewConsole(flip)
+	script := []string{
+		"signup~lucius", "signup~albus", "signup~tom",
+		"login~tom", "post~I will be the greatest wizard", "post~call me Voldemort",
+		"login~albus", "post~Lemon drops for everyone",
+		"login~lucius", "follow~tom", "upvote~001", "reply~001~so modest",
+		"login~albus", "downvote~002", "shownewsfeed",
+		"login~lucius", "shownewsfeed", "follow~lucius", "reply~001", "fly~away",
+	}
+	for _, line := range script {
+		clock.AdvanceMinutes(2)
+		fmt.Println("&gt; " + line)
+		fmt.Println(indent(con.Run(line)))
+	}
+	lucius := must(flip.Feed("lucius", 10, "")).Items
+	check(lucius[0].ID == "001" &amp;&amp; lucius[1].ID == "002", "followed author first, by score")
+	check(lucius[2].AuthorID == "albus", "author not followed comes last")
+
+	fmt.Println("== 2. pull vs push give the same feed ==")
+	c2 := &amp;ManualClock{}
+	pull := NewSocialNetwork(c2, RecentRanker{})
+	push := NewSocialNetwork(c2, RecentRanker{})
+	push.UseGenerator(NewPushFeedGenerator(push.Posts, push.Graph, 100))
+	for _, n := range []*SocialNetwork{pull, push} {
+		for _, u := range []string{"ana", "bo", "cy", "dee"} {
+			ok(n.Signup(u))
+		}
+		ok(n.Follow("ana", "bo"))
+		ok(n.Follow("ana", "cy"))
+	}
+	authors := []string{"bo", "cy", "dee", "ana"}
+	for i := 0; i &lt; 12; i++ {
+		c2.AdvanceMinutes(1)
+		must(pull.Post(authors[i%4], fmt.Sprintf("msg %d", i)))
+		must(push.Post(authors[i%4], fmt.Sprintf("msg %d", i)))
+	}
+	a := must(pull.Feed("ana", 50, "")).IDs()
+	b := must(push.Feed("ana", 50, "")).IDs()
+	fmt.Println("  pull: " + a)
+	fmt.Println("  push: " + b)
+	check(a == b &amp;&amp; len(strings.Split(a, ",")) == 9, "same 9 posts (dee is not followed)")
+
+	fmt.Println("== 3. pages with a cursor ==")
+	p1 := must(pull.Feed("ana", 4, ""))
+	p2 := must(pull.Feed("ana", 4, p1.NextCursor))
+	p3 := must(pull.Feed("ana", 4, p2.NextCursor))
+	fmt.Println("  page1 " + p1.IDs() + " next=" + orNone(p1.NextCursor))
+	fmt.Println("  page2 " + p2.IDs() + " next=" + orNone(p2.NextCursor))
+	fmt.Println("  page3 " + p3.IDs() + " next=" + orNone(p3.NextCursor))
+	check(p3.NextCursor == "" &amp;&amp; len(p3.Items) == 1, "last page has no cursor")
+
+	fmt.Println("== 4. each user picks a ranking (Uber follow-up) ==")
+	ok(pull.VotePost("bo", "005", +1))
+	ok(pull.VotePost("cy", "005", +1))
+	ok(pull.SetRanking("ana", TopRanker{}))
+	top := must(pull.Feed("ana", 3, "")).IDs()
+	fmt.Println("  ana with TOP ranking: " + top)
+	check(strings.HasPrefix(top, "005"), "most upvoted first")
+
+	fmt.Println("== 5. unfollow, delete, follow ==")
+	ok(pull.Unfollow("ana", "cy"))
+	ok(push.Unfollow("ana", "cy"))
+	ok(pull.DeletePost("bo", "009"))
+	ok(push.DeletePost("bo", "009"))
+	ok(pull.SetRanking("ana", RecentRanker{}))
+	a2 := must(pull.Feed("ana", 50, "")).IDs()
+	b2 := must(push.Feed("ana", 50, "")).IDs()
+	fmt.Println("  pull: " + a2)
+	fmt.Println("  push: " + b2)
+	check(a2 == b2 &amp;&amp; !strings.Contains(a2, "009"), "unfollow and delete respected in both")
+	ok(push.Follow("ana", "dee"))
+	fmt.Println("  push after follow dee (backfill): " + must(push.Feed("ana", 5, "")).IDs())
+	check(strings.Contains(must(push.Feed("ana", 50, "")).IDs(), "011"), "dee's post 011 was backfilled")
+
+	fmt.Println("== 6. errors ==")
+	bad := []func() error{
+		func() error { return pull.Follow("ana", "ana") },
+		func() error { _, err := pull.Post("zed", "hi"); return err },
+		func() error { return pull.DeletePost("ana", "001") },
+		func() error { _, err := pull.Feed("ana", 5, "x"); return err },
+		func() error { return pull.Signup("ana") },
+	}
+	for _, f := range bad {
+		err := f()
+		check(err != nil, "expected an error")
+		fmt.Println("  error ok: " + err.Error())
+	}
+
+	fmt.Println("== 7. hybrid: push for most authors, pull for stars ==")
+	c3 := &amp;ManualClock{}
+	pl := NewSocialNetwork(c3, RecentRanker{})
+	ps := NewSocialNetwork(c3, RecentRanker{})
+	hy := NewSocialNetwork(c3, RecentRanker{})
+	pushGen := NewPushFeedGenerator(ps.Posts, ps.Graph, 100)
+	hybridGen := NewHybridFeedGenerator(hy.Posts, hy.Graph, 100, 3)
+	ps.UseGenerator(pushGen)
+	hy.UseGenerator(hybridGen)
+	for _, n := range []*SocialNetwork{pl, ps, hy} {
+		for _, u := range []string{"star", "ana", "bo", "cy", "dee"} {
+			ok(n.Signup(u))
+		}
+		for _, u := range []string{"ana", "bo", "cy", "dee"} {
+			ok(n.Follow(u, "star")) // 4 followers: a star
+		}
+		ok(n.Follow("ana", "dee")) // 1 follower: normal
+		posts := [][2]string{{"star", "s1"}, {"dee", "d1"}, {"star", "s2"}, {"ana", "a1"}, {"dee", "d2"}}
+		for _, p := range posts {
+			c3.AdvanceMinutes(1)
+			must(n.Post(p[0], p[1]))
+		}
+	}
+	hp := must(pl.Feed("ana", 10, "")).IDs()
+	hh := must(hy.Feed("ana", 10, "")).IDs()
+	fmt.Println("  pull:   " + hp)
+	fmt.Println("  hybrid: " + hh)
+	fmt.Printf("  inbox copies: push %d, hybrid %d\n", pushGen.Copies(), hybridGen.Copies())
+	check(hp == hh, "hybrid feed equals pull feed")
+	check(hybridGen.Copies() &lt; pushGen.Copies(), "hybrid makes fewer copies")
+
+	fmt.Println("== 8. 8 threads: 400 users vote twice on one post, 400 posts ==")
+	busy := NewSocialNetwork(&amp;ManualClock{}, RecentRanker{})
+	busy.UseGenerator(NewPushFeedGenerator(busy.Posts, busy.Graph, 1000))
+	ok(busy.Signup("star"))
+	for i := 0; i &lt; 400; i++ {
+		ok(busy.Signup(fmt.Sprintf("u%d", i)))
+		ok(busy.Follow(fmt.Sprintf("u%d", i), "star"))
+	}
+	hot := must(busy.Post("star", "hello"))
+	var wg sync.WaitGroup
+	var finished atomic.Int32
+	for t := 0; t &lt; 8; t++ {
+		wg.Add(1)
+		go func(id int) { // one goroutine = one light thread
+			defer wg.Done()
+			for i := id; i &lt; 400; i += 8 {
+				ok(busy.VotePost(fmt.Sprintf("u%d", i), hot.ID, -1))
+				ok(busy.VotePost(fmt.Sprintf("u%d", i), hot.ID, +1)) // changes the vote, never adds a second one
+			}
+			for i := 0; i &lt; 50; i++ {
+				must(busy.Post("star", fmt.Sprintf("t%d-%d", id, i)))
+			}
+			finished.Add(1)
+		}(t)
+	}
+	wg.Wait()
+	check(finished.Load() == 8, "threads finished")
+	inbox := len(must(busy.Feed("u7", 1000, "")).Items)
+	fmt.Printf("  upvotes=%d downvotes=%d u7 inbox=%d\n", hot.Upvotes(), hot.Downvotes(), inbox)
+	check(hot.Upvotes() == 400 &amp;&amp; hot.Downvotes() == 0, "one vote per user")
+	check(inbox == 401, "every post reached the follower")
+
+	fmt.Printf("ALL %d CHECKS PASSED\n", passed)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Demo driver: the same 8 sections and 17 checks as the Java and Go versions.
+// Windows MinGW g++ 6.3:  g++ -std=c++14 -Wall -Wextra main.cpp -o feed
+// Linux (real threads):    g++ -std=c++14 -Wall -Wextra -pthread -DHAVE_STD_THREAD main.cpp -o feed
+#include &lt;functional&gt;
+#include &lt;iostream&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+#ifdef HAVE_STD_THREAD
+#include &lt;thread&gt;
+#endif
+#include "console.h"
+
+using namespace std;
+
+static int passed = 0;
+
+static void check(bool ok, const string&amp; what) {
+    if (!ok) throw logic_error("FAILED: " + what);
+    passed++;
+}
+
+static string indent(const string&amp; text) {
+    string out = "  ";
+    for (char ch : text) out += ch == '\n' ? string("\n  ") : string(1, ch);
+    return out;
+}
+
+static string orNone(const string&amp; cursor) { return cursor.empty() ? "none" : cursor; }
+
+int main() {
+    cout &lt;&lt; "== 1. Flipkart console: post, follow, reply, vote, shownewsfeed ==\n";
+    ManualClock clock;
+    SocialNetwork flip(clock, make_shared&lt;EngagementRanker&gt;());
+    flip.useGenerator(make_shared&lt;GlobalFeedGenerator&gt;(flip.posts));
+    Console con(flip);
+    vector&lt;string&gt; script = {
+        "signup~lucius", "signup~albus", "signup~tom",
+        "login~tom", "post~I will be the greatest wizard", "post~call me Voldemort",
+        "login~albus", "post~Lemon drops for everyone",
+        "login~lucius", "follow~tom", "upvote~001", "reply~001~so modest",
+        "login~albus", "downvote~002", "shownewsfeed",
+        "login~lucius", "shownewsfeed", "follow~lucius", "reply~001", "fly~away"
+    };
+    for (const string&amp; line : script) {
+        clock.advanceMinutes(2);
+        cout &lt;&lt; "&gt; " &lt;&lt; line &lt;&lt; "\n";
+        cout &lt;&lt; indent(con.run(line)) &lt;&lt; "\n";
+    }
+    vector&lt;PostPtr&gt; lucius = flip.feed("lucius", 10, "").items;
+    check(lucius[0]-&gt;id == "001" &amp;&amp; lucius[1]-&gt;id == "002", "followed author first, by score");
+    check(lucius[2]-&gt;authorId == "albus", "author not followed comes last");
+
+    cout &lt;&lt; "== 2. pull vs push give the same feed ==\n";
+    ManualClock c2;
+    SocialNetwork pull(c2, make_shared&lt;RecentRanker&gt;());
+    SocialNetwork push(c2, make_shared&lt;RecentRanker&gt;());
+    push.useGenerator(make_shared&lt;PushFeedGenerator&gt;(push.posts, push.graph, 100));
+    for (SocialNetwork* n : {&amp;pull, &amp;push}) {
+        for (const char* u : {"ana", "bo", "cy", "dee"}) n-&gt;signup(u);
+        n-&gt;follow("ana", "bo");
+        n-&gt;follow("ana", "cy");
+    }
+    vector&lt;string&gt; authors = {"bo", "cy", "dee", "ana"};
+    for (int i = 0; i &lt; 12; i++) {
+        c2.advanceMinutes(1);
+        pull.post(authors[i % 4], "msg " + to_string(i));
+        push.post(authors[i % 4], "msg " + to_string(i));
+    }
+    string a = pull.feed("ana", 50, "").ids(), b = push.feed("ana", 50, "").ids();
+    cout &lt;&lt; "  pull: " &lt;&lt; a &lt;&lt; "\n";
+    cout &lt;&lt; "  push: " &lt;&lt; b &lt;&lt; "\n";
+    check(a == b &amp;&amp; count(a.begin(), a.end(), ',') == 8, "same 9 posts (dee is not followed)");
+
+    cout &lt;&lt; "== 3. pages with a cursor ==\n";
+    FeedPage p1 = pull.feed("ana", 4, "");
+    FeedPage p2 = pull.feed("ana", 4, p1.nextCursor);
+    FeedPage p3 = pull.feed("ana", 4, p2.nextCursor);
+    cout &lt;&lt; "  page1 " &lt;&lt; p1.ids() &lt;&lt; " next=" &lt;&lt; orNone(p1.nextCursor) &lt;&lt; "\n";
+    cout &lt;&lt; "  page2 " &lt;&lt; p2.ids() &lt;&lt; " next=" &lt;&lt; orNone(p2.nextCursor) &lt;&lt; "\n";
+    cout &lt;&lt; "  page3 " &lt;&lt; p3.ids() &lt;&lt; " next=" &lt;&lt; orNone(p3.nextCursor) &lt;&lt; "\n";
+    check(p3.nextCursor.empty() &amp;&amp; p3.items.size() == 1, "last page has no cursor");
+
+    cout &lt;&lt; "== 4. each user picks a ranking (Uber follow-up) ==\n";
+    pull.votePost("bo", "005", +1);
+    pull.votePost("cy", "005", +1);
+    pull.setRanking("ana", make_shared&lt;TopRanker&gt;());
+    string top = pull.feed("ana", 3, "").ids();
+    cout &lt;&lt; "  ana with TOP ranking: " &lt;&lt; top &lt;&lt; "\n";
+    check(top.compare(0, 3, "005") == 0, "most upvoted first");
+
+    cout &lt;&lt; "== 5. unfollow, delete, follow ==\n";
+    pull.unfollow("ana", "cy");
+    push.unfollow("ana", "cy");
+    pull.deletePost("bo", "009");
+    push.deletePost("bo", "009");
+    pull.setRanking("ana", make_shared&lt;RecentRanker&gt;());
+    string a2 = pull.feed("ana", 50, "").ids(), b2 = push.feed("ana", 50, "").ids();
+    cout &lt;&lt; "  pull: " &lt;&lt; a2 &lt;&lt; "\n";
+    cout &lt;&lt; "  push: " &lt;&lt; b2 &lt;&lt; "\n";
+    check(a2 == b2 &amp;&amp; a2.find("009") == string::npos, "unfollow and delete respected in both");
+    push.follow("ana", "dee");
+    cout &lt;&lt; "  push after follow dee (backfill): " &lt;&lt; push.feed("ana", 5, "").ids() &lt;&lt; "\n";
+    check(push.feed("ana", 50, "").ids().find("011") != string::npos, "dee's post 011 was backfilled");
+
+    cout &lt;&lt; "== 6. errors ==\n";
+    vector&lt;function&lt;void()&gt;&gt; bad = {
+        [&amp;] { pull.follow("ana", "ana"); },
+        [&amp;] { pull.post("zed", "hi"); },
+        [&amp;] { pull.deletePost("ana", "001"); },
+        [&amp;] { pull.feed("ana", 5, "x"); },
+        [&amp;] { pull.signup("ana"); },
+    };
+    for (auto&amp; f : bad) {
+        try {
+            f();
+            check(false, "expected an error");
+        } catch (const FeedError&amp; e) {
+            passed++;
+            cout &lt;&lt; "  error ok: " &lt;&lt; e.what() &lt;&lt; "\n";
+        }
+    }
+
+    cout &lt;&lt; "== 7. hybrid: push for most authors, pull for stars ==\n";
+    ManualClock c3;
+    SocialNetwork pl(c3, make_shared&lt;RecentRanker&gt;());
+    SocialNetwork ps(c3, make_shared&lt;RecentRanker&gt;());
+    SocialNetwork hy(c3, make_shared&lt;RecentRanker&gt;());
+    auto pushGen = make_shared&lt;PushFeedGenerator&gt;(ps.posts, ps.graph, 100);
+    auto hybridGen = make_shared&lt;HybridFeedGenerator&gt;(hy.posts, hy.graph, 100, 3);
+    ps.useGenerator(pushGen);
+    hy.useGenerator(hybridGen);
+    for (SocialNetwork* n : {&amp;pl, &amp;ps, &amp;hy}) {
+        for (const char* u : {"star", "ana", "bo", "cy", "dee"}) n-&gt;signup(u);
+        for (const char* u : {"ana", "bo", "cy", "dee"}) n-&gt;follow(u, "star");   // 4 followers: a star
+        n-&gt;follow("ana", "dee");                                                 // 1 follower: normal
+        vector&lt;pair&lt;string, string&gt;&gt; posts = {{"star", "s1"}, {"dee", "d1"}, {"star", "s2"}, {"ana", "a1"}, {"dee", "d2"}};
+        for (const auto&amp; p : posts) {
+            c3.advanceMinutes(1);
+            n-&gt;post(p.first, p.second);
+        }
+    }
+    string hp = pl.feed("ana", 10, "").ids(), hh = hy.feed("ana", 10, "").ids();
+    cout &lt;&lt; "  pull:   " &lt;&lt; hp &lt;&lt; "\n";
+    cout &lt;&lt; "  hybrid: " &lt;&lt; hh &lt;&lt; "\n";
+    cout &lt;&lt; "  inbox copies: push " &lt;&lt; pushGen-&gt;copies() &lt;&lt; ", hybrid " &lt;&lt; hybridGen-&gt;copies() &lt;&lt; "\n";
+    check(hp == hh, "hybrid feed equals pull feed");
+    check(hybridGen-&gt;copies() &lt; pushGen-&gt;copies(), "hybrid makes fewer copies");
+
+    cout &lt;&lt; "== 8. 8 threads: 400 users vote twice on one post, 400 posts ==\n";
+    ManualClock c4;
+    SocialNetwork busy(c4, make_shared&lt;RecentRanker&gt;());
+    busy.useGenerator(make_shared&lt;PushFeedGenerator&gt;(busy.posts, busy.graph, 1000));
+    busy.signup("star");
+    for (int i = 0; i &lt; 400; i++) {
+        busy.signup("u" + to_string(i));
+        busy.follow("u" + to_string(i), "star");
+    }
+    PostPtr hot = busy.post("star", "hello");
+    atomic&lt;int&gt; finished{0};
+    auto worker = [&amp;](int id) {
+        for (int i = id; i &lt; 400; i += 8) {
+            busy.votePost("u" + to_string(i), hot-&gt;id, -1);
+            busy.votePost("u" + to_string(i), hot-&gt;id, +1);   // changes the vote, never adds a second one
+        }
+        for (int i = 0; i &lt; 50; i++) busy.post("star", "t" + to_string(id) + "-" + to_string(i));
+        finished++;
+    };
+#ifdef HAVE_STD_THREAD
+    vector&lt;thread&gt; threads;
+    for (int t = 0; t &lt; 8; t++) threads.emplace_back(worker, t);
+    for (auto&amp; t : threads) t.join();
+#else
+    for (int t = 0; t &lt; 8; t++) worker(t);   // no std::thread on MinGW g++ 6.3: same work, one after another
+#endif
+    check(finished == 8, "threads finished");
+    size_t inbox = busy.feed("u7", 1000, "").items.size();
+    cout &lt;&lt; "  upvotes=" &lt;&lt; hot-&gt;upvotes() &lt;&lt; " downvotes=" &lt;&lt; hot-&gt;downvotes() &lt;&lt; " u7 inbox=" &lt;&lt; inbox &lt;&lt; "\n";
+    check(hot-&gt;upvotes() == 400 &amp;&amp; hot-&gt;downvotes() == 0, "one vote per user");
+    check(inbox == 401, "every post reached the follower");
+
+    cout &lt;&lt; "ALL " &lt;&lt; passed &lt;&lt; " CHECKS PASSED\n";
+    return 0;
+}</code></pre>
+    </div>
+  </div>
+  <ul>
+    <li>Section 1 replays the Flipkart console script. Sections 2 to 5 run the same story on a pull network and a push network and check they agree.</li>
+    <li>Section 6 checks that each bad call gives the right error. Section 7 checks that hybrid shows the same feed as pull but makes fewer inbox copies.</li>
+    <li>Section 8 starts 8 threads: 400 users vote down then up on one post, and 400 posts are fanned out at the same time.</li>
+    <li>Each <code>check</code> stops the program with "FAILED" if something is wrong. The last line counts the passed checks.</li>
+    <li>C++ note: the MinGW g++ 6.3 compiler on Windows has no <code>std::thread</code>, so there the same 8 jobs run one after another and the locks do nothing. On Linux, build with <code>-pthread -DHAVE_STD_THREAD</code> for 8 real threads.</li>
+  </ul>
+  

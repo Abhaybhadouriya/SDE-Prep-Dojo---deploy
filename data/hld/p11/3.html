@@ -1,0 +1,156 @@
+
+        <h2>Worked design: analytics ingestion at 1 million events per second</h2>
+        <p><b>The task.</b> A product-analytics service. Web and mobile SDKs send events (page views, clicks, purchases) for thousands of customer apps. Peak traffic is 1,000,000 events/s, about 1 KB each. Customers query dashboards over the last 90 days and want answers in seconds. Raw data is kept for one year. A few seconds to a minute of delay before events show up is fine.</p>
+
+        <figure class="diagram">
+          <svg viewBox="0 0 860 280" role="img" aria-label="Analytics pipeline with numbers: SDKs batch 50 events, collectors reply 202, Kafka with 128 partitions, processors micro-batch, ClickHouse inserts every 10 seconds, S3 hourly files">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <rect class="box client" x="10" y="90" width="130" height="78" rx="8"/>
+            <text class="label" x="75" y="114">SDKs</text>
+            <text class="label small" x="75" y="134">batch 50 or 5 s</text>
+            <text class="label small" x="75" y="152">event_id made here</text>
+            <rect class="box svc" x="170" y="90" width="130" height="78" rx="8"/>
+            <text class="label" x="235" y="114">Collectors</text>
+            <text class="label small" x="235" y="134">stateless, ~20</text>
+            <text class="label small" x="235" y="152">check, reply 202</text>
+            <rect class="box kafka" x="330" y="90" width="150" height="78" rx="8"/>
+            <text class="label" x="405" y="114">Kafka: events</text>
+            <text class="label small" x="405" y="134">128 partitions, zstd</text>
+            <text class="label small" x="405" y="152">3 copies, 3-7 days</text>
+            <rect class="box queue" x="510" y="90" width="140" height="78" rx="8"/>
+            <text class="label" x="580" y="114">Processors</text>
+            <text class="label small" x="580" y="134">enrich, dedup 10 min</text>
+            <text class="label small" x="580" y="152">micro-batch</text>
+            <rect class="box db" x="690" y="36" width="160" height="84" rx="8"/>
+            <text class="label" x="770" y="62">ClickHouse</text>
+            <text class="label small" x="770" y="86">inserts every 10 s</text>
+            <text class="label small" x="770" y="104">keeps 90 days</text>
+            <rect class="box db" x="690" y="160" width="160" height="70" rx="8"/>
+            <text class="label" x="770" y="186">S3 Parquet</text>
+            <text class="label small" x="770" y="208">hourly files, 1 year</text>
+            <path class="arrow" d="M140 129 L168 129"/>
+            <path class="arrow" d="M300 129 L328 129"/>
+            <path class="arrow" d="M480 129 L508 129"/>
+            <path class="arrow" d="M650 118 L688 80"/>
+            <path class="arrow" d="M650 140 L688 190"/>
+            <text class="label small" x="235" y="60">20,000 requests/s</text>
+            <text class="label small" x="405" y="60">1 GB/s in, ~250 MB/s stored</text>
+            <path class="arrow kafka dashed" d="M580 172 C 560 250, 430 250, 410 172"/>
+            <text class="label small" x="495" y="262">bug? reset offsets and replay</text>
+          </svg>
+          <figcaption>The full pipeline with its numbers: batch at the SDK, accept at the collectors, buffer in Kafka, then micro-batch into ClickHouse and S3.</figcaption>
+        </figure>
+
+        <h3>Step by step</h3>
+        <ol class="steps">
+          <li><b>SDKs</b> give every event an <code>event_id</code> and a timestamp, keep them in a local buffer, and send an array every 5 seconds or every 50 events, gzip-compressed. On failure or 429 they keep the events and retry with backoff and jitter.</li>
+          <li><b>Collectors</b> are stateless HTTP servers behind a <a href="{{BASE}}interview/glossary#load-balancer">load balancer</a>. They check the app key, check the schema and size, add the server receive time, and write to Kafka in batches. They reply 202 once Kafka has acknowledged the batch.</li>
+          <li><b>Kafka</b> topic <code>events</code>, partitioned by <code>hash(event_id)</code> for an even spread, <code>acks=all</code>, replication factor 3, <code><a href="{{BASE}}interview/glossary#min-isr">min.insync.replicas</a>=2</code> (at least 2 copies must have each write), retention 3-7 days.</li>
+          <li><b>Stream processors</b> (consumer groups, or <a href="{{BASE}}interview/glossary#flink">Flink</a>) enrich events (country from the IP address, device from the user-agent text), drop duplicates within a 10-minute window, and collect micro-batches.</li>
+          <li>Every 10-60 seconds they <b>bulk insert into ClickHouse</b> (a columnar database: it stores each column together, so "count clicks per day" reads only the columns it needs) and write compressed <b>Parquet</b> files (a columnar file format) to S3 as the permanent raw archive.</li>
+        </ol>
+
+        <h3>The numbers, one step at a time</h3>
+        <p>Assumptions are marked. Change them for your own data and redo the arithmetic.</p>
+        <h4>Collectors</h4>
+        <ol class="steps">
+          <li>SDKs send 50 events per request: 1,000,000 / 50 = <b>20,000 requests/s</b>.</li>
+          <li>Assume one collector handles 2,000 requests/s (each request is a small JSON check plus a hand-off to the producer buffer).</li>
+          <li>20,000 / 2,000 = 10 collectors. Double for headroom and zone failure: <b>about 20 collectors</b>.</li>
+          <li>Without SDK batching: 1,000,000 requests/s / 2,000 = 500 collectors, x 2 = 1,000. Batching at the phone saves 98% of the front-door servers.</li>
+        </ol>
+        <h4>Kafka storage and brokers</h4>
+        <ol class="steps">
+          <li>Raw: 1 GB/s. Assume zstd compresses the batches 4 times (repetitive JSON often does; measure yours): 1 / 4 = <b>250 MB/s</b> stored.</li>
+          <li>Per day: 250 MB/s x 86,400 s = 21,600,000 MB = <b>21.6 TB/day</b>.</li>
+          <li>3 copies: 21.6 x 3 = <b>64.8 TB/day</b>.</li>
+          <li>7 days of retention: 64.8 x 7 = <b>453.6 TB</b>. With 3 days: 64.8 x 3 = 194.4 TB.</li>
+          <li>Assume each broker has 20 TB of disk and we fill it only to 70% (room for spikes): 20 x 0.7 = 14 TB usable.</li>
+          <li>Brokers: 453.6 / 14 = 32.4, so <b>33 brokers</b> for 7 days, or 194.4 / 14 = 13.9, so <b>14 brokers</b> for 3 days. Retention is a cost knob: say it out loud.</li>
+        </ol>
+        <h4>Partitions and consumers</h4>
+        <ol class="steps">
+          <li>Assume one processor instance handles 20,000 events/s (parsing, enrichment, dedup lookup).</li>
+          <li>1,000,000 / 20,000 = <b>50 consumers</b> needed. In a consumer group, one partition is read by at most one consumer, so we need at least 50 partitions.</li>
+          <li>Check write speed per partition: 250 MB/s compressed / 50 = 5 MB/s each on the wire and on disk. Each consumer decompresses it, so it processes 1 GB/s / 50 = 20 MB/s (about 20,000 events of 1 KB). Comfortable.</li>
+          <li>Leave room to grow (adding partitions later moves keys around): round up to <b>128 partitions</b>. Now we can scale to 128 consumers without touching the topic. Per partition: 250 / 128 = about 2 MB/s compressed on disk, or 1,000 / 128 = about 7.8 MB/s (about 7,800 events) after decompression.</li>
+        </ol>
+        <h4>Check the batch fill</h4>
+        <p><b>Everyday example:</b> a bus that leaves every 20 minutes is only full if enough people arrive at that one stop in 20 minutes. Spread the same riders over 128 stops and every bus leaves almost empty.</p>
+        <ol class="steps">
+          <li>Per collector: 1,000,000 events/s / 20 collectors = 50,000 events/s.</li>
+          <li>Keyed by <code>hash(event_id)</code>, each collector writes to all 128 partitions: 50,000 / 128 = about 390 events/s per partition.</li>
+          <li>With <code>linger.ms=20</code>: 390 events/s x 0.02 s = about 8 events per batch, about 8 KB. The 256 KB <code>batch.size</code> never fills.</li>
+          <li>So batches are tiny, and zstd gains much less than the 4x we assumed (compression works on one batch at a time).</li>
+        </ol>
+        <p>Three ways out:</p>
+        <ul>
+          <li><b>(a) Send with a null key.</b> Kafka's <b>sticky partitioner</b> (KIP-480 and KIP-794) is used only for records with no key: it fills one partition's batch, then moves to the next, so batches are big. The cost: retries of one event can land on different partitions, so dedup is no longer local to one consumer. Dedup downstream on <code>event_id</code> instead (ClickHouse ReplacingMergeTree, or a keyed dedup store after a repartition).</li>
+          <li><b>(b) Raise <code>linger.ms</code></b> to 50-100 ms: 390 x 0.1 = about 39 events per batch. Costs up to 100 ms more latency, fine for analytics.</li>
+          <li><b>(c) Fewer, bigger collectors per partition</b>, so each one sends more events to each partition.</li>
+        </ul>
+        <h4>ClickHouse inserts</h4>
+        <ol class="steps">
+          <li>50 processors, each inserts once every 10 s: 50 / 10 = <b>5 inserts per second</b> in total.</li>
+          <li>Rows per insert: 1,000,000 events/s x 10 s / 50 processors = <b>200,000 rows</b> per insert.</li>
+          <li>Compare with one insert per event: 1,000,000 inserts/s. Batching cuts inserts 200,000 times.</li>
+        </ol>
+        <div class="callout warn"><p><b>Many small inserts kill columnar stores.</b> Every insert into a ClickHouse MergeTree table creates a new data part on disk, and background merges must combine parts later. Thousands of tiny inserts per second create parts faster than merges can keep up, and inserts start failing with "too many parts". ClickHouse's own guidance is to insert in large batches (at least 1,000 rows, ideally 10,000 to 100,000), or to turn on its asynchronous inserts, which batch on the server side.</p></div>
+
+        <h3>Partition by event_id, not by customer</h3>
+        <div class="proscons">
+          <div class="pros"><h5>Key = hash(event_id)</h5><ul><li>Near-perfect spread: every partition and consumer does equal work</li><li>Retries of one event land on the same partition, so dedup stays local to one consumer</li><li>No ordering across one customer's events; analytics sorts by timestamp at query time</li></ul></div>
+          <div class="cons"><h5>Key = customer_id</h5><ul><li>One customer's events stay in order on one partition</li><li>One huge customer makes a hot partition (one slice gets far more traffic), and its consumer falls behind</li><li>One partition caps that customer's speed at what one consumer can process: about 20,000 events/s (20 MB/s uncompressed) in our design, however many partitions the topic has</li></ul></div>
+        </div>
+        <p><b>A third option: a null key.</b> No key at all lets the sticky partitioner build full batches (see "Check the batch fill" above). It spreads load evenly over time like <code>hash(event_id)</code>, but a retried event may land on another partition, so dedup must happen downstream on <code>event_id</code>.</p>
+        <!-- VISUAL: two side-by-side bar charts of load per partition (8 bars each): left "key = customer_id" with one bar 6x taller (big customer); right "key = hash(event_id)" with all bars equal. Caption: hashing the event ID spreads load evenly; keying by customer makes one partition hot. -->
+
+        <h3>Setting it up</h3>
+<pre><code class="language-bash"># 7 days = 604,800,000 ms; at least 2 copies must have each write
+kafka-topics.sh --bootstrap-server kafka-1:9092 --create --topic events \
+  --partitions 128 --replication-factor 3 \
+  --config retention.ms=604800000 \
+  --config min.insync.replicas=2 \
+  --config compression.type=producer
+
+# how far behind is each consumer group? (lag per partition)
+kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group enricher</code></pre>
+<pre><code class="language-sql">CREATE TABLE events
+(
+    event_id    UUID,
+    app_id      UInt32,
+    event_type  LowCardinality(String),
+    ts          DateTime64(3),
+    user_id     String,
+    props       String              -- JSON payload
+)
+ENGINE = ReplacingMergeTree         -- drops rows with the same sorting key during merges
+PARTITION BY toYYYYMM(ts)
+ORDER BY (app_id, event_type, ts, event_id)
+TTL toDateTime(ts) + INTERVAL 90 DAY;
+
+-- dashboard query: daily active users per event type
+SELECT toDate(ts) AS day, event_type, uniq(user_id) AS users
+FROM events
+WHERE app_id = 7 AND ts &gt;= now() - INTERVAL 30 DAY
+GROUP BY day, event_type
+ORDER BY day;</code></pre>
+<pre><code class="language-text">$ curl -i -X POST https://ingest.example.com/v1/events \
+    -H "Content-Type: application/json" -H "X-App-Key: demo" \
+    -d '{"events":[{"event_id":"0190f3b2-7c1e-7a10-9a43-2b7c5d1e8f00","type":"click","ts":1773480413120}]}'
+HTTP/1.1 202 Accepted
+Content-Type: application/json
+
+{"accepted":1}</code></pre>
+        <!-- VISUAL: optional interactive "ingestion capacity planner": inputs events/s, bytes/event, compression ratio, replication factor, retention days, MB/s per partition, disk per broker; outputs GB/s in, TB/day, brokers (70% fill), partitions (x2 headroom). Presets: startup 10k/s, 1M/s, 5M/s. -->
+
+        <h3>Worked example 4: a small app, same pattern</h3>
+        <p>Not every interview is at a million a second. A food-delivery app has <b>2 million daily users</b>, each making about <b>50 events a day</b>.</p>
+        <ol class="steps">
+          <li>Events per day: 2,000,000 x 50 = <b>100,000,000</b>.</li>
+          <li>Average rate: 100,000,000 / 86,400 s = about <b>1,160 events/s</b>.</li>
+          <li>Peak at dinner time, assume 5 times the average: 1,160 x 5 = about <b>5,800 events/s</b>.</li>
+          <li>Size: 5,800 x 1 KB = 5.8 MB/s. A single small Kafka cluster (3 brokers) and 6 partitions handle this easily.</li>
+          <li>The pattern does not change: event IDs at the phone, 202 after the log, batch inserts every 10 s (5,800 x 10 = 58,000 rows, one insert). Only the number of boxes shrinks.</li>
+        </ol>
+      

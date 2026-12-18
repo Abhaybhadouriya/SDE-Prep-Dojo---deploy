@@ -1,0 +1,258 @@
+<h3>2. Hydration and caching: making 20 posts appear in 200 ms</h3>
+        <p><b>Small example first.</b> A waiter needs 4 dishes from 4 kitchen counters. Walking to each counter one by one takes 4 trips. Shouting all 4 orders at once and collecting them together takes about as long as the slowest dish.</p>
+        <p>A feed page needs: 20 ids, then 20 post lookups, then counters, then "did I like it?". Done one by one that is 60+ <b>round trips</b> (a request going to a server and the answer coming back). The fixes:</p>
+        <ol class="steps">
+          <li><strong>Batch everything</strong> One <code>MGET</code> (Redis "get many keys in one call") or one pipeline per kind of data, all sent in parallel. The wait becomes the slowest single call, not the sum of all calls. This shape is called <b>scatter-gather</b> (send many requests out, collect the answers). See <a href="{{BASE}}interview/glossary#scatter-gather">glossary</a>.</li>
+          <li><strong>Cache each post once</strong> A celebrity post read by 10 million people is one cache key read 10 million times. That is great for the hit rate, but it makes a <b>hot key</b>: one machine gets all the traffic. Fix: copy hot keys to several cache machines, or keep a tiny cache inside each feed service process with a <b>TTL</b> (time to live: how long a cached copy may be used) of a few seconds.</li>
+          <li><strong>Keep counters separate</strong> Like counts change all the time. Keep them in their own counter store (counters split into pieces and updated from a Kafka stream of like events). Accept that the count may be a few seconds behind. See <a href="{{BASE}}hld/d39">Distributed Counter</a>.</li>
+          <li><strong>Avoid the thundering herd</strong> A <b>thundering herd</b> is when a popular cache entry expires and thousands of requests miss at the same moment and all hit the database. Fixes: <b>request coalescing</b> (one request refills the cache, the others wait for it), <b>leases</b> (as in Facebook's memcache paper: only the request holding a lease may refill), and <b>jittered TTLs</b> (add a small random amount to each TTL so entries do not expire together). See <a href="{{BASE}}interview/glossary#thundering-herd">glossary</a>.</li>
+        </ol>
+        
+        <h4>Feed storage: ids only, capped, then hydrated</h4>
+        <p>A feed list holds <b>post ids, 8 bytes each</b>, not post bodies. Three reasons:</p>
+        <div class="grid-2">
+          <div class="panel"><h4>1. Size</h4><p>An id is 8 bytes. A full post (caption, author, photo links, counts) is about 1 KB, over 100 times bigger, and it would be copied into every follower's feed.</p></div>
+          <div class="panel"><h4>2. Edits and deletes</h4><p>A caption edit or a delete happens once, in one place (the posts store). Feeds pick up the change when they are hydrated; deleted ids simply drop out.</p></div>
+          <div class="panel"><h4>3. Live counts</h4><p>Like and comment counts change every second. They belong to the post and are read fresh when the page is drawn (see <a href="{{BASE}}hld/d39">Distributed Counter</a>).</p></div>
+          <div class="panel"><h4>4. Privacy</h4><p>"May Sara see this post?" can change at any time (a block, a private account). Checking at read time keeps the feed correct without touching it.</p></div>
+        </div>
+        <div class="callout tip"><p><b>Worked example: how big is one feed?</b> Twitter kept about 800 entries per timeline; this page uses 500 (assumption). Same arithmetic either way:</p>
+          <ul>
+            <li><b>Per user</b>: 800 ids x 8 bytes = 6,400 bytes = <b>6.4 KB</b> raw.</li>
+            <li><b>All users with a feed</b>: 500,000,000 users x 6.4 KB = 3,200,000,000 KB = <b>3.2 TB</b> raw.</li>
+            <li><b>Only users active in the last 30 days</b> (say 60%): 300,000,000 x 6.4 KB = <b>1.92 TB</b> raw. Redis adds its own bookkeeping per entry (a sorted set also stores the score), so measure with <code>MEMORY USAGE feed:42</code> and plan for roughly double.</li>
+            <li><b>Full posts instead</b>: 800 posts x 1 KB = 800 KB per user. 300,000,000 x 800 KB = <b>240 TB</b> of RAM: 125 times more. That is the size argument in one line.</li>
+          </ul>
+        </div>
+        <ul>
+          <li><b>Cap the list</b>: nobody scrolls back through 10,000 posts. After each push, trim to the newest 500-800 (<code>ZREMRANGEBYRANK feed:42 0 -801</code> keeps 800). If someone scrolls past the end, fall back to a slower pull for older pages.</li>
+          <li><b>Hydrate in batches, never one by one</b>: read a page of 20 ids, then fetch all 20 posts in one multi-get (<code>MGET</code>), then the authors in a second multi-get with duplicates removed (20 posts may come from only 12 authors, so 12 keys). That is <b>3 round trips</b> for a whole page. Fetching one post at a time is the <b>N+1 problem</b> (1 call for the list, then 1 more call for each of the N items).</li>
+        </ul>
+        <div class="callout tip"><p><b>Worked example: why batching matters.</b> Say one cache call inside the data centre takes about 1 ms (assumption). One by one: 1 call for ids + 20 for posts + 20 for authors = 41 calls x 1 ms = <b>41 ms</b>, a fifth of the 200 ms budget gone. Batched: 3 calls x 1 ms = <b>about 3 ms</b>. Posts and authors can even be fetched at the same time if the author id is stored next to the post id in the feed entry.</p></div>
+<pre class="terminal"><code>redis&gt; ZRANGE feed:42 +inf -inf BYSCORE REV LIMIT 0 3
+1) "1040"
+2) "1031"
+3) "1029"
+redis&gt; MGET post:1040 post:1031 post:1029
+1) "{\"author\":7,\"caption\":\"sunset\",\"media\":\"p/7f3a...\"}"
+2) (nil)                     # cache miss: load from the posts DB, then SET it
+3) "{\"author\":88,\"caption\":\"lunch\",\"media\":\"p/b21c...\"}"
+redis&gt; MGET user:7 user:88
+1) "{\"name\":\"Ben\",\"avatar\":\"a/3c9e...\"}"
+2) "{\"name\":\"Dev\",\"avatar\":\"a/91f0...\"}"</code></pre>
+        <p class="muted">Example values; the reply shape is what <code>redis-cli</code> prints.</p>
+        <div class="callout note"><p><b>Feeds are a cache, not the source of truth.</b> If a Redis node is lost, nothing important is gone: posts live in the posts database and the graph lives in its two tables. A missing feed is rebuilt on demand by pull (read the followed timelines, K-way merge, write the list back). Build that path from day one, because it is also how returning inactive users get their feed.</p></div>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>At a wedding buffet, everyone wants the one famous dessert. If there is only one tray, a long queue forms at that tray (a hot key). The caterer puts out three trays of the same dessert, and the queue splits (copies of the hot key). When the tray empties, if every guest runs to the kitchen at once, the cook is swamped (thundering herd); instead one helper goes to refill it while the others wait a minute (request coalescing).</p>
+        </div>
+
+        <h3>3. Ranking: from "newest first" to "most relevant first"</h3>
+        <p><b>Small example first.</b> To pick the best 3 mangoes from a cart of 1,000, you first throw out the bruised ones by a quick look (cheap), then smell and press the 50 that remain (slow), then pick 3 of different sizes. Ranking a feed works the same way.</p>
+        <p>A chronological feed is simple: score = time. A <b>ranked</b> feed (Facebook, Instagram, LinkedIn) orders posts by how likely you are to enjoy them. It uses a <b>funnel</b> so the expensive <b>ML model</b> (machine learning model: a program trained on past behaviour to predict, for example, "will Sara like this?") only scores a few hundred items:</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 820 230" role="img" aria-label="Ranking funnel: thousands of candidates, light filter to hundreds, heavy model to a ranked list, re-ranking rules to the final 20">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <rect class="box db" x="15" y="40" width="170" height="150"/>
+            <text class="label" x="100" y="90">Candidates</text>
+            <text class="label small" x="100" y="115">~1,000s of ids</text>
+            <text class="label small" x="100" y="138">pushed + pulled</text>
+            <rect class="box svc" x="225" y="60" width="160" height="110"/>
+            <text class="label" x="305" y="100">Quick filter</text>
+            <text class="label small" x="305" y="125">~500, cheap rules</text>
+            <rect class="box k8s" x="425" y="75" width="160" height="80"/>
+            <text class="label" x="505" y="105">ML model</text>
+            <text class="label small" x="505" y="130">chance of a like</text>
+            <rect class="box cache" x="625" y="90" width="180" height="50"/>
+            <text class="label" x="715" y="112">Final 20</text>
+            <text class="label small" x="715" y="130">mix, rules</text>
+            <path class="arrow" d="M185 115 L218 115"/>
+            <path class="arrow" d="M385 115 L418 115"/>
+            <path class="arrow" d="M585 115 L618 115"/>
+            <circle class="packet" r="6"><animateMotion dur="3s" repeatCount="indefinite" path="M100 115 L305 115 L505 115 L715 115"/></circle>
+          </svg>
+          <figcaption>Each stage costs more per item and sees fewer items, and the last stage applies rules such as "not three posts in a row from one author".</figcaption>
+        </figure>
+        <ul>
+          <li><b>Candidates</b>: the pushed feed plus celebrity pulls (plus, for discovery feeds, recommended posts; see <a href="{{BASE}}hld/d48">Recommendation System</a>).</li>
+          <li><b>Features</b> (the inputs to the model), such as "how often Sara likes Mia's posts" or "post age", come from a <b>feature store</b> (a database of ready-made model inputs) fed by Kafka streams of likes, views and comments.</li>
+          <li><b>Rank once, keep it briefly</b>: ranking on every scroll is costly. Rank the top few hundred when the app opens and keep that ranked list for the session (a few minutes).</li>
+          <li><b>Cursor with ranking</b>: rankings change between pages, so the cursor should point into the <i>saved ranked list</i> for that session. Re-ranking on every page would cause repeats.</li>
+          <li><b>Fallback</b>: if the ranking service is slow or down, return posts newest first. A worse feed is better than no feed. Twitter open-sourced its ranking pipeline (<a href="https://github.com/twitter/the-algorithm" target="_blank" rel="noopener">the-algorithm</a>) if you want to see a real one.</li>
+        </ul>
+
+        <h3>4. Consistency: deletes, unfollows, privacy and "where is my post?"</h3>
+        <p><b>Small example first.</b> A library card lists book numbers. If a book is removed from the library, the librarian does not visit every student to fix their cards. When a student asks for that number, the librarian just says "gone" and skips it.</p>
+        <ul>
+          <li><b>Read-your-own-writes</b>: the app shows the author's own post at once, and the feed service always merges "my newest posts" from <code>posts_by_author</code> for the reader. Do not wait for the push.</li>
+          <li><b>Delete</b>: mark <code>deleted=true</code> and remove the post from the post cache. Do not chase 50 million feed entries; hydration simply drops deleted ids. A background job can clean feeds later.</li>
+          <li><b>Unfollow</b>: drop that person's ids at read time (check against the current "who I follow" list), and optionally clean up later. Rebuilding a feed is cheap, because it is only a cache.</li>
+          <li><b>Privacy and blocks</b>: always re-check "may this reader see this post?" during hydration. The prepared feed is a <i>hint</i>, never the authority on who may see what.</li>
+          <li><b>Ordering</b>: use server-made Snowflake ids, not phone clocks, so a phone with the wrong time cannot jump to the top.</li>
+        </ul>
+
+        <h3>5. Push at scale: making 116K inserts per second boring</h3>
+        <p><b>Small example first.</b> To post 10,000 wedding cards, you do not walk to the post office 10,000 times. You split the cards into bundles of 1,000, give bundles to several helpers, and each helper drops a full bag at once.</p>
+        <ul>
+          <li><b>Split the follower list</b>: a worker turns one <code>PostCreated</code> event into many <code>FanoutChunk(post_id, follower_range)</code> tasks of ~1,000 followers each. Chunks run in parallel on many workers and retry on their own.</li>
+          <li><b>Pipeline Redis writes</b>: group the <code>ZADD</code> + trim commands by cache shard and send them in one round trip per shard.</li>
+          <li><b>Safe to repeat</b>: <code>ZADD</code> with the same member and score changes nothing, so a retried chunk does no harm. That is why <b>at-least-once</b> delivery from Kafka (every event arrives, sometimes twice) is fine here. See <a href="{{BASE}}interview/glossary#at-least-once">glossary</a>.</li>
+          <li><b>Back-pressure</b> (when a slow consumer makes the work queue grow instead of failing): if the queue grows, feeds are just a bit late. Add workers, and stop pushing for borderline accounts first. See <a href="{{BASE}}interview/glossary#backpressure">glossary</a>.</li>
+          <li><b>Cache loss</b>: if a feed cache shard dies, its users get a feed built by pull (slower, but correct) while the shard refills. That is why we call the cache "can be rebuilt".</li>
+        </ul>
+        <div class="callout warn"><p><b>The classic outage:</b> a celebrity flag is wrong (or the threshold is too high). One post with tens of millions of followers floods the push queue. Every other user's posts now wait behind it, so feeds look "frozen". Defence: separate topics (priority lanes) for big accounts, a cap on push size per post, and alerts on consumer lag.</p></div>
+
+        <h3>6. Media pipeline: from the phone to the CDN</h3>
+        <p><b>Small example first.</b> In an old photo studio you drop off a film roll at the counter. A worker checks it, develops it, and makes prints in three sizes: a stamp size, a postcard and a poster. The prints go into the shop window, where anyone can see them. After a month the negatives move to a box in the basement: cheaper to keep, slower to fetch.</p>
+        <p>Photos are the heaviest part of an Instagram-style feed, but the feed itself only carries their <b>links</b>. The full pattern (presigned uploads, quarantine, signed links for private photos) is on <a href="{{BASE}}hld/p06">Handling Large Blobs</a>, and video is on <a href="{{BASE}}hld/d13">Video Upload &amp; Transcoding</a>. Here is the feed-specific path in short.</p>
+        <div class="stepper" data-stepper>
+          <div class="svg-scroll">
+          <svg viewBox="0 0 880 420" role="img" aria-label="Photo pipeline: phone gets a presigned URL from the media API, uploads to blob storage, an event goes to a queue, a worker scans and resizes, copies go to the media bucket, the post becomes ready, the CDN serves it, and after 30 days the original moves to a cold tier">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <rect class="box client" x="20" y="40" width="150" height="60"/>
+            <text class="label" x="95" y="61">Phone</text>
+            <text class="label small" x="95" y="82">the app</text>
+            <rect class="box svc" x="195" y="40" width="150" height="60"/>
+            <text class="label" x="270" y="61">Media API</text>
+            <text class="label small" x="270" y="82">media row</text>
+            <rect class="box db" x="370" y="40" width="150" height="60"/>
+            <text class="label" x="445" y="61">uploads/ bucket</text>
+            <text class="label small" x="445" y="82">blob storage</text>
+            <rect class="box queue" x="545" y="40" width="150" height="60"/>
+            <text class="label" x="620" y="61">Queue</text>
+            <text class="label small" x="620" y="82">ObjectCreated</text>
+            <rect class="box k8s" x="720" y="40" width="150" height="60"/>
+            <text class="label" x="795" y="61">Worker</text>
+            <text class="label small" x="795" y="82">picks up the job</text>
+            <rect class="box k8s" x="720" y="180" width="150" height="60"/>
+            <text class="label" x="795" y="201">Scan</text>
+            <text class="label small" x="795" y="222">malware, NSFW, EXIF</text>
+            <rect class="box k8s" x="545" y="180" width="150" height="60"/>
+            <text class="label" x="620" y="201">Resize</text>
+            <text class="label small" x="620" y="222">150 / 640 / 1080 px</text>
+            <rect class="box db" x="370" y="180" width="150" height="60"/>
+            <text class="label" x="445" y="201">media/ bucket</text>
+            <text class="label small" x="445" y="222">content-hash keys</text>
+            <rect class="box svc" x="195" y="180" width="150" height="60"/>
+            <text class="label" x="270" y="201">Post service</text>
+            <text class="label small" x="270" y="222">status = ready</text>
+            <rect class="box kafka" x="20" y="180" width="150" height="60"/>
+            <text class="label" x="95" y="201">Kafka</text>
+            <text class="label small" x="95" y="222">PostCreated</text>
+            <rect class="box client" x="20" y="320" width="150" height="60"/>
+            <text class="label" x="95" y="341">Viewer</text>
+            <text class="label small" x="95" y="362">sees the post</text>
+            <rect class="box cache" x="370" y="320" width="150" height="60"/>
+            <text class="label" x="445" y="341">CDN edge</text>
+            <text class="label small" x="445" y="362">serves 640 px</text>
+            <rect class="box plain" x="545" y="320" width="150" height="60"/>
+            <text class="label" x="620" y="341">Cold tier</text>
+            <text class="label small" x="620" y="362">old originals</text>
+            <rect class="box fail" x="720" y="320" width="150" height="60"/>
+            <text class="label" x="795" y="341">Rejected</text>
+            <text class="label small" x="795" y="362">delete the file</text>
+            <g data-step-only="1">
+              <path class="arrow both" d="M172 70 L193 70"/>
+              <rect class="box ring hot" x="191" y="36" width="158" height="68"/>
+              <rect class="box hot" x="195" y="112" width="150" height="30"/>
+              <text class="label small" x="270" y="127">status = pending</text>
+              <text class="label small" x="182" y="160">returns a presigned URL</text>
+              <circle class="packet" r="6"><animateMotion dur="1.6s" repeatCount="indefinite" path="M170 70 L195 70"/></circle>
+            </g>
+            <g data-step-only="2">
+              <path class="arrow accent" d="M95 38 C95 4 445 4 445 36"/>
+              <text class="label small" x="270" y="27">PUT bytes with the presigned URL</text>
+              <rect class="box ring hot" x="366" y="36" width="158" height="68"/>
+              <circle class="packet" r="6"><animateMotion dur="1.6s" repeatCount="indefinite" path="M95 38 C95 4 445 4 445 36"/></circle>
+            </g>
+            <g data-step-only="3">
+              <path class="arrow" d="M522 70 L543 70"/>
+              <rect class="box ring hot" x="541" y="36" width="158" height="68"/>
+              <circle class="packet alt" r="6"><animateMotion dur="1.6s" repeatCount="indefinite" path="M520 70 L545 70"/></circle>
+            </g>
+            <g data-step-only="4">
+              <path class="arrow" d="M697 70 L718 70"/>
+              <rect class="box ring hot" x="716" y="36" width="158" height="68"/>
+            </g>
+            <g data-step-only="5">
+              <path class="arrow" d="M795 102 L795 178"/>
+              <rect class="box ring hot" x="716" y="176" width="158" height="68"/>
+              <path class="arrow dashed bad" d="M795 242 L795 318"/>
+              <text class="label small bad" x="850" y="282">bad file</text>
+            </g>
+            <g data-step-only="6">
+              <path class="arrow" d="M718 210 L697 210"/>
+              <rect class="box ring hot" x="541" y="176" width="158" height="68"/>
+              <text class="label small" x="620" y="262">+ WebP copies</text>
+            </g>
+            <g data-step-only="7">
+              <path class="arrow" d="M543 210 L522 210"/>
+              <rect class="box ring hot" x="366" y="176" width="158" height="68"/>
+            </g>
+            <g data-step-only="8">
+              <path class="arrow ok" d="M368 210 L347 210"/>
+              <path class="arrow kafka" d="M193 210 L172 210"/>
+              <rect class="box ring hot" x="191" y="176" width="158" height="68"/>
+              <rect class="box ring hot" x="16" y="176" width="158" height="68"/>
+              <text class="label small ok" x="270" y="262">post becomes visible</text>
+            </g>
+            <g data-step-only="9">
+              <path class="arrow" d="M445 242 L445 318"/>
+              <path class="arrow ok" d="M368 350 L172 350"/>
+              <rect class="box ring hot" x="366" y="316" width="158" height="68"/>
+              <text class="label small" x="270" y="338">640 px copy</text>
+              <circle class="packet ok" r="6"><animateMotion dur="1.6s" repeatCount="indefinite" path="M370 350 L170 350"/></circle>
+            </g>
+            <g data-step-only="10">
+              <path class="arrow dashed" d="M522 92 L532 92 L532 350 L543 350"/>
+              <rect class="box ring hot" x="541" y="316" width="158" height="68"/>
+              <rect class="box queue hot" x="610" y="392" width="84" height="26"/>
+              <text class="label small" x="652" y="405">day 31</text>
+            </g>
+          </svg>
+          </div>
+          <ol class="stepper-captions">
+            <li><b>Ask for a slot.</b> The app asks the media API; it saves a media row with status = pending and returns a presigned URL.</li>
+            <li><b>Upload directly.</b> The phone sends the bytes straight to the uploads/ bucket; our servers never carry them.</li>
+            <li><b>Announce.</b> Blob storage puts an ObjectCreated event on a queue.</li>
+            <li><b>Pick up.</b> A worker takes the job from the queue.</li>
+            <li><b>Scan.</b> The worker decodes the image, checks for malware and NSFW content, and strips EXIF; a bad file is deleted and marked rejected.</li>
+            <li><b>Resize.</b> It makes 150, 640 and 1080 px copies, plus WebP versions.</li>
+            <li><b>Store.</b> The copies go to the media/ bucket under names that contain a hash of their content.</li>
+            <li><b>Ready.</b> The media row becomes ready, the post becomes visible, and PostCreated goes to Kafka for fan-out.</li>
+            <li><b>Serve.</b> A viewer's app loads the 640 px copy from the nearest CDN edge.</li>
+            <li><b>Day 31.</b> A lifecycle rule moves the original to a cheaper cold tier.</li>
+          </ol>
+        </div>
+        <ol class="steps">
+          <li><strong>Ask for an upload slot</strong> The app calls <code>POST /v1/media/upload-url</code> with the file type and size. The server checks them, saves a media row with <code>status = pending</code>, and returns a <b>presigned URL</b> (a link that allows one upload to one random key, such as <code>uploads/42/9f1c...</code>, for a few minutes).</li>
+          <li><strong>Upload straight to blob storage</strong> The phone sends the bytes directly to object storage (like Amazon S3). Our servers never carry them. Big files (videos) use <b>multipart upload</b> (the file goes in parts, at least 5 MiB each on S3, sent in parallel and retried one by one), so a dropped connection resumes instead of starting again.</li>
+          <li><strong>Storage announces the file</strong> Object storage sends an <code>ObjectCreated</code> event to a queue. A worker picks it up.</li>
+          <li><strong>Scan</strong> The worker decodes the image (this is the real check that it is an image, because the declared type is only a claim), scans for malware, and runs a moderation model for <b>NSFW</b> content (not safe for work: nudity, violence). It strips <b>EXIF</b> data (hidden photo details such as the GPS location where it was taken), to protect privacy. Rejected files are deleted and marked <code>rejected</code>.</li>
+          <li><strong>Resize into variants</strong> It makes 3-4 sizes, for example 150 px (grid thumbnail), 640 px (feed on a phone) and 1080 px (full screen), often in a modern format such as WebP or AVIF. Each file name contains a hash of its content, so a changed photo gets a new URL.</li>
+          <li><strong>Mark ready, then fan out</strong> The media row becomes <code>ready</code>. Only now does the post appear in feeds: either <code>PostCreated</code> is sent once media is ready, or hydration hides posts whose media is still pending.</li>
+          <li><strong>Serve through the CDN</strong> The feed response holds CDN links. The CDN caches each file with a long TTL; because the URL contains a content hash, it never needs to be cleared.</li>
+          <li><strong>Move old originals to a cold tier</strong> A <b>lifecycle rule</b> (a storage setting that moves or deletes files by age) moves originals to a cheaper, slower storage class after 30 days. The variants stay in the normal tier, because the CDN fetches them when its copy expires.</li>
+        </ol>
+        <div class="callout tip"><p><b>Worked example: storage for a photo-first app.</b> Assume a photo-only app with <b>100 million photos a day</b> (more than our 15 million, because here every post is a photo), 2 MB per original from the phone, and variants of about 10 KB + 80 KB + 250 KB = 340 KB per photo (assumptions).</p>
+          <ul>
+            <li><b>Originals</b>: 100,000,000 x 2 MB = 200,000,000 MB = <b>200 TB a day</b>, before variants.</li>
+            <li><b>Variants</b>: 100,000,000 x 340 KB = 34,000,000,000 KB = <b>34 TB a day</b>.</li>
+            <li><b>Per year</b>: (200 + 34) TB x 365 = 85,410 TB = about <b>85 PB a year</b>. <i>Why it matters:</i> this only fits in object storage, and the originals are 85% of it.</li>
+            <li><b>Upload bandwidth</b>: 200 TB / 86,400 seconds = 200,000,000 MB / 86,400 = about 2,300 MB per second = about <b>2.3 GB per second</b> on average (x 8 = about 18.5 gigabits per second). Peak 3x: about 7 GB per second. <i>Why it matters:</i> sending this through our API servers would need a large fleet just to forward bytes, so uploads go straight to storage.</li>
+          </ul>
+        </div>
+        <div class="callout tip"><p><b>Worked example: what the cold tier saves.</b> Public list prices for Amazon S3 in us-east-1 at the time of writing (check the <a href="https://aws.amazon.com/s3/pricing/" target="_blank" rel="noopener">S3 pricing page</a>): S3 Standard about $0.023 per GB per month, S3 Glacier Instant Retrieval about $0.004 per GB per month.</p>
+          <ul>
+            <li>One year of originals: 200 TB x 365 = 73,000 TB. Only the newest 30 days (200 TB x 30 = 6,000 TB) stay in Standard; the other 67,000 TB = 67,000,000 GB go cold.</li>
+            <li>In Standard: 67,000,000 GB x $0.023 = about <b>$1.54 million a month</b>.</li>
+            <li>In the cold tier: 67,000,000 GB x $0.004 = about <b>$268,000 a month</b>.</li>
+            <li>Saving: about <b>$1.27 million a month</b>, for a slower first read of an old original, which almost nobody asks for. (Cold classes also have a minimum storage time, 90 days for Glacier Instant Retrieval, and a fee per GB read back.)</li>
+          </ul>
+        </div>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>A family keeps this year's photo album on the living-room shelf, where anyone can flip through it. Older albums go to boxes in the attic. Getting one down takes a ladder and ten minutes, but it happens twice a year, and the living room stays free.</p>
+        </div>
+        <p>Likes on a photo are the other hot spot: a viral photo can get tens of thousands of likes a minute. That is a counter problem, covered on <a href="{{BASE}}hld/d39">Distributed Counter</a> (sharded counters, batching in a stream consumer, approximate display such as "1.2M").</p>
+      

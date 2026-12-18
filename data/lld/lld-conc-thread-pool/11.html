@@ -1,0 +1,1025 @@
+
+  <h2>Code: a ThreadPoolExecutor look-alike in Java, Go and C++</h2>
+  <p>Each tab is a complete file from <code>lld-code/lld-conc-thread-pool/</code> (<code>java/</code>, <code>go/</code>, <code>cpp/</code>). The pool has core and max sizes, keep-alive, four rejection policies, futures, <code>shutdown</code>, <code>shutdownNow</code> and <code>awaitTermination</code>. The program runs five scenarios and prints the same lines in all three languages. Scenario 3b is a regression test (a test that a fixed bug stays fixed) for a shutdown bug a reviewer found in an earlier Java version; see the callout below.</p>
+  <p class="small"><b>How these were run.</b> Java 21 (<code>javac</code> + <code>java</code>) and Go 1.27 (<code>go run main.go</code>) on Windows. C++ needs a compiler with thread support: we built it with <code>g++ -std=c++14 -O2 -Wall -Wextra -pthread</code> (g++ 13.3) in WSL Ubuntu (WSL = Windows Subsystem for Linux). Any Linux or macOS compiler works. The old MinGW.org g++ 6.3 found on some Windows machines has no <code>std::thread</code> or <code>std::mutex</code>, so it fails with "<code>'mutex' in namespace 'std' does not name a type</code>".</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.*;
+
+/**
+ * A small look-alike of Java's ThreadPoolExecutor. It decides like the real one:
+ * core threads first, then the queue, then extra threads up to max, then the rejection policy.
+ * Java 21. Run:  javac -d out MiniThreadPool.java &amp;&amp; java -cp out MiniThreadPool
+ */
+public class MiniThreadPool implements Executor {
+
+    // ---- Strategy: what to do when the pool is saturated -------------------
+    public interface RejectionPolicy { void reject(Runnable task, MiniThreadPool pool); }
+
+    public static final RejectionPolicy ABORT = (t, p) -&gt; {
+        throw new RejectedExecutionException("pool saturated: " + t);
+    };
+    public static final RejectionPolicy CALLER_RUNS = (t, p) -&gt; {
+        if (!p.isShutdown()) t.run();          // the submitting thread does the work = backpressure
+    };
+    public static final RejectionPolicy DISCARD = (t, p) -&gt; { /* silently drop */ };
+    public static final RejectionPolicy DISCARD_OLDEST = (t, p) -&gt; {
+        if (!p.isShutdown()) { p.queue.poll(); p.execute(t); }
+    };
+
+    // ---- state ---------------------------------------------------------------
+    private static final int RUNNING = 0, SHUTDOWN = 1, STOP = 2, TERMINATED = 3;
+    private volatile int state = RUNNING;
+
+    private final int core, max;
+    private final long keepAliveNanos;
+    private final BlockingQueue&lt;Runnable&gt; queue;
+    private final RejectionPolicy policy;
+    private final String name;
+    private final AtomicInteger threadSeq = new AtomicInteger();
+
+    private final ReentrantLock mainLock = new ReentrantLock();   // guards workers + state changes
+    private final Condition terminated = mainLock.newCondition();
+    private final Set&lt;Worker&gt; workers = new HashSet&lt;&gt;();
+    private int largest;
+
+    public MiniThreadPool(String name, int core, int max, long keepAlive, TimeUnit unit,
+                          BlockingQueue&lt;Runnable&gt; queue, RejectionPolicy policy) {
+        if (core &lt; 0 || max &lt;= 0 || max &lt; core) throw new IllegalArgumentException("bad sizes");
+        this.name = name; this.core = core; this.max = max;
+        this.keepAliveNanos = unit.toNanos(keepAlive);
+        this.queue = Objects.requireNonNull(queue);
+        this.policy = Objects.requireNonNull(policy);
+    }
+
+    // ---- the submit algorithm (same order as ThreadPoolExecutor.execute) -----
+    @Override public void execute(Runnable task) {
+        Objects.requireNonNull(task);
+        if (state != RUNNING) { policy.reject(task, this); return; }
+        if (addWorker(task, true)) return;                  // 1. fewer than core threads: new thread
+        if (queue.offer(task)) {                             // 2. else try to queue it
+            if (state != RUNNING &amp;&amp; queue.remove(task)) policy.reject(task, this);
+            else if (workerCount() == 0) addWorker(null, false);   // core may be 0
+            return;
+        }
+        if (addWorker(task, false)) return;                 // 3. queue full: extra thread up to max
+        policy.reject(task, this);                           // 4. saturated
+    }
+
+    public &lt;T&gt; Future&lt;T&gt; submit(Callable&lt;T&gt; c) {
+        FutureTask&lt;T&gt; f = new FutureTask&lt;&gt;(c);   // the future captures the result OR the exception
+        execute(f);
+        return f;
+    }
+
+    private boolean addWorker(Runnable first, boolean asCore) {
+        Worker w;
+        mainLock.lock();
+        try {
+            if (state != RUNNING &amp;&amp; !(state == SHUTDOWN &amp;&amp; first == null &amp;&amp; !queue.isEmpty())) return false;
+            if (workers.size() &gt;= (asCore ? core : max)) return false;   // check + add under one lock
+            w = new Worker(first);
+            workers.add(w);
+            largest = Math.max(largest, workers.size());
+        } finally { mainLock.unlock(); }
+        w.thread.start();
+        return true;
+    }
+
+    // ---- a worker: one thread that keeps pulling tasks -----------------------
+    private final class Worker implements Runnable {
+        final Thread thread;
+        final ReentrantLock runLock = new ReentrantLock();   // held while a task runs
+        Runnable first;
+        Worker(Runnable first) {
+            this.first = first;
+            this.thread = new Thread(this, name + "-" + threadSeq.incrementAndGet());
+        }
+        @Override public void run() {
+            Runnable task = first; first = null;
+            try {
+                while (task != null || (task = getTask(this)) != null) {
+                    runLock.lock();
+                    try {
+                        if (state &gt;= STOP) thread.interrupt();
+                        else Thread.interrupted();          // clear a stray idle-interrupt
+                        try { task.run(); }
+                        catch (Throwable t) {              // real TPE: thread dies, a new one replaces it
+                            System.out.println("  [" + thread.getName() + "] task threw " + t);
+                        }
+                    } finally { runLock.unlock(); task = null; }
+                }
+            } finally { workerExit(this); }
+        }
+    }
+
+    /** Blocks for the next task; returns null when this worker should exit. */
+    private Runnable getTask(Worker self) {
+        while (true) {
+            int s = state;
+            if (s &gt;= STOP || (s == SHUTDOWN &amp;&amp; queue.isEmpty())) return null;
+            boolean timed = workerCount() &gt; core;          // extra threads may time out
+            try {
+                Runnable r = timed ? queue.poll(keepAliveNanos, TimeUnit.NANOSECONDS) : queue.take();
+                if (r != null) return r;
+                if (tryRetire(self)) return null;                // idle for keepAlive: shrink back to core
+            } catch (InterruptedException e) {
+                // woken by shutdown(): loop and re-check state
+            }
+        }
+    }
+
+    private boolean tryRetire(Worker self) {
+        mainLock.lock();   // check and remove together, so two idle threads cannot both retire below core
+        try {
+            if (workers.size() &lt;= core) return false;
+            workers.remove(self);
+            return true;
+        } finally { mainLock.unlock(); }
+    }
+
+    private void workerExit(Worker w) {
+        mainLock.lock();
+        try {
+            workers.remove(w);
+            if (state == SHUTDOWN &amp;&amp; !queue.isEmpty() &amp;&amp; workers.isEmpty()) {
+                // keep draining: start one more worker outside the lock
+            } else if (state &gt;= SHUTDOWN &amp;&amp; workers.isEmpty()) {
+                state = TERMINATED;
+                terminated.signalAll();
+                return;
+            } else {
+                // Pass the shutdown on. A worker that was busy when shutdown() ran was never
+                // interrupted; if it then lost the race for the last queued task it sleeps in
+                // take() forever. Each exiting worker wakes one idle worker, so the chain
+                // reaches everybody (the real TPE does this in tryTerminate()).
+                if (state &gt;= SHUTDOWN) interruptIdleWorkers(true);
+                return;
+            }
+        } finally { mainLock.unlock(); }
+        addWorker(null, false);
+    }
+
+    /** Caller holds mainLock. A worker whose runLock is free is idle (blocked in getTask). */
+    private void interruptIdleWorkers(boolean onlyOne) {
+        for (Worker w : workers) {
+            if (w.runLock.tryLock()) {
+                try { w.thread.interrupt(); } finally { w.runLock.unlock(); }
+            }
+            if (onlyOne) return;
+        }
+    }
+
+    private int workerCount() {
+        mainLock.lock();
+        try { return workers.size(); } finally { mainLock.unlock(); }
+    }
+
+    // ---- lifecycle -----------------------------------------------------------
+    /** Stop accepting, finish queued work, wake idle workers so they can exit. */
+    public void shutdown() {
+        mainLock.lock();
+        try {
+            if (state == RUNNING) state = SHUTDOWN;
+            interruptIdleWorkers(false);                     // idle = not running a task
+            if (workers.isEmpty()) { state = TERMINATED; terminated.signalAll(); }
+        } finally { mainLock.unlock(); }
+    }
+
+    /** Stop now: interrupt everybody and hand back the tasks that never ran. */
+    public List&lt;Runnable&gt; shutdownNow() {
+        List&lt;Runnable&gt; left = new ArrayList&lt;&gt;();
+        mainLock.lock();
+        try {
+            if (state &lt; STOP) state = STOP;
+            for (Worker w : workers) w.thread.interrupt();
+            queue.drainTo(left);
+            if (workers.isEmpty()) { state = TERMINATED; terminated.signalAll(); }
+        } finally { mainLock.unlock(); }
+        return left;
+    }
+
+    public boolean awaitTermination(long t, TimeUnit unit) throws InterruptedException {
+        long nanos = unit.toNanos(t);
+        mainLock.lock();
+        try {
+            while (state != TERMINATED) {
+                if (nanos &lt;= 0) return false;
+                nanos = terminated.awaitNanos(nanos);
+            }
+            return true;
+        } finally { mainLock.unlock(); }
+    }
+
+    public boolean isShutdown() { return state != RUNNING; }
+    public boolean isTerminated() { return state == TERMINATED; }
+    public int poolSize() { return workerCount(); }
+    public int largestPoolSize() { mainLock.lock(); try { return largest; } finally { mainLock.unlock(); } }
+
+    // ======================================================================
+    static void sleep(long ms) {
+        try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.println("1) core=2 max=4 queue=2, AbortPolicy, 8 slow tasks");
+        MiniThreadPool p = new MiniThreadPool("mini", 2, 4, 200, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue&lt;&gt;(2), ABORT);
+        AtomicInteger ran = new AtomicInteger();
+        for (int i = 1; i &lt;= 8; i++) {
+            try {
+                p.execute(() -&gt; { sleep(300); ran.incrementAndGet(); });
+                System.out.println("  submit " + i + " accepted, poolSize=" + p.poolSize());
+            } catch (RejectedExecutionException e) {
+                System.out.println("  submit " + i + " REJECTED");
+            }
+        }
+        sleep(900);                         // tasks 3 and 4 run after 1 and 2; idle extras time out
+        System.out.println("  tasks that ran: " + ran.get());
+        System.out.println("  largest=" + p.largestPoolSize() + ", after keep-alive poolSize=" + p.poolSize());
+
+        System.out.println("2) results through a Future");
+        Future&lt;Integer&gt; ok = p.submit(() -&gt; 6 * 7);
+        Future&lt;Integer&gt; bad = p.submit(() -&gt; { throw new IllegalStateException("boom"); });
+        System.out.println("  ok.get() = " + ok.get());
+        try {
+            bad.get();
+        } catch (ExecutionException e) {   // the task's own exception is inside
+            System.out.println("  bad.get() failed: " + e.getCause().getMessage());
+        }
+
+        System.out.println("3) graceful shutdown");
+        p.shutdown();                                            // 1. stop taking new tasks
+        if (!p.awaitTermination(2, TimeUnit.SECONDS)) {          // 2. let queued tasks finish
+            List&lt;Runnable&gt; never = p.shutdownNow();              // 3. stop the rest
+            System.out.println("  dropped " + never.size() + " tasks");
+        }
+        System.out.println("  terminated in time: " + p.isTerminated());
+        try {
+            p.execute(() -&gt; { });
+        } catch (RejectedExecutionException e) {
+            System.out.println("  after shutdown: rejected");
+        }
+
+        System.out.println("3b) shutdown while both workers are busy and 1 task is queued");
+        int done3 = 0, rounds = 300;
+        for (int r = 0; r &lt; rounds; r++) {
+            MiniThreadPool t = new MiniThreadPool("t", 2, 2, 0, TimeUnit.SECONDS, new ArrayBlockingQueue&lt;&gt;(10), ABORT);
+            CountDownLatch started = new CountDownLatch(2), release = new CountDownLatch(1);
+            for (int i = 0; i &lt; 2; i++) {
+                t.execute(() -&gt; {
+                    started.countDown();
+                    try { release.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                });
+            }
+            t.execute(() -&gt; { });           // the one queued task
+            started.await();                // both workers are busy now
+            t.shutdown();
+            release.countDown();            // both finish together and race for the queued task
+            if (t.awaitTermination(1, TimeUnit.SECONDS)) done3++;
+            else t.shutdownNow();
+        }
+        System.out.println("  terminated within 1 s: " + done3 + "/" + rounds);
+
+        System.out.println("4) CallerRunsPolicy = backpressure");
+        MiniThreadPool cr = new MiniThreadPool("cr", 1, 1, 0, TimeUnit.SECONDS,
+                new ArrayBlockingQueue&lt;&gt;(1), CALLER_RUNS);
+        AtomicInteger crRan = new AtomicInteger();
+        long t0 = System.nanoTime();
+        for (int i = 1; i &lt;= 3; i++) {      // task 1 runs, task 2 waits, task 3 has no room
+            cr.execute(() -&gt; { sleep(100); crRan.incrementAndGet(); });
+        }
+        long submitMs = (System.nanoTime() - t0) / 1_000_000;
+        cr.shutdown();
+        cr.awaitTermination(2, TimeUnit.SECONDS);
+        System.out.println("  all 3 tasks ran: " + (crRan.get() == 3));
+        System.out.println("  submitting took at least 100 ms (the caller ran task 3 itself): " + (submitMs &gt;= 100));
+
+        System.out.println("5) shutdownNow hands back the tasks that never started");
+        MiniThreadPool sn = new MiniThreadPool("sn", 1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue&lt;&gt;(10), ABORT);
+        AtomicBoolean stoppedEarly = new AtomicBoolean();
+        sn.execute(() -&gt; {
+            try {
+                Thread.sleep(5000);                         // a long task
+            } catch (InterruptedException e) {
+                stoppedEarly.set(true);                     // Java stops it with an interrupt
+            }
+        });
+        for (int i = 0; i &lt; 4; i++) sn.execute(() -&gt; { });
+        sleep(50);
+        System.out.println("  never ran: " + sn.shutdownNow().size());
+        System.out.println("  terminated: " + sn.awaitTermination(2, TimeUnit.SECONDS));
+        System.out.println("  long task was stopped early: " + stoppedEarly.get());
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// A small look-alike of Java's ThreadPoolExecutor in Go. It decides like the real one:
+// core workers first, then the queue, then extra workers up to max, then the rejection policy.
+// Go has no thread pool class: goroutines are cheap, and a pool is just goroutines reading a channel.
+// Run:  go run main.go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type Task func()
+
+// Strategy: what to do when the pool is full. A policy is just a function.
+type RejectionPolicy func(task Task, p *MiniPool) error
+
+var ErrRejected = errors.New("rejected")
+
+var Abort RejectionPolicy = func(task Task, p *MiniPool) error {
+	return ErrRejected // the caller gets an error
+}
+
+var CallerRuns RejectionPolicy = func(task Task, p *MiniPool) error {
+	if p.IsShutdown() {
+		return ErrRejected
+	}
+	task() // the submitting goroutine does the work = backpressure
+	return nil
+}
+
+var Discard RejectionPolicy = func(task Task, p *MiniPool) error {
+	return nil // silently drop it
+}
+
+var DiscardOldest RejectionPolicy = func(task Task, p *MiniPool) error {
+	if p.IsShutdown() {
+		return ErrRejected
+	}
+	select {
+	case &lt;-p.queue: // throw away the oldest waiting task
+	default:
+	}
+	return p.Execute(task)
+}
+
+
+const (
+	Running = iota
+	Shutdown
+	Stop
+)
+
+type MiniPool struct {
+	core, max int
+	keepAlive time.Duration
+	queue     chan Task // bounded: its capacity is the queue size
+	policy    RejectionPolicy
+
+	mu       sync.Mutex // guards everything below
+	state    int
+	workers  int
+	largest  int
+	closed   bool          // queue channel closed?
+	stopping chan struct{} // closed by ShutdownNow; long tasks can watch it
+	all      sync.WaitGroup
+}
+
+func NewMiniPool(core, max int, keepAlive time.Duration, queueSize int, policy RejectionPolicy) *MiniPool {
+	return &amp;MiniPool{core: core, max: max, keepAlive: keepAlive,
+		queue: make(chan Task, queueSize), policy: policy, stopping: make(chan struct{})}
+}
+
+// Execute decides in the same order as Java's ThreadPoolExecutor.execute.
+func (p *MiniPool) Execute(task Task) error {
+	p.mu.Lock()
+	if p.state != Running {
+		p.mu.Unlock()
+		return p.policy(task, p)
+	}
+	if p.workers &lt; p.core { // 1. fewer than core workers: start a new one
+		p.startWorker(task)
+		p.mu.Unlock()
+		return nil
+	}
+	select {
+	case p.queue &lt;- task: // 2. else put it in the queue, if there is room
+		if p.workers == 0 {
+			p.startWorker(nil)
+		}
+		p.mu.Unlock()
+		return nil
+	default:
+	}
+	if p.workers &lt; p.max { // 3. queue full: start an extra worker, up to max
+		p.startWorker(task)
+		p.mu.Unlock()
+		return nil
+	}
+	p.mu.Unlock()
+	return p.policy(task, p) // 4. full: ask the policy (outside the lock)
+}
+
+// Submit runs fn on the pool and returns a Future for its result or error.
+func Submit[T any](p *MiniPool, fn func() (T, error)) *Future[T] {
+	f := &amp;Future[T]{done: make(chan struct{})}
+	err := p.Execute(func() {
+		defer close(f.done)
+		defer func() { // a panic becomes the future's error
+			if r := recover(); r != nil {
+				f.err = fmt.Errorf("%v", r)
+			}
+		}()
+		f.val, f.err = fn()
+	})
+	if err != nil {
+		f.err = err
+		close(f.done)
+	}
+	return f
+}
+
+type Future[T any] struct {
+	done chan struct{}
+	val  T
+	err  error
+}
+
+func (f *Future[T]) Get() (T, error) {
+	&lt;-f.done // wait until the task has finished
+	return f.val, f.err
+}
+
+
+// startWorker must be called with p.mu held.
+func (p *MiniPool) startWorker(first Task) {
+	p.workers++
+	if p.workers &gt; p.largest {
+		p.largest = p.workers
+	}
+	p.all.Add(1)
+	go p.work(first)
+}
+
+func (p *MiniPool) work(first Task) {
+	defer p.all.Done()
+	if first != nil {
+		p.run(first)
+	}
+	for {
+		task, ok := p.next()
+		if !ok {
+			return // next() has already counted this worker out
+		}
+		p.run(task)
+	}
+}
+
+func (p *MiniPool) run(task Task) {
+	defer func() { // one bad task must not kill the worker
+		if r := recover(); r != nil {
+			fmt.Println("  task failed:", r)
+		}
+	}()
+	task()
+}
+
+// next waits for a task. ok == false means this worker should leave.
+func (p *MiniPool) next() (Task, bool) {
+	for {
+		p.mu.Lock()
+		extra := p.workers &gt; p.core // only extra workers may time out
+		p.mu.Unlock()
+		if !extra {
+			task, ok := &lt;-p.queue // ok == false: queue closed and empty
+			if !ok {
+				p.leave()
+			}
+			return task, ok
+		}
+		select {
+		case task, ok := &lt;-p.queue:
+			if !ok {
+				p.leave()
+			}
+			return task, ok
+		case &lt;-time.After(p.keepAlive): // idle for keepAlive: shrink back to core
+			p.mu.Lock()
+			if p.workers &gt; p.core {
+				p.workers--
+				p.mu.Unlock()
+				return nil, false
+			}
+			p.mu.Unlock()
+		}
+	}
+}
+
+func (p *MiniPool) leave() {
+	p.mu.Lock()
+	p.workers--
+	p.mu.Unlock()
+}
+
+
+// Shutdown: take no new tasks, finish the queued ones.
+func (p *MiniPool) Shutdown() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.state == Running {
+		p.state = Shutdown
+	}
+	if !p.closed {
+		p.closed = true
+		close(p.queue) // workers drain it, then their receive says "closed"
+	}
+}
+
+// ShutdownNow: stop at once and hand back the tasks that never started.
+func (p *MiniPool) ShutdownNow() []Task {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var left []Task
+	if p.state &lt; Stop {
+		p.state = Stop
+		close(p.stopping) // Go cannot interrupt a goroutine: tasks must watch this channel
+	}
+	for drained := false; !drained; {
+		select {
+		case t, ok := &lt;-p.queue:
+			if ok {
+				left = append(left, t)
+			} else {
+				drained = true
+			}
+		default:
+			drained = true
+		}
+	}
+	if !p.closed {
+		p.closed = true
+		close(p.queue)
+	}
+	return left
+}
+
+// AwaitTermination waits until every worker has left, or the timeout ends.
+func (p *MiniPool) AwaitTermination(timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		p.all.Wait()
+		close(done)
+	}()
+	select {
+	case &lt;-done:
+		return true
+	case &lt;-time.After(timeout):
+		return false
+	}
+}
+
+
+func (p *MiniPool) IsShutdown() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.state != Running
+}
+
+func (p *MiniPool) Stopping() &lt;-chan struct{} { return p.stopping }
+
+func (p *MiniPool) PoolSize() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.workers
+}
+
+func (p *MiniPool) LargestPoolSize() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.largest
+}
+
+func main() {
+	fmt.Println("1) core=2 max=4 queue=2, AbortPolicy, 8 slow tasks")
+	p := NewMiniPool(2, 4, 200*time.Millisecond, 2, Abort)
+	var ran atomic.Int64
+	for i := 1; i &lt;= 8; i++ {
+		err := p.Execute(func() { time.Sleep(300 * time.Millisecond); ran.Add(1) })
+		if err != nil {
+			fmt.Printf("  submit %d REJECTED\n", i)
+		} else {
+			fmt.Printf("  submit %d accepted, poolSize=%d\n", i, p.PoolSize())
+		}
+	}
+	time.Sleep(900 * time.Millisecond) // tasks 3 and 4 run after 1 and 2; idle extras time out
+	fmt.Printf("  tasks that ran: %d\n", ran.Load())
+	fmt.Printf("  largest=%d, after keep-alive poolSize=%d\n", p.LargestPoolSize(), p.PoolSize())
+
+	fmt.Println("2) results through a Future")
+	ok := Submit(p, func() (int, error) { return 6 * 7, nil })
+	bad := Submit(p, func() (int, error) { return 0, errors.New("boom") })
+	v, _ := ok.Get()
+	fmt.Printf("  ok.get() = %d\n", v)
+	if _, err := bad.Get(); err != nil { // Go returns the error instead of throwing it
+		fmt.Printf("  bad.get() failed: %v\n", err)
+	}
+
+	fmt.Println("3) graceful shutdown")
+	p.Shutdown()                                      // 1. stop taking new tasks
+	terminated := p.AwaitTermination(2 * time.Second) // 2. let queued tasks finish
+	if !terminated {
+		never := p.ShutdownNow() // 3. stop the rest
+		fmt.Printf("  dropped %d tasks\n", len(never))
+	}
+	fmt.Printf("  terminated in time: %v\n", terminated)
+	if err := p.Execute(func() {}); err != nil {
+		fmt.Println("  after shutdown: rejected")
+	}
+
+	fmt.Println("3b) shutdown while both workers are busy and 1 task is queued")
+	done3, rounds := 0, 300
+	for r := 0; r &lt; rounds; r++ {
+		t := NewMiniPool(2, 2, 0, 10, Abort)
+		var started sync.WaitGroup
+		started.Add(2)
+		release := make(chan struct{})
+		for i := 0; i &lt; 2; i++ {
+			t.Execute(func() { started.Done(); &lt;-release })
+		}
+		t.Execute(func() {}) // the one queued task
+		started.Wait()       // both workers are busy now
+		t.Shutdown()
+		close(release) // both finish together and race for the queued task
+		if t.AwaitTermination(time.Second) {
+			done3++
+		} else {
+			t.ShutdownNow()
+		}
+	}
+	fmt.Printf("  terminated within 1 s: %d/%d\n", done3, rounds)
+
+	fmt.Println("4) CallerRunsPolicy = backpressure")
+	cr := NewMiniPool(1, 1, 0, 1, CallerRuns)
+	var crRan atomic.Int64
+	t0 := time.Now()
+	for i := 1; i &lt;= 3; i++ { // task 1 runs, task 2 waits, task 3 has no room
+		cr.Execute(func() { time.Sleep(100 * time.Millisecond); crRan.Add(1) })
+	}
+	submitTime := time.Since(t0)
+	cr.Shutdown()
+	cr.AwaitTermination(2 * time.Second)
+	fmt.Printf("  all 3 tasks ran: %v\n", crRan.Load() == 3)
+	fmt.Printf("  submitting took at least 100 ms (the caller ran task 3 itself): %v\n",
+		submitTime &gt;= 100*time.Millisecond)
+
+	fmt.Println("5) shutdownNow hands back the tasks that never started")
+	sn := NewMiniPool(1, 1, 0, 10, Abort)
+	var stoppedEarly atomic.Bool
+	sn.Execute(func() { // a long task
+		select {
+		case &lt;-time.After(5 * time.Second):
+		case &lt;-sn.Stopping(): // Go has no interrupts: the task checks a channel
+			stoppedEarly.Store(true)
+		}
+	})
+	for i := 0; i &lt; 4; i++ {
+		sn.Execute(func() {})
+	}
+	time.Sleep(50 * time.Millisecond)
+	fmt.Printf("  never ran: %d\n", len(sn.ShutdownNow()))
+	fmt.Printf("  terminated: %v\n", sn.AwaitTermination(2*time.Second))
+	fmt.Printf("  long task was stopped early: %v\n", stoppedEarly.Load())
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// A small look-alike of Java's ThreadPoolExecutor in C++14. It decides like the real one:
+// core threads first, then the queue, then extra threads up to max, then the rejection policy.
+// Build and run:  g++ -std=c++14 -O2 -Wall -Wextra -pthread mini_pool.cpp -o mini_pool &amp;&amp; ./mini_pool
+#include &lt;atomic&gt;
+#include &lt;chrono&gt;
+#include &lt;condition_variable&gt;
+#include &lt;cstdio&gt;
+#include &lt;deque&gt;
+#include &lt;functional&gt;
+#include &lt;future&gt;
+#include &lt;memory&gt;
+#include &lt;mutex&gt;
+#include &lt;stdexcept&gt;
+#include &lt;thread&gt;
+#include &lt;vector&gt;
+
+using Task = std::function&lt;void()&gt;;
+using Millis = std::chrono::milliseconds;
+class MiniPool;
+
+// Strategy: what to do when the pool is full. A policy is just a function.
+using RejectionPolicy = std::function&lt;void(Task, MiniPool&amp;)&gt;;
+struct Rejected : std::runtime_error {
+    Rejected() : std::runtime_error("rejected") {}
+};
+void abort_policy(Task, MiniPool&amp;) { throw Rejected(); }      // the caller gets an exception
+void caller_runs(Task task, MiniPool&amp; pool);                  // the caller does the work
+void discard(Task, MiniPool&amp;) {}                              // silently drop it
+void discard_oldest(Task task, MiniPool&amp; pool);               // drop the oldest, try again
+
+class MiniPool {
+public:
+    MiniPool(int core, int max, Millis keep_alive, size_t queue_size, RejectionPolicy policy)
+        : core_(core), max_(max), keep_alive_(keep_alive), capacity_(queue_size), policy_(policy) {}
+
+    ~MiniPool() {                                  // never leave threads running
+        shutdown_now();
+        std::lock_guard&lt;std::mutex&gt; lock(threads_mu_);
+        for (auto&amp; t : threads_) if (t.joinable()) t.join();
+    }
+
+    // execute decides in the same order as Java's ThreadPoolExecutor.execute.
+    void execute(Task task) {
+        std::unique_lock&lt;std::mutex&gt; lock(mu_);
+        if (state_ != RUNNING) {
+            lock.unlock();
+            policy_(task, *this);
+            return;
+        }
+        if (workers_ &lt; core_) {                    // 1. fewer than core threads: start a new one
+            start_worker(task);
+            return;
+        }
+        if (queue_.size() &lt; capacity_) {           // 2. else put it in the queue, if there is room
+            queue_.push_back(task);
+            has_work_.notify_one();
+            if (workers_ == 0) start_worker(nullptr);
+            return;
+        }
+        if (workers_ &lt; max_) {                     // 3. queue full: start an extra thread, up to max
+            start_worker(task);
+            return;
+        }
+        lock.unlock();
+        policy_(task, *this);                      // 4. full: ask the policy (outside the lock)
+    }
+
+    // submit runs f on the pool and returns a std::future for its result or exception.
+    template &lt;class F&gt;
+    auto submit(F f) -&gt; std::future&lt;decltype(f())&gt; {
+        using R = decltype(f());
+        auto job = std::make_shared&lt;std::packaged_task&lt;R()&gt;&gt;(f);
+        std::future&lt;R&gt; result = job-&gt;get_future();
+        execute([job] { (*job)(); });              // packaged_task stores the value OR the exception
+        return result;
+    }
+
+    // shutdown: take no new tasks, finish the queued ones.
+    void shutdown() {
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+        if (state_ == RUNNING) state_ = SHUTDOWN;
+        has_work_.notify_all();                    // wake idle workers so they can leave
+        if (workers_ == 0) set_terminated();
+    }
+
+    // shutdown_now: stop at once and hand back the tasks that never started.
+    std::vector&lt;Task&gt; shutdown_now() {
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+        if (state_ &lt; STOP) state_ = STOP;          // C++ cannot interrupt a thread: tasks check stopping()
+        std::vector&lt;Task&gt; left(queue_.begin(), queue_.end());
+        queue_.clear();
+        has_work_.notify_all();
+        if (workers_ == 0) set_terminated();
+        return left;
+    }
+
+    bool await_termination(Millis timeout) {
+        std::unique_lock&lt;std::mutex&gt; lock(mu_);
+        return terminated_.wait_for(lock, timeout, [this] { return state_ == TERMINATED; });
+    }
+
+    bool is_shutdown() { std::lock_guard&lt;std::mutex&gt; lock(mu_); return state_ != RUNNING; }
+    bool stopping() { std::lock_guard&lt;std::mutex&gt; lock(mu_); return state_ &gt;= STOP; }
+    int pool_size() { std::lock_guard&lt;std::mutex&gt; lock(mu_); return workers_; }
+    int largest_pool_size() { std::lock_guard&lt;std::mutex&gt; lock(mu_); return largest_; }
+
+    void drop_oldest() {                           // used by discard_oldest
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+        if (!queue_.empty()) queue_.pop_front();
+    }
+
+private:
+    enum State { RUNNING, SHUTDOWN, STOP, TERMINATED };
+
+    // start_worker must be called with mu_ held.
+    void start_worker(Task first) {
+        ++workers_;
+        if (workers_ &gt; largest_) largest_ = workers_;
+        std::lock_guard&lt;std::mutex&gt; lock(threads_mu_);
+        threads_.emplace_back([this, first] { work(first); });
+    }
+
+    void work(Task first) {
+        if (first) run(first);
+        for (;;) {
+            Task task;
+            if (!next(task)) return;               // next() has already counted this thread out
+            run(task);
+        }
+    }
+
+    void run(Task&amp; task) {
+        try {
+            task();
+        } catch (const std::exception&amp; e) {        // one bad task must not kill the worker
+            std::printf("  task failed: %s\n", e.what());
+        }
+    }
+
+    // next waits for a task. false means this worker should leave.
+    bool next(Task&amp; out) {
+        std::unique_lock&lt;std::mutex&gt; lock(mu_);
+        for (;;) {
+            if (state_ &gt;= STOP || (state_ == SHUTDOWN &amp;&amp; queue_.empty())) return leave();
+            if (!queue_.empty()) {
+                out = std::move(queue_.front());
+                queue_.pop_front();
+                return true;
+            }
+            if (workers_ &gt; core_) {                // only extra threads may time out
+                bool timed_out = has_work_.wait_for(lock, keep_alive_) == std::cv_status::timeout;
+                if (timed_out &amp;&amp; queue_.empty() &amp;&amp; state_ == RUNNING &amp;&amp; workers_ &gt; core_) return leave();
+            } else {
+                has_work_.wait(lock);
+            }
+        }
+    }
+
+    bool leave() {                                 // called with mu_ held
+        --workers_;
+        if (workers_ == 0 &amp;&amp; state_ != RUNNING) set_terminated();
+        return false;
+    }
+
+    void set_terminated() {                        // called with mu_ held
+        state_ = TERMINATED;
+        terminated_.notify_all();
+    }
+
+    const int core_, max_;
+    const Millis keep_alive_;
+    const size_t capacity_;
+    RejectionPolicy policy_;
+    std::mutex mu_;                                // guards everything below
+    std::condition_variable has_work_, terminated_;
+    std::deque&lt;Task&gt; queue_;                       // bounded by capacity_
+    int state_ = RUNNING;
+    int workers_ = 0, largest_ = 0;
+    std::mutex threads_mu_;
+    std::vector&lt;std::thread&gt; threads_;             // joined in the destructor
+};
+
+void caller_runs(Task task, MiniPool&amp; pool) {
+    if (pool.is_shutdown()) throw Rejected();
+    task();                                        // the submitting thread does the work = backpressure
+}
+
+void discard_oldest(Task task, MiniPool&amp; pool) {
+    if (pool.is_shutdown()) throw Rejected();
+    pool.drop_oldest();
+    pool.execute(task);
+}
+
+void sleep_ms(int ms) { std::this_thread::sleep_for(Millis(ms)); }
+
+int main() {
+    {
+        std::printf("1) core=2 max=4 queue=2, AbortPolicy, 8 slow tasks\n");
+        MiniPool p(2, 4, Millis(200), 2, abort_policy);
+        std::atomic&lt;int&gt; ran(0);
+        for (int i = 1; i &lt;= 8; ++i) {
+            try {
+                p.execute([&amp;ran] { sleep_ms(300); ++ran; });
+                std::printf("  submit %d accepted, poolSize=%d\n", i, p.pool_size());
+            } catch (const Rejected&amp;) {
+                std::printf("  submit %d REJECTED\n", i);
+            }
+        }
+        sleep_ms(900);                             // tasks 3 and 4 run after 1 and 2; idle extras time out
+        std::printf("  tasks that ran: %d\n", ran.load());
+        std::printf("  largest=%d, after keep-alive poolSize=%d\n", p.largest_pool_size(), p.pool_size());
+
+        std::printf("2) results through a Future\n");
+        std::future&lt;int&gt; ok = p.submit([] { return 6 * 7; });
+        std::future&lt;int&gt; bad = p.submit([]() -&gt; int { throw std::runtime_error("boom"); });
+        std::printf("  ok.get() = %d\n", ok.get());
+        try {
+            bad.get();                             // get() throws the task's own exception again
+        } catch (const std::exception&amp; e) {
+            std::printf("  bad.get() failed: %s\n", e.what());
+        }
+
+        std::printf("3) graceful shutdown\n");
+        p.shutdown();                                       // 1. stop taking new tasks
+        bool terminated = p.await_termination(Millis(2000));  // 2. let queued tasks finish
+        if (!terminated) {
+            std::vector&lt;Task&gt; never = p.shutdown_now();     // 3. stop the rest
+            std::printf("  dropped %zu tasks\n", never.size());
+        }
+        std::printf("  terminated in time: %s\n", terminated ? "true" : "false");
+        try {
+            p.execute([] {});
+        } catch (const Rejected&amp;) {
+            std::printf("  after shutdown: rejected\n");
+        }
+    }
+
+    std::printf("3b) shutdown while both workers are busy and 1 task is queued\n");
+    int done3 = 0, rounds = 300;
+    for (int r = 0; r &lt; rounds; ++r) {
+        MiniPool t(2, 2, Millis(0), 10, abort_policy);
+        std::atomic&lt;int&gt; started(0);
+        std::atomic&lt;bool&gt; release(false);
+        for (int i = 0; i &lt; 2; ++i) {
+            t.execute([&amp;] { ++started; while (!release) sleep_ms(1); });
+        }
+        t.execute([] {});                          // the one queued task
+        while (started &lt; 2) sleep_ms(1);           // both workers are busy now
+        t.shutdown();
+        release = true;                            // both finish together and race for the queued task
+        if (t.await_termination(Millis(1000))) ++done3;
+        else t.shutdown_now();
+    }
+    std::printf("  terminated within 1 s: %d/%d\n", done3, rounds);
+
+    {
+        std::printf("4) CallerRunsPolicy = backpressure\n");
+        MiniPool cr(1, 1, Millis(0), 1, caller_runs);
+        std::atomic&lt;int&gt; cr_ran(0);
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 1; i &lt;= 3; ++i) {             // task 1 runs, task 2 waits, task 3 has no room
+            cr.execute([&amp;cr_ran] { sleep_ms(100); ++cr_ran; });
+        }
+        auto submit_time = std::chrono::steady_clock::now() - t0;
+        cr.shutdown();
+        cr.await_termination(Millis(2000));
+        std::printf("  all 3 tasks ran: %s\n", cr_ran == 3 ? "true" : "false");
+        std::printf("  submitting took at least 100 ms (the caller ran task 3 itself): %s\n",
+                    submit_time &gt;= Millis(100) ? "true" : "false");
+    }
+
+    {
+        std::printf("5) shutdownNow hands back the tasks that never started\n");
+        MiniPool sn(1, 1, Millis(0), 10, abort_policy);
+        std::atomic&lt;bool&gt; stopped_early(false);
+        sn.execute([&amp;] {                           // a long task (5 s) that checks for "stop"
+            for (int i = 0; i &lt; 500; ++i) {
+                if (sn.stopping()) { stopped_early = true; return; }
+                sleep_ms(10);
+            }
+        });
+        for (int i = 0; i &lt; 4; ++i) sn.execute([] {});
+        sleep_ms(50);
+        std::printf("  never ran: %zu\n", sn.shutdown_now().size());
+        std::printf("  terminated: %s\n", sn.await_termination(Millis(2000)) ? "true" : "false");
+        std::printf("  long task was stopped early: %s\n", stopped_early ? "true" : "false");
+    }
+    return 0;
+}</code></pre>
+  </div>
+</div>
+  <p>Output (the same in all three languages):</p>
+<pre class="terminal"><code>1) core=2 max=4 queue=2, AbortPolicy, 8 slow tasks
+  submit 1 accepted, poolSize=1
+  submit 2 accepted, poolSize=2
+  submit 3 accepted, poolSize=2
+  submit 4 accepted, poolSize=2
+  submit 5 accepted, poolSize=3
+  submit 6 accepted, poolSize=4
+  submit 7 REJECTED
+  submit 8 REJECTED
+  tasks that ran: 6
+  largest=4, after keep-alive poolSize=2
+2) results through a Future
+  ok.get() = 42
+  bad.get() failed: boom
+3) graceful shutdown
+  terminated in time: true
+  after shutdown: rejected
+3b) shutdown while both workers are busy and 1 task is queued
+  terminated within 1 s: 300/300
+4) CallerRunsPolicy = backpressure
+  all 3 tasks ran: true
+  submitting took at least 100 ms (the caller ran task 3 itself): true
+5) shutdownNow hands back the tasks that never started
+  never ran: 4
+  terminated: true
+  long task was stopped early: true</code></pre>
+  <p>What this program does:</p>
+  <ul>
+    <li>Scenario 1 is the stepper above: 2 core threads, 2 queued tasks, 2 extra threads, 2 rejected, and the extras leave after 200 ms of idle time.</li>
+    <li>Scenario 2 gets a result and an error back through futures.</li>
+    <li>Scenarios 3 and 3b shut the pool down gracefully, including the tricky case where both workers are busy at shutdown time.</li>
+    <li>Scenario 4 shows CallerRuns as backpressure: the caller had to run task 3 itself, so submitting took at least 100 ms.</li>
+    <li>Scenario 5 stops at once: the 4 tasks that never started are handed back, and the long task is told to stop (Java: interrupt; Go: a closed channel; C++: a flag it checks).</li>
+    <li>The Java worker loop also shows how the real <code>ThreadPoolExecutor</code> tells an idle worker from a busy one: each worker holds its own small lock while it runs a task.</li>
+  </ul>
+  <div class="callout warn"><p><b>A bug we shipped, and the fix.</b> An earlier Java <code>MiniThreadPool</code> could hang in <code>awaitTermination</code>. <code>shutdown()</code> interrupts only workers that are idle at that moment. Picture two workers busy and one task queued: both finish together, both see "queue not empty" and go for it, one wins, and the loser waits in <code>take()</code>. Nobody ever interrupts it, so the pool never finishes. Scenario 3b reproduces it (273 of 300 rounds finished on the old code). The fix is what the real <code>ThreadPoolExecutor</code> does: every worker that exits after shutdown interrupts one idle worker, so the wake-up passes down the chain until the last worker leaves (300 of 300). The Go and C++ versions avoid the problem by design: closing the channel, or <code>notify_all</code>, wakes <i>every</i> waiting worker. In an interview, "how does an idle worker learn about shutdown?" is exactly this follow-up.</p></div>

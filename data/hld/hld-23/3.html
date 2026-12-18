@@ -1,0 +1,94 @@
+
+        <h2>Way 2: drop a whole partition instead of DELETE</h2>
+        <p><b>A tiny example first.</b> The shop owner keeps one box of bills per month. To clear January 2019, she throws away the January 2019 box. That takes 10 seconds. If all bills were in one big pile, she would have to read every bill to find the old ones. That could take days.</p>
+        <p>A database can do the same. <b>Time partitioning</b> splits one big table into one child table per day or month, based on a time column. The app still sees one table. But deleting old data becomes "throw away one child table".</p>
+<pre><code class="language-sql">-- Postgres: one parent table, one child table per month
+CREATE TABLE events (
+  id         BIGINT      NOT NULL,
+  user_id    BIGINT      NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL,
+  payload    JSONB
+) PARTITION BY RANGE (created_at);
+
+CREATE TABLE events_2026_12 PARTITION OF events
+  FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
+
+-- Retention: remove a whole month in one metadata change
+DROP TABLE events_2025_12;
+
+-- Safer two-step version (Postgres 14+): detach first, export, then drop
+ALTER TABLE events DETACH PARTITION events_2025_12 CONCURRENTLY;</code></pre>
+        <p><b>One lock to know.</b> <code>DROP TABLE</code> on a partition briefly needs an exclusive lock (ACCESS EXCLUSIVE) on the parent. Behind one long-running query it waits in the lock queue and blocks every new query on the table (the outage explained on <a href="{{BASE}}hld/hld-24">Schema Evolution</a>). So run it with <code>SET lock_timeout = '2s'</code> and retry, or <code>DETACH ... CONCURRENTLY</code> first (PG 14+, not inside a transaction block), then drop the detached table, which no query touches any more.</p>
+        <ul>
+          <li><code>PARTITION BY RANGE (created_at)</code> tells Postgres to route each row to the child table whose date range holds it.</li>
+          <li><code>DROP TABLE events_2025_12</code> deletes one child table. It removes the files on disk and returns the space at once. No row is read.</li>
+          <li><code>DETACH ... CONCURRENTLY</code> takes the month out of the parent without blocking normal queries. You can then copy it to S3 (for example as Parquet files) before you drop it.</li>
+          <li>A tool such as <code>pg_partman</code> (or a small cron job) creates next month's partition ahead of time and drops old ones on schedule. MySQL has the same idea with <code>ALTER TABLE ... DROP PARTITION</code>.</li>
+        </ul>
+        <p>Why is DELETE so heavy? In Postgres a <code>DELETE</code> only marks a row as dead; it is really cleaned up later by VACUUM, and every deleted row also writes a WAL record.</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 820 270" role="img" aria-label="Left: DELETE WHERE created_at older than 90 days visits a billion rows one by one, writes log records, leaves dead rows and needs vacuum. Right: monthly partitions; the oldest partition is dropped in one step and its space is freed at once">
+            <text class="label title left" x="20" y="24">DELETE WHERE created_at &lt; now - 90 days</text>
+            <rect class="box db" x="20" y="40" width="360" height="150"/>
+            <text class="label small left" x="34" y="62">one big table, 2 TB</text>
+            <rect class="box fail" x="40" y="76" width="320" height="10"/>
+            <rect class="box fail" x="40" y="92" width="320" height="10"/>
+            <rect class="box fail" x="40" y="108" width="320" height="10"/>
+            <rect class="box ok" x="40" y="124" width="320" height="10"/>
+            <rect class="box ok" x="40" y="140" width="320" height="10"/>
+            <rect class="box fail" x="40" y="156" width="320" height="10"/>
+            <text class="label small left" x="34" y="184">old and new rows mixed on the same pages</text>
+            <text class="label small left" x="20" y="212">1 billion row deletes, each logged (WAL)</text>
+            <text class="label small left" x="20" y="230">dead rows stay until VACUUM; file rarely shrinks</text>
+            <text class="label small bad left" x="20" y="250">hours of work, replicas lag, indexes churn</text>
+            <text class="label title left" x="440" y="24">DROP one partition</text>
+            <rect class="box ghost" x="440" y="40" width="80" height="60"/>
+            <text class="label small" x="480" y="66">2025-12</text>
+            <text class="label small" x="480" y="84">dropped</text>
+            <rect class="box db" x="530" y="40" width="80" height="60"/>
+            <text class="label small" x="570" y="74">2026-01</text>
+            <rect class="box db" x="620" y="40" width="80" height="60"/>
+            <text class="label small" x="660" y="74">...</text>
+            <rect class="box hot" x="710" y="40" width="90" height="60"/>
+            <text class="label small" x="755" y="66">2026-12</text>
+            <text class="label small" x="755" y="84">new writes</text>
+            <path class="line" d="M440 40 L520 100 M520 40 L440 100"/>
+            <text class="label small left" x="440" y="130">one metadata change: the files are removed</text>
+            <text class="label small left" x="440" y="148">no row is read, no dead rows, space back at once</text>
+            <text class="label small left" x="440" y="166">queries with a date filter skip old months</text>
+            <text class="label small left" x="440" y="184">(partition pruning)</text>
+            <text class="label small left" x="440" y="230">export the month to S3 first if analysts need it</text>
+          </svg>
+          <figcaption>DELETE walks every old row and leaves garbage behind; dropping a partition removes a whole month as one file operation.</figcaption>
+        </figure>
+
+        <h3>Worked example 2: deleting a billion rows</h3>
+        <p>An <code>events</code> table gets about 11 million rows a day and keeps 90 days. A nightly job runs <code>DELETE FROM events WHERE created_at &lt; now() - interval '90 days'</code>. One day the cleanup job breaks, and nobody notices for 3 months (our assumption for this example).</p>
+        <ol class="steps">
+          <li><strong>A normal night first.</strong> 11,000,000 rows / 20,000 rows a second (assumed speed, explained in the Time step below) = 550 s, about 9 minutes. That looks harmless, but it still leaves 11 million dead rows a day for <code>VACUUM</code>, so the table file never shrinks. That alone is the real argument for partitions.</li>
+          <li><strong>Rows to delete after the break.</strong> Cleanup was off for 90 days, so the backlog is 90 x 11 million = 990 million, about <b>1 billion rows</b> sitting past the cutoff.</li>
+          <li><strong>Time.</strong> Say a careful batched delete removes 20,000 rows a second (assumption; it depends on indexes and disks). 1 billion / 20,000 per second = 50,000 seconds = <b>about 14 hours</b>.</li>
+          <li><strong>Log volume.</strong> Every deleted row writes a WAL record (write-ahead log: the change log that also feeds replicas). At only 100 bytes per row (assumption), 1 billion rows = 100 GB of WAL that every replica must replay.</li>
+          <li><strong>Space.</strong> Postgres only marks rows "dead". <code>VACUUM</code> later makes the space reusable <b>inside</b> the table, but the file usually does not shrink. <code>VACUUM FULL</code> shrinks it but locks the whole table while it rewrites it.</li>
+          <li><strong>With daily partitions.</strong> Here we use one partition per day instead of per month (<code>CREATE TABLE events_2026_12_14 PARTITION OF events FOR VALUES FROM ('2026-12-14') TO ('2026-12-15');</code>). The same cleanup is one <code>DROP TABLE</code> of the oldest day: <b>milliseconds</b>, about 1/90 of the table's space returned to the disk at once, zero dead rows.</li>
+        </ol>
+
+        <h3>The same idea everywhere</h3>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>System</th><th>Monthly unit</th><th>How old data goes</th></tr></thead>
+            <tbody>
+              <tr><td>Postgres / MySQL</td><td>A time partition</td><td><code>DROP TABLE</code> / <code>DROP PARTITION</code></td></tr>
+              <tr><td>Cassandra</td><td>An SSTable file built by <b>TWCS</b> (time-window compaction strategy: compaction only merges files from the same time window, for example one day)</td><td>When every value in a file has expired, the whole file is dropped, with no tombstone scanning</td></tr>
+              <tr><td>Kafka</td><td>A log segment (a file of about 1 GB by default)</td><td>On normal topics (<code>cleanup.policy=delete</code>), <code>retention.ms</code> (default 7 days) deletes whole old segments; there is no per-message DELETE. Only closed segments are deleted (a segment closes at <code>segment.bytes</code>, 1 GiB, or <code>segment.ms</code>, default 7 days), so on a quiet topic data can live up to retention.ms + segment.ms, about 14 days with defaults. If you promise a deadline, also set <code>segment.ms</code> (for example 1 day). Compacted topics instead keep the latest value per key and drop a key after a tombstone (see <a href="{{BASE}}hld/hld-25">Privacy, PII &amp; Compliance</a>)</td></tr>
+              <tr><td>Elasticsearch / OpenSearch</td><td>A daily or rolled-over index</td><td>Index lifecycle management deletes the whole old index, not single documents</td></tr>
+              <tr><td>S3 data lake</td><td>A date folder: <code>events/dt=2026-12-14/</code></td><td>A lifecycle rule or a job deletes old prefixes</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout warn"><p><b>TWCS needs clean data.</b> It works when rows arrive roughly in time order and all of them carry a TTL. If you mix rows with and without TTL in one table, or write very old timestamps late, a file can never fully expire and the space is never freed.</p></div>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>A school keeps one register per class per year. When a register is 10 years old, the office throws away that register. Nobody tears out single pages of student names from a giant shared book.</p>
+        </div>
+      

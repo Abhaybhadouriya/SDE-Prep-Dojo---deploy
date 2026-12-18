@@ -1,0 +1,51 @@
+
+        <h2>Durability is a setting: what you can lose</h2>
+        <p><b>A tiny example first.</b> A shop can write every sale in the notebook at once, or jot sales on a scrap of paper and copy them into the notebook every few minutes. The second way is faster at the counter, but if the scrap blows away, the last few sales are forgotten.</p>
+        <p>Databases let you make the same trade. The settings below change <b>when</b> the log is fsynced. The key difference: some settings can only <b>lose the last few commits</b> (the database stays correct), while one can <b>corrupt</b> the database.</p>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Database</th><th>Setting</th><th>What it does</th><th>What a crash can lose</th></tr></thead>
+            <tbody>
+              <tr><td>Postgres</td><td><code>synchronous_commit = on</code> (default)</td><td>Commit waits for the WAL fsync</td><td>Nothing that was acknowledged</td></tr>
+              <tr><td>Postgres</td><td><code>synchronous_commit = off</code></td><td>Commit returns before the fsync; the WAL writer flushes soon after</td><td>Up to 3 x <code>wal_writer_delay</code> (default 200 ms) = about <b>600 ms</b> of commits. No corruption.</td></tr>
+              <tr><td>Postgres</td><td><code>fsync = off</code></td><td>Never fsyncs at all</td><td><b>The database can be corrupted</b> after an OS crash or power cut. Only for throw-away data (for example loading a test copy).</td></tr>
+              <tr><td>Postgres</td><td><code>synchronous_commit = on</code> (or <code>remote_write</code>) + <code>synchronous_standby_names</code></td><td>Commit waits until a standby has the WAL (flushed to its disk with <code>on</code>; written to its OS with <code>remote_write</code>)</td><td>Nothing if the primary machine is lost (with <code>remote_write</code>: unless the standby's OS also crashes before it flushes); each commit is slower by one network round trip. <b>Catch:</b> if a client cancels while waiting (timeout, <code>pg_cancel_backend</code>), the transaction is already committed locally and visible on the primary even though no standby has it, so never treat a cancelled commit as rolled back. (<code>remote_apply</code> also waits until the standby has replayed the WAL, so reads on the standby see the commit; slower still.) <b>Price:</b> with one sync standby, if it is down every commit waits. Use two standbys with quorum commit, <code>synchronous_standby_names = 'ANY 1 (s1, s2)'</code>, so one can fail. MySQL semi-sync silently falls back to async after <code>rpl_semi_sync_source_timeout</code> (10 s by default), so alert on that.</td></tr>
+              <tr><td>InnoDB</td><td><code>innodb_flush_log_at_trx_commit = 1</code> (default)</td><td>Write and fsync the redo log at every commit</td><td>Nothing that was acknowledged</td></tr>
+              <tr><td>InnoDB</td><td><code>innodb_flush_log_at_trx_commit = 2</code></td><td>Write to the OS at commit; fsync about once a second</td><td>A MySQL crash loses nothing (the OS has the bytes); a power cut or OS crash can lose about <b>1 second</b></td></tr>
+              <tr><td>InnoDB</td><td><code>innodb_flush_log_at_trx_commit = 0</code></td><td>Write and fsync about once a second</td><td>About <b>1 second</b>, even if only MySQL crashes</td></tr>
+              <tr><td>MySQL</td><td><code>sync_binlog = 1</code> (default in 8.0)</td><td>Also fsyncs the <b>binlog</b> (MySQL's binary log of changes, used by replicas and point-in-time recovery) at commit</td><td>With other values, replicas can miss commits that the primary kept</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p><b>Why MySQL needs "double 1".</b> MySQL keeps two logs: the InnoDB redo log (for crash recovery) and the binlog (for replication and point-in-time recovery). A commit is an internal <b>two-phase commit</b> between them: (1) prepare in the redo log, (2) write the binlog, (3) commit in the redo log. On restart, a prepared transaction is committed only if its binlog event is on disk. Only "double 1" (<code>innodb_flush_log_at_trx_commit = 1</code> and <code>sync_binlog = 1</code>) guarantees that the primary and its replicas, which replay the binlog, agree after a power cut.</p>
+        <p><b>Semi-synchronous replication</b> (MySQL): the primary waits until at least one replica has <em>received</em> the change before the commit returns. It is MySQL's version of a synchronous standby.</p>
+        <div class="callout note">
+          <p><b>Worked example 7: is <code>synchronous_commit = off</code> OK?</b> A click-tracking table takes 5,000 commits per second.</p>
+          <ol>
+            <li>Loss window: about 600 ms = 0.6 seconds.</li>
+            <li>Worst case lost on a crash: 5,000 commits per second x 0.6 seconds = <b>3,000 click events</b>.</li>
+            <li>For click analytics, losing 3,000 out of hundreds of millions a day is fine, and commits get faster because they no longer wait for the disk.</li>
+            <li>For a payments table, losing even one acknowledged payment is not fine. Keep it <code>on</code>. Postgres lets you set it <b>per transaction</b>, so one database can do both.</li>
+          </ol>
+        </div>
+<pre><code class="language-sql">-- Postgres: relax durability for one unimportant transaction only
+BEGIN;
+SET LOCAL synchronous_commit = off;
+INSERT INTO page_clicks (user_id, url, at) VALUES (42, '/home', now());
+COMMIT;   -- returns before the WAL fsync; at worst this click is lost</code></pre>
+        <ul>
+          <li><code>SET LOCAL</code> = change the setting for this one transaction only; it goes back when the transaction ends.</li>
+          <li><code>synchronous_commit = off</code> = reply "committed" before the WAL fsync, so a crash can lose the last fraction of a second of such commits (never corrupt the database).</li>
+          <li>Every other transaction (payments, orders) still waits for the fsync.</li>
+        </ul>
+        <h3>When the safety net itself failed</h3>
+        <div class="scenario">
+          <h4>Real incident: "fsyncgate" (2018)</h4>
+          <div class="situation"><p>Postgres developers found that when fsync failed on Linux (for example a disk error), the kernel could throw away the dirty pages and report the <b>next</b> fsync as successful. Postgres used to retry the fsync, believe the retry, and then delete WAL it still needed. Data could be lost silently.</p></div>
+          <div class="good"><p>The fix: Postgres now treats a failed data-file fsync as fatal (it stops the whole server on purpose, a <b>PANIC</b>; the setting <code>data_sync_retry</code>, which would retry instead, is off by default), restarts, and recovers from the WAL, which still holds the changes. Lesson: an error from fsync means "you do not know what is on disk", never "try again".</p></div>
+        </div>
+        <div class="scenario">
+          <h4>Real incident: GitLab.com database outage (31 January 2017)</h4>
+          <div class="situation"><p>A replica fell behind. The WAL segments it still needed had already been removed from the primary, and there was no WAL archive, so the replica had to be rebuilt by hand. During that work an engineer deleted about 300 GB of data on the primary instead of the replica. All five backup methods turned out to be broken or untested. About 6 hours of data were lost.</p></div>
+          <div class="good"><p>Lessons: archive the WAL (it is what makes replicas and point-in-time recovery possible), keep WAL long enough for replicas to catch up, and test restores regularly. Read the <a href="https://about.gitlab.com/blog/2017/02/10/postmortem-of-database-outage-of-january-31/" target="_blank" rel="noopener">GitLab postmortem</a>.</p></div>
+        </div>

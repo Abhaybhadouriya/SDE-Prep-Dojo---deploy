@@ -1,0 +1,966 @@
+<h3 id="code-part-3">Part 3: the service</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// ================= the service (one front door for the driver and tests)
+
+final class FoodService {
+    private final Map&lt;String, Restaurant&gt; restaurants = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Order&gt; orders = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, DeliveryPartner&gt; partners = new ConcurrentHashMap&lt;&gt;();
+    private final List&lt;OrderListener&gt; listeners = new CopyOnWriteArrayList&lt;&gt;();
+    private final AtomicInteger seq = new AtomicInteger();
+    private final Dispatcher dispatcher;
+    private volatile RestaurantSelector selector;       // volatile: every thread sees a new rule at once
+
+    FoodService(RestaurantSelector selector, PartnerAssigner assigner) {
+        this.selector = selector;
+        this.dispatcher = new Dispatcher(assigner);
+    }
+
+    void setSelector(RestaurantSelector s) { selector = s; }
+    void subscribe(OrderListener l) { listeners.add(l); }
+
+    Restaurant onboard(String name, Map&lt;String, Integer&gt; menu, int capacity) {
+        Restaurant r = new Restaurant(name, menu, capacity);
+        if (restaurants.putIfAbsent(name, r) != null) throw new FoodException("duplicate restaurant " + name);
+        return r;
+    }
+
+    void updatePrice(String restaurant, String item, int price) {
+        get(restaurants, restaurant, "restaurant").setPrice(item, price);
+    }
+
+    void addPartner(String id) {
+        DeliveryPartner p = new DeliveryPartner(id);
+        if (partners.putIfAbsent(id, p) != null) throw new FoodException("duplicate partner " + id);
+        dispatcher.add(p);
+    }
+
+    Order placeOrder(String customer, Map&lt;String, Integer&gt; items) {
+        if (items.isEmpty()) throw new FoodException("bad items " + new TreeMap&lt;&gt;(items));
+        int qty = 0;
+        for (int q : items.values()) {
+            if (q &lt;= 0) throw new FoodException("bad items " + new TreeMap&lt;&gt;(items));
+            qty += q;
+        }
+        // 1. Filter: restaurants that serve every item and seem to have room (only a hint).
+        List&lt;Restaurant&gt; candidates = new ArrayList&lt;&gt;();
+        for (Restaurant r : restaurants.values())
+            if (r.quote(items) &gt;= 0 &amp;&amp; r.freeCapacity() &gt;= qty) candidates.add(r);
+        while (true) {
+            // 2. Pick with the current rule.  3. Claim with tryReserve.  4. Lost a race? Drop it, pick again.
+            Restaurant r = selector.pick(candidates, items);
+            if (r == null) throw new FoodException("no restaurant can serve " + new TreeMap&lt;&gt;(items) + " now");
+            int total = r.quote(items);
+            if (total &gt;= 0 &amp;&amp; r.tryReserve(qty)) {
+                Order o = new Order("o" + seq.incrementAndGet(), customer, items, r, total);
+                orders.put(o.id, o);
+                move(o, OrderStatus.ACCEPTED);
+                return o;
+            }
+            candidates.remove(r);
+        }
+    }
+
+    // The kitchen finished: free the capacity, count the items, find a rider.
+    void markReady(String orderId) {
+        Order o = get(orders, orderId, "order");
+        move(o, OrderStatus.READY);                     // status first: a racing cancel now fails
+        o.restaurant.release(o.quantity());
+        o.restaurant.recordServed(o.items);
+        DeliveryPartner p = dispatcher.assignOrQueue(o);
+        if (p != null) pickUp(o, p);
+    }
+
+    void deliver(String orderId) {
+        Order o = get(orders, orderId, "order");
+        move(o, OrderStatus.DELIVERED);
+        DeliveryPartner p = o.partner();
+        p.delivered();
+        Order next = dispatcher.next(p);
+        if (next != null) pickUp(next, p);
+    }
+
+    void cancel(String orderId) {
+        Order o = get(orders, orderId, "order");
+        move(o, OrderStatus.CANCELLED);                 // fails once the food is READY or later
+        o.restaurant.release(o.quantity());             // only the winner of the status change gets here
+    }
+
+    Order order(String id) { return get(orders, id, "order"); }
+    Restaurant restaurant(String name) { return get(restaurants, name, "restaurant"); }
+    DeliveryPartner partner(String id) { return get(partners, id, "partner"); }
+    int waitingForPartner() { return dispatcher.waitingCount(); }
+
+    private void pickUp(Order o, DeliveryPartner p) {
+        o.setPartner(p);
+        move(o, OrderStatus.PICKED_UP);
+    }
+
+    private void move(Order o, OrderStatus to) {
+        OrderStatus from = o.moveTo(to);                // takes and frees the order's lock
+        for (OrderListener l : listeners) l.onStatus(o, from, to);   // no lock held while we call out
+    }
+
+    private static &lt;T&gt; T get(Map&lt;String, T&gt; m, String id, String what) {
+        T v = m.get(id);
+        if (v == null) throw new FoodException("unknown " + what + " " + id);
+        return v;
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// ================= the service (one front door for the driver and tests)
+
+type FoodService struct {
+	mu          sync.Mutex // guards the maps, listeners, selector and seq
+	restaurants map[string]*Restaurant
+	orders      map[string]*Order
+	partners    map[string]*DeliveryPartner
+	listeners   []OrderListener
+	selector    RestaurantSelector
+	seq         int
+	dispatcher  *Dispatcher
+}
+
+func NewFoodService(sel RestaurantSelector, a PartnerAssigner) *FoodService {
+	return &amp;FoodService{
+		restaurants: map[string]*Restaurant{}, orders: map[string]*Order{},
+		partners: map[string]*DeliveryPartner{}, selector: sel, dispatcher: NewDispatcher(a),
+	}
+}
+
+func (s *FoodService) SetSelector(sel RestaurantSelector) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.selector = sel
+}
+
+func (s *FoodService) Subscribe(l OrderListener) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.listeners = append(s.listeners, l)
+}
+
+func (s *FoodService) Onboard(name string, menu map[string]int, capacity int) (*Restaurant, error) {
+	r, err := NewRestaurant(name, menu, capacity)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, dup := s.restaurants[name]; dup {
+		return nil, fmt.Errorf("duplicate restaurant %s", name)
+	}
+	s.restaurants[name] = r
+	return r, nil
+}
+
+func (s *FoodService) UpdatePrice(restaurant, item string, price int) error {
+	r, err := s.Restaurant(restaurant)
+	if err != nil {
+		return err
+	}
+	return r.SetPrice(item, price)
+}
+
+func (s *FoodService) AddPartner(id string) error {
+	s.mu.Lock()
+	if _, dup := s.partners[id]; dup {
+		s.mu.Unlock()
+		return fmt.Errorf("duplicate partner %s", id)
+	}
+	p := &amp;DeliveryPartner{ID: id}
+	s.partners[id] = p
+	s.mu.Unlock()
+	s.dispatcher.Add(p)
+	return nil
+}
+
+func (s *FoodService) PlaceOrder(customer string, items map[string]int) (*Order, error) {
+	if len(items) == 0 {
+		return nil, fmt.Errorf("bad items %s", fmtMap(items))
+	}
+	qty := 0
+	for _, q := range items {
+		if q &lt;= 0 {
+			return nil, fmt.Errorf("bad items %s", fmtMap(items))
+		}
+		qty += q
+	}
+	// 1. Filter: restaurants that serve every item and seem to have room (only a hint).
+	s.mu.Lock()
+	sel := s.selector
+	var all []*Restaurant
+	for _, r := range s.restaurants {
+		all = append(all, r)
+	}
+	s.mu.Unlock()
+	var candidates []*Restaurant
+	for _, r := range all {
+		if r.Quote(items) &gt;= 0 &amp;&amp; r.FreeCapacity() &gt;= qty {
+			candidates = append(candidates, r)
+		}
+	}
+	for {
+		// 2. Pick with the current rule.  3. Claim with TryReserve.  4. Lost a race? Drop it, pick again.
+		r := sel.Pick(candidates, items)
+		if r == nil {
+			return nil, fmt.Errorf("no restaurant can serve %s now", fmtMap(items))
+		}
+		total := r.Quote(items)
+		if total &gt;= 0 &amp;&amp; r.TryReserve(qty) {
+			copied := map[string]int{}
+			for k, v := range items {
+				copied[k] = v
+			}
+			s.mu.Lock()
+			s.seq++
+			o := &amp;Order{ID: fmt.Sprintf("o%d", s.seq), Customer: customer, Items: copied, Restaurant: r, Total: total}
+			s.orders[o.ID] = o
+			s.mu.Unlock()
+			if err := s.move(o, Accepted); err != nil {
+				return nil, err
+			}
+			return o, nil
+		}
+		for i, c := range candidates { // remove r from the list
+			if c == r {
+				candidates = append(candidates[:i], candidates[i+1:]...)
+				break
+			}
+		}
+	}
+}
+
+// MarkReady: the kitchen finished. Free the capacity, count the items, find a rider.
+func (s *FoodService) MarkReady(orderID string) error {
+	o, err := s.Order(orderID)
+	if err != nil {
+		return err
+	}
+	if err := s.move(o, Ready); err != nil { // status first: a racing cancel now fails
+		return err
+	}
+	o.Restaurant.Release(o.Quantity())
+	o.Restaurant.RecordServed(o.Items)
+	if p := s.dispatcher.AssignOrQueue(o); p != nil {
+		return s.pickUp(o, p)
+	}
+	return nil
+}
+
+func (s *FoodService) Deliver(orderID string) error {
+	o, err := s.Order(orderID)
+	if err != nil {
+		return err
+	}
+	if err := s.move(o, Delivered); err != nil {
+		return err
+	}
+	p := o.Partner()
+	p.Delivered()
+	if next := s.dispatcher.Next(p); next != nil {
+		return s.pickUp(next, p)
+	}
+	return nil
+}
+
+func (s *FoodService) Cancel(orderID string) error {
+	o, err := s.Order(orderID)
+	if err != nil {
+		return err
+	}
+	if err := s.move(o, Cancelled); err != nil { // fails once the food is READY or later
+		return err
+	}
+	o.Restaurant.Release(o.Quantity()) // only the winner of the status change gets here
+	return nil
+}
+
+func (s *FoodService) Order(id string) (*Order, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if o, ok := s.orders[id]; ok {
+		return o, nil
+	}
+	return nil, fmt.Errorf("unknown order %s", id)
+}
+
+func (s *FoodService) Restaurant(name string) (*Restaurant, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r, ok := s.restaurants[name]; ok {
+		return r, nil
+	}
+	return nil, fmt.Errorf("unknown restaurant %s", name)
+}
+
+func (s *FoodService) Partner(id string) (*DeliveryPartner, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p, ok := s.partners[id]; ok {
+		return p, nil
+	}
+	return nil, fmt.Errorf("unknown partner %s", id)
+}
+
+func (s *FoodService) WaitingForPartner() int { return s.dispatcher.WaitingCount() }
+
+func (s *FoodService) pickUp(o *Order, p *DeliveryPartner) error {
+	o.SetPartner(p)
+	return s.move(o, PickedUp)
+}
+
+func (s *FoodService) move(o *Order, to OrderStatus) error {
+	from, err := o.MoveTo(to) // takes and frees the order's lock
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	ls := append([]OrderListener(nil), s.listeners...) // copy, then call with no lock held
+	s.mu.Unlock()
+	for _, l := range ls {
+		l.OnStatus(o, from, to)
+	}
+	return nil
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// ================= the service (one front door for the driver and tests)
+
+class FoodService {
+public:
+    FoodService(std::shared_ptr&lt;RestaurantSelector&gt; sel, std::shared_ptr&lt;PartnerAssigner&gt; a)
+        : selector_(sel), dispatcher_(a) {}
+
+    void setSelector(std::shared_ptr&lt;RestaurantSelector&gt; s) { LockGuard g(mu_); selector_ = s; }
+    void subscribe(std::shared_ptr&lt;OrderListener&gt; l) { LockGuard g(mu_); listeners_.push_back(l); }
+
+    Restaurant&amp; onboard(const std::string&amp; name, const Items&amp; menu, int capacity) {
+        std::unique_ptr&lt;Restaurant&gt; r(new Restaurant(name, menu, capacity));
+        LockGuard g(mu_);
+        if (restaurants_.count(name)) throw FoodException("duplicate restaurant " + name);
+        Restaurant&amp; ref = *r;
+        restaurants_[name] = std::move(r);
+        return ref;
+    }
+
+    void updatePrice(const std::string&amp; restaurant, const std::string&amp; item, int price) {
+        this-&gt;restaurant(restaurant).setPrice(item, price);
+    }
+
+    void addPartner(const std::string&amp; id) {
+        DeliveryPartner* p;
+        {
+            LockGuard g(mu_);
+            if (partners_.count(id)) throw FoodException("duplicate partner " + id);
+            partners_[id].reset(new DeliveryPartner(id));
+            p = partners_[id].get();
+        }
+        dispatcher_.add(p);
+    }
+
+    Order&amp; placeOrder(const std::string&amp; customer, const Items&amp; items) {
+        if (items.empty()) throw FoodException("bad items " + fmtMap(items));
+        int qty = 0;
+        for (const auto&amp; kv : items) {
+            if (kv.second &lt;= 0) throw FoodException("bad items " + fmtMap(items));
+            qty += kv.second;
+        }
+        // 1. Filter: restaurants that serve every item and seem to have room (only a hint).
+        std::shared_ptr&lt;RestaurantSelector&gt; sel;
+        std::vector&lt;Restaurant*&gt; all, candidates;
+        {
+            LockGuard g(mu_);
+            sel = selector_;
+            for (auto&amp; kv : restaurants_) all.push_back(kv.second.get());
+        }
+        for (Restaurant* r : all)
+            if (r-&gt;quote(items) &gt;= 0 &amp;&amp; r-&gt;freeCapacity() &gt;= qty) candidates.push_back(r);
+        while (true) {
+            // 2. Pick with the current rule.  3. Claim with tryReserve.  4. Lost a race? Drop it, pick again.
+            Restaurant* r = sel-&gt;pick(candidates, items);
+            if (!r) throw FoodException("no restaurant can serve " + fmtMap(items) + " now");
+            int total = r-&gt;quote(items);
+            if (total &gt;= 0 &amp;&amp; r-&gt;tryReserve(qty)) {
+                Order* o;
+                {
+                    LockGuard g(mu_);
+                    std::string id = "o" + std::to_string(++seq_);
+                    orders_[id].reset(new Order(id, customer, items, r, total));
+                    o = orders_[id].get();
+                }
+                move(*o, OrderStatus::ACCEPTED);
+                return *o;
+            }
+            for (size_t i = 0; i &lt; candidates.size(); i++) {   // remove r from the list
+                if (candidates[i] == r) { candidates.erase(candidates.begin() + i); break; }
+            }
+        }
+    }
+
+    // The kitchen finished: free the capacity, count the items, find a rider.
+    void markReady(const std::string&amp; orderId) {
+        Order&amp; o = order(orderId);
+        move(o, OrderStatus::READY);                  // status first: a racing cancel now fails
+        o.restaurant-&gt;release(o.quantity());
+        o.restaurant-&gt;recordServed(o.items);
+        DeliveryPartner* p = dispatcher_.assignOrQueue(&amp;o);
+        if (p) pickUp(o, p);
+    }
+
+    void deliver(const std::string&amp; orderId) {
+        Order&amp; o = order(orderId);
+        move(o, OrderStatus::DELIVERED);
+        DeliveryPartner* p = o.partner();
+        p-&gt;delivered();
+        Order* next = dispatcher_.next(p);
+        if (next) pickUp(*next, p);
+    }
+
+    void cancel(const std::string&amp; orderId) {
+        Order&amp; o = order(orderId);
+        move(o, OrderStatus::CANCELLED);              // fails once the food is READY or later
+        o.restaurant-&gt;release(o.quantity());          // only the winner of the status change gets here
+    }
+
+    Order&amp; order(const std::string&amp; id) { LockGuard g(mu_); return *find(orders_, id, "order"); }
+    Restaurant&amp; restaurant(const std::string&amp; n) { LockGuard g(mu_); return *find(restaurants_, n, "restaurant"); }
+    DeliveryPartner&amp; partner(const std::string&amp; id) { LockGuard g(mu_); return *find(partners_, id, "partner"); }
+    int waitingForPartner() { return dispatcher_.waitingCount(); }
+
+private:
+    Mutex mu_;                                        // guards the maps, listeners, selector and seq
+    std::map&lt;std::string, std::unique_ptr&lt;Restaurant&gt;&gt; restaurants_;
+    std::map&lt;std::string, std::unique_ptr&lt;Order&gt;&gt; orders_;
+    std::map&lt;std::string, std::unique_ptr&lt;DeliveryPartner&gt;&gt; partners_;
+    std::vector&lt;std::shared_ptr&lt;OrderListener&gt;&gt; listeners_;
+    std::shared_ptr&lt;RestaurantSelector&gt; selector_;
+    int seq_ = 0;
+    Dispatcher dispatcher_;
+
+    void pickUp(Order&amp; o, DeliveryPartner* p) {
+        o.setPartner(p);
+        move(o, OrderStatus::PICKED_UP);
+    }
+
+    void move(Order&amp; o, OrderStatus to) {
+        OrderStatus from = o.moveTo(to);              // takes and frees the order's lock
+        std::vector&lt;std::shared_ptr&lt;OrderListener&gt;&gt; ls;
+        { LockGuard g(mu_); ls = listeners_; }        // copy, then call with no lock held
+        for (auto&amp; l : ls) l-&gt;onStatus(o, from, to);
+    }
+
+    template &lt;class T&gt;
+    static T* find(std::map&lt;std::string, std::unique_ptr&lt;T&gt;&gt;&amp; m, const std::string&amp; id, const char* what) {
+        auto it = m.find(id);
+        if (it == m.end()) throw FoodException(std::string("unknown ") + what + " " + id);
+        return it-&gt;second.get();
+    }
+};</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li><code>FoodService</code> is the front door. It keeps the restaurants, orders and riders in maps, plus the listeners and the current rule.</li>
+    <li><code>placeOrder</code>, <code>markReady</code>, <code>deliver</code> and <code>cancel</code> all change the step first and do the side work (free capacity, find a rider) only after that worked.</li>
+    <li><code>get</code> / <code>find</code> turns an unknown id into a clear error like "unknown order o99".</li>
+  </ul>
+  <h3 id="code-part-4">Part 4: the demo and its checks</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// ================= demo: run every feature and check the result
+
+public class Main {
+    static int checks = 0;
+
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError("FAILED: " + what);
+        checks++;
+    }
+
+    static void expectFail(Runnable r) {
+        try {
+            r.run();
+            check(false, "should have failed");
+        } catch (FoodException e) {
+            System.out.println("rejected: " + e.getMessage());
+            checks++;
+        }
+    }
+
+    // m("a", 1, "b", 2) builds a small map: item -&gt; number.
+    static Map&lt;String, Integer&gt; m(Object... kv) {
+        Map&lt;String, Integer&gt; out = new LinkedHashMap&lt;&gt;();
+        for (int i = 0; i &lt; kv.length; i += 2) out.put((String) kv[i], (Integer) kv[i + 1]);
+        return out;
+    }
+
+    static Order book(FoodService s, String customer, Map&lt;String, Integer&gt; items, String rule) {
+        System.out.println("BOOK " + customer + " " + new TreeMap&lt;&gt;(items) + " (" + rule + ")");
+        Order o = s.placeOrder(customer, items);
+        System.out.println("  -&gt; " + o.id + " at " + o.restaurant.name + " total=" + o.total);
+        return o;
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.println("== 1. onboard two restaurants and one rider ==");
+        FoodService s = new FoodService(new LowestPriceSelector(), new LeastDeliveriesAssigner());
+        s.subscribe(new EventLog());
+        s.onboard("resta1", m("king_burger", 10, "samosa_pizza", 20, "alu_pasta", 19), 15);
+        s.onboard("resta2", m("bendi_macaroni", 12, "samosa_pizza", 25, "alu_pasta", 17), 12);
+        s.updatePrice("resta1", "bendi_macaroni", 8);
+        s.updatePrice("resta1", "king_burger", 15);
+        s.addPartner("rider1");
+        System.out.println(s.restaurant("resta1").describe());
+        System.out.println(s.restaurant("resta2").describe());
+
+        System.out.println("== 2. place orders: lowest price, then most free capacity ==");
+        Order o1 = book(s, "cust1", m("bendi_macaroni", 3, "samosa_pizza", 2), "lowest price");
+        check(o1.restaurant.name.equals("resta1") &amp;&amp; o1.total == 64, "o1 at resta1 for 64");
+        Order o2 = book(s, "cust2", m("alu_pasta", 3), "lowest price");
+        check(o2.restaurant.name.equals("resta2") &amp;&amp; o2.total == 51, "o2 at resta2 for 51");
+        s.setSelector(new MaxCapacitySelector());
+        Order o3 = book(s, "cust3", m("alu_pasta", 3), "most free capacity");
+        check(o3.restaurant.name.equals("resta1"), "resta1 has 10 free, resta2 has 9");
+
+        System.out.println("== 3. orders nobody can serve ==");
+        expectFail(() -&gt; s.placeOrder("cust4", m("samosa_pizza", 13)));
+        expectFail(() -&gt; s.placeOrder("cust4", m("dosa", 1)));
+        expectFail(() -&gt; s.placeOrder("cust4", m("alu_pasta", 0)));
+
+        System.out.println("== 4. food ready, but only one rider ==");
+        s.markReady("o1");
+        s.markReady("o2");
+        System.out.println("waiting for a rider: " + s.waitingForPartner());
+        check(s.order("o2").status() == OrderStatus.READY &amp;&amp; s.waitingForPartner() == 1, "o2 waits");
+        s.deliver("o1");
+        check(s.order("o2").status() == OrderStatus.PICKED_UP, "rider1 took o2 next");
+        s.deliver("o2");
+        System.out.println("rider1 deliveries: " + s.partner("rider1").deliveries());
+        check(s.partner("rider1").deliveries() == 2, "rider1 did 2 deliveries");
+
+        System.out.println("== 5. cancel, and illegal steps ==");
+        s.cancel("o3");
+        System.out.println("resta1 free capacity: " + s.restaurant("resta1").freeCapacity());
+        check(s.restaurant("resta1").freeCapacity() == 15, "o3 capacity returned");
+        expectFail(() -&gt; s.cancel("o1"));
+        expectFail(() -&gt; s.deliver("o99"));
+        System.out.println("served at resta1: " + s.restaurant("resta1").served());
+        check(s.restaurant("resta1").served().equals(m("bendi_macaroni", 3, "samosa_pizza", 2)), "served counts");
+
+        System.out.println("== 6. a price change does not touch an old order ==");
+        Order o4 = book(s, "cust5", m("king_burger", 1), "most free capacity");
+        s.updatePrice("resta1", "king_burger", 99);
+        System.out.println("king_burger is now 99; " + o4.id + " total is still " + o4.total);
+        check(o4.total == 15, "snapshot total");
+
+        System.out.println("== 7. race: 16 threads order 1 idli each, capacity 4 ==");
+        FoodService race = new FoodService(new LowestPriceSelector(), new LeastDeliveriesAssigner());
+        race.onboard("tiny", m("idli", 30), 4);
+        CountDownLatch start = new CountDownLatch(1);           // all threads wait here, then go together
+        AtomicInteger ok = new AtomicInteger(), no = new AtomicInteger();
+        Thread[] threads = new Thread[16];
+        for (int i = 0; i &lt; 16; i++) {
+            String c = "c" + i;
+            threads[i] = new Thread(() -&gt; {
+                try { start.await(); } catch (InterruptedException e) { return; }
+                try {
+                    race.placeOrder(c, m("idli", 1));
+                    ok.incrementAndGet();
+                } catch (FoodException e) {
+                    no.incrementAndGet();
+                }
+            });
+            threads[i].start();
+        }
+        start.countDown();
+        for (Thread t : threads) t.join();
+        System.out.println("accepted=" + ok.get() + " rejected=" + no.get() + " free=" + race.restaurant("tiny").freeCapacity());
+        check(ok.get() == 4 &amp;&amp; no.get() == 12 &amp;&amp; race.restaurant("tiny").freeCapacity() == 0, "never over capacity");
+
+        System.out.println("ALL " + checks + " CHECKS PASSED");
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// ================= demo: run every feature and check the result
+
+var checks = 0
+
+func check(ok bool, what string) {
+	if !ok {
+		fmt.Println("FAILED:", what)
+		os.Exit(1)
+	}
+	checks++
+}
+
+func expectFail(err error) {
+	if err == nil {
+		check(false, "should have failed")
+	}
+	fmt.Println("rejected:", err)
+	checks++
+}
+
+// must stops the demo on an error we did not expect.
+func must[T any](v T, err error) T {
+	if err != nil {
+		fmt.Println("FAILED:", err)
+		os.Exit(1)
+	}
+	return v
+}
+
+func book(s *FoodService, customer string, items map[string]int, rule string) *Order {
+	fmt.Printf("BOOK %s %s (%s)\n", customer, fmtMap(items), rule)
+	o := must(s.PlaceOrder(customer, items))
+	fmt.Printf("  -&gt; %s at %s total=%d\n", o.ID, o.Restaurant.Name, o.Total)
+	return o
+}
+
+func main() {
+	fmt.Println("== 1. onboard two restaurants and one rider ==")
+	s := NewFoodService(LowestPriceSelector{}, LeastDeliveriesAssigner{})
+	s.Subscribe(EventLog{})
+	must(s.Onboard("resta1", map[string]int{"king_burger": 10, "samosa_pizza": 20, "alu_pasta": 19}, 15))
+	must(s.Onboard("resta2", map[string]int{"bendi_macaroni": 12, "samosa_pizza": 25, "alu_pasta": 17}, 12))
+	must(0, s.UpdatePrice("resta1", "bendi_macaroni", 8))
+	must(0, s.UpdatePrice("resta1", "king_burger", 15))
+	must(0, s.AddPartner("rider1"))
+	fmt.Println(must(s.Restaurant("resta1")).Describe())
+	fmt.Println(must(s.Restaurant("resta2")).Describe())
+
+	fmt.Println("== 2. place orders: lowest price, then most free capacity ==")
+	o1 := book(s, "cust1", map[string]int{"bendi_macaroni": 3, "samosa_pizza": 2}, "lowest price")
+	check(o1.Restaurant.Name == "resta1" &amp;&amp; o1.Total == 64, "o1 at resta1 for 64")
+	o2 := book(s, "cust2", map[string]int{"alu_pasta": 3}, "lowest price")
+	check(o2.Restaurant.Name == "resta2" &amp;&amp; o2.Total == 51, "o2 at resta2 for 51")
+	s.SetSelector(MaxCapacitySelector{})
+	o3 := book(s, "cust3", map[string]int{"alu_pasta": 3}, "most free capacity")
+	check(o3.Restaurant.Name == "resta1", "resta1 has 10 free, resta2 has 9")
+
+	fmt.Println("== 3. orders nobody can serve ==")
+	_, err := s.PlaceOrder("cust4", map[string]int{"samosa_pizza": 13})
+	expectFail(err)
+	_, err = s.PlaceOrder("cust4", map[string]int{"dosa": 1})
+	expectFail(err)
+	_, err = s.PlaceOrder("cust4", map[string]int{"alu_pasta": 0})
+	expectFail(err)
+
+	fmt.Println("== 4. food ready, but only one rider ==")
+	must(0, s.MarkReady("o1"))
+	must(0, s.MarkReady("o2"))
+	fmt.Println("waiting for a rider:", s.WaitingForPartner())
+	check(must(s.Order("o2")).Status() == Ready &amp;&amp; s.WaitingForPartner() == 1, "o2 waits")
+	must(0, s.Deliver("o1"))
+	check(must(s.Order("o2")).Status() == PickedUp, "rider1 took o2 next")
+	must(0, s.Deliver("o2"))
+	rider := must(s.Partner("rider1"))
+	fmt.Println("rider1 deliveries:", rider.Deliveries())
+	check(rider.Deliveries() == 2, "rider1 did 2 deliveries")
+
+	fmt.Println("== 5. cancel, and illegal steps ==")
+	must(0, s.Cancel("o3"))
+	resta1 := must(s.Restaurant("resta1"))
+	fmt.Println("resta1 free capacity:", resta1.FreeCapacity())
+	check(resta1.FreeCapacity() == 15, "o3 capacity returned")
+	expectFail(s.Cancel("o1"))
+	expectFail(s.Deliver("o99"))
+	fmt.Println("served at resta1:", fmtMap(resta1.Served()))
+	check(fmtMap(resta1.Served()) == "{bendi_macaroni=3, samosa_pizza=2}", "served counts")
+
+	fmt.Println("== 6. a price change does not touch an old order ==")
+	o4 := book(s, "cust5", map[string]int{"king_burger": 1}, "most free capacity")
+	must(0, s.UpdatePrice("resta1", "king_burger", 99))
+	fmt.Printf("king_burger is now 99; %s total is still %d\n", o4.ID, o4.Total)
+	check(o4.Total == 15, "snapshot total")
+
+	fmt.Println("== 7. race: 16 threads order 1 idli each, capacity 4 ==")
+	race := NewFoodService(LowestPriceSelector{}, LeastDeliveriesAssigner{})
+	tiny := must(race.Onboard("tiny", map[string]int{"idli": 30}, 4))
+	start := make(chan struct{}) // all goroutines wait here, then go together
+	var wg sync.WaitGroup
+	var countMu sync.Mutex
+	ok, no := 0, 0
+	for i := 0; i &lt; 16; i++ {
+		wg.Add(1)
+		go func(c string) {
+			defer wg.Done()
+			&lt;-start
+			_, err := race.PlaceOrder(c, map[string]int{"idli": 1})
+			countMu.Lock()
+			if err == nil {
+				ok++
+			} else {
+				no++
+			}
+			countMu.Unlock()
+		}(fmt.Sprintf("c%d", i))
+	}
+	close(start)
+	wg.Wait()
+	fmt.Printf("accepted=%d rejected=%d free=%d\n", ok, no, tiny.FreeCapacity())
+	check(ok == 4 &amp;&amp; no == 12 &amp;&amp; tiny.FreeCapacity() == 0, "never over capacity")
+
+	fmt.Printf("ALL %d CHECKS PASSED\n", checks)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// ================= demo: run every feature and check the result
+
+static int checks = 0;
+
+static void check(bool ok, const char* what) {
+    if (!ok) { std::cout &lt;&lt; "FAILED: " &lt;&lt; what &lt;&lt; "\n"; std::exit(1); }
+    checks++;
+}
+
+template &lt;class F&gt;
+static void expectFail(F f) {
+    try {
+        f();
+        check(false, "should have failed");
+    } catch (const FoodException&amp; e) {
+        std::cout &lt;&lt; "rejected: " &lt;&lt; e.what() &lt;&lt; "\n";
+        checks++;
+    }
+}
+
+static Order&amp; book(FoodService&amp; s, const std::string&amp; customer, const Items&amp; items, const std::string&amp; rule) {
+    std::cout &lt;&lt; "BOOK " &lt;&lt; customer &lt;&lt; " " &lt;&lt; fmtMap(items) &lt;&lt; " (" &lt;&lt; rule &lt;&lt; ")\n";
+    Order&amp; o = s.placeOrder(customer, items);
+    std::cout &lt;&lt; "  -&gt; " &lt;&lt; o.id &lt;&lt; " at " &lt;&lt; o.restaurant-&gt;name &lt;&lt; " total=" &lt;&lt; o.total &lt;&lt; "\n";
+    return o;
+}
+
+// One worker of the race in step 7: order 1 idli and count the result.
+static void raceWorker(FoodService&amp; race, int i, Mutex&amp; countMu, int&amp; ok, int&amp; no) {
+    bool won = true;
+    try {
+        race.placeOrder("c" + std::to_string(i), {{"idli", 1}});
+    } catch (const FoodException&amp;) {
+        won = false;
+    }
+    LockGuard g(countMu);
+    if (won) ok++; else no++;
+}
+
+int main() {
+    std::cout &lt;&lt; "== 1. onboard two restaurants and one rider ==\n";
+    FoodService s(std::make_shared&lt;LowestPriceSelector&gt;(), std::make_shared&lt;LeastDeliveriesAssigner&gt;());
+    s.subscribe(std::make_shared&lt;EventLog&gt;());
+    s.onboard("resta1", {{"king_burger", 10}, {"samosa_pizza", 20}, {"alu_pasta", 19}}, 15);
+    s.onboard("resta2", {{"bendi_macaroni", 12}, {"samosa_pizza", 25}, {"alu_pasta", 17}}, 12);
+    s.updatePrice("resta1", "bendi_macaroni", 8);
+    s.updatePrice("resta1", "king_burger", 15);
+    s.addPartner("rider1");
+    std::cout &lt;&lt; s.restaurant("resta1").describe() &lt;&lt; "\n";
+    std::cout &lt;&lt; s.restaurant("resta2").describe() &lt;&lt; "\n";
+
+    std::cout &lt;&lt; "== 2. place orders: lowest price, then most free capacity ==\n";
+    Order&amp; o1 = book(s, "cust1", {{"bendi_macaroni", 3}, {"samosa_pizza", 2}}, "lowest price");
+    check(o1.restaurant-&gt;name == "resta1" &amp;&amp; o1.total == 64, "o1 at resta1 for 64");
+    Order&amp; o2 = book(s, "cust2", {{"alu_pasta", 3}}, "lowest price");
+    check(o2.restaurant-&gt;name == "resta2" &amp;&amp; o2.total == 51, "o2 at resta2 for 51");
+    s.setSelector(std::make_shared&lt;MaxCapacitySelector&gt;());
+    Order&amp; o3 = book(s, "cust3", {{"alu_pasta", 3}}, "most free capacity");
+    check(o3.restaurant-&gt;name == "resta1", "resta1 has 10 free, resta2 has 9");
+
+    std::cout &lt;&lt; "== 3. orders nobody can serve ==\n";
+    expectFail([&amp;] { s.placeOrder("cust4", {{"samosa_pizza", 13}}); });
+    expectFail([&amp;] { s.placeOrder("cust4", {{"dosa", 1}}); });
+    expectFail([&amp;] { s.placeOrder("cust4", {{"alu_pasta", 0}}); });
+
+    std::cout &lt;&lt; "== 4. food ready, but only one rider ==\n";
+    s.markReady("o1");
+    s.markReady("o2");
+    std::cout &lt;&lt; "waiting for a rider: " &lt;&lt; s.waitingForPartner() &lt;&lt; "\n";
+    check(s.order("o2").status() == OrderStatus::READY &amp;&amp; s.waitingForPartner() == 1, "o2 waits");
+    s.deliver("o1");
+    check(s.order("o2").status() == OrderStatus::PICKED_UP, "rider1 took o2 next");
+    s.deliver("o2");
+    std::cout &lt;&lt; "rider1 deliveries: " &lt;&lt; s.partner("rider1").deliveries() &lt;&lt; "\n";
+    check(s.partner("rider1").deliveries() == 2, "rider1 did 2 deliveries");
+
+    std::cout &lt;&lt; "== 5. cancel, and illegal steps ==\n";
+    s.cancel("o3");
+    std::cout &lt;&lt; "resta1 free capacity: " &lt;&lt; s.restaurant("resta1").freeCapacity() &lt;&lt; "\n";
+    check(s.restaurant("resta1").freeCapacity() == 15, "o3 capacity returned");
+    expectFail([&amp;] { s.cancel("o1"); });
+    expectFail([&amp;] { s.deliver("o99"); });
+    std::cout &lt;&lt; "served at resta1: " &lt;&lt; fmtMap(s.restaurant("resta1").served()) &lt;&lt; "\n";
+    check(s.restaurant("resta1").served() == Items{{"bendi_macaroni", 3}, {"samosa_pizza", 2}}, "served counts");
+
+    std::cout &lt;&lt; "== 6. a price change does not touch an old order ==\n";
+    Order&amp; o4 = book(s, "cust5", {{"king_burger", 1}}, "most free capacity");
+    s.updatePrice("resta1", "king_burger", 99);
+    std::cout &lt;&lt; "king_burger is now 99; " &lt;&lt; o4.id &lt;&lt; " total is still " &lt;&lt; o4.total &lt;&lt; "\n";
+    check(o4.total == 15, "snapshot total");
+
+    std::cout &lt;&lt; "== 7. race: 16 threads order 1 idli each, capacity 4 ==\n";
+    FoodService race(std::make_shared&lt;LowestPriceSelector&gt;(), std::make_shared&lt;LeastDeliveriesAssigner&gt;());
+    Restaurant&amp; tiny = race.onboard("tiny", {{"idli", 30}}, 4);
+    Mutex countMu;
+    int ok = 0, no = 0;
+#ifdef HAVE_STD_MUTEX
+    std::vector&lt;std::thread&gt; threads;
+    for (int i = 0; i &lt; 16; i++)
+        threads.emplace_back(raceWorker, std::ref(race), i, std::ref(countMu), std::ref(ok), std::ref(no));
+    for (std::thread&amp; t : threads) t.join();
+#else
+    for (int i = 0; i &lt; 16; i++) raceWorker(race, i, countMu, ok, no);   // no threads here: one after another
+#endif
+    std::cout &lt;&lt; "accepted=" &lt;&lt; ok &lt;&lt; " rejected=" &lt;&lt; no &lt;&lt; " free=" &lt;&lt; tiny.freeCapacity() &lt;&lt; "\n";
+    check(ok == 4 &amp;&amp; no == 12 &amp;&amp; tiny.freeCapacity() == 0, "never over capacity");
+
+    std::cout &lt;&lt; "ALL " &lt;&lt; checks &lt;&lt; " CHECKS PASSED\n";
+    return 0;
+}</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li>Steps 1 to 6 run every feature with the sample data from the Flipkart statement: two restaurants, one rider.</li>
+    <li><code>check</code> stops the program if a result is wrong. <code>expectFail</code> runs something that must fail and prints the error.</li>
+    <li>Step 7 starts 16 threads (goroutines in Go) at the same moment. Each orders 1 idli from a kitchen with capacity 4. Exactly 4 must win.</li>
+    <li>On the old Windows C++ compiler there are no threads, so step 7 runs the 16 workers one after another; on Linux it uses real threads. The output is the same.</li>
+  </ul>
+  <h3>How to build and run</h3>
+  <p>Each program prints the same lines. The last line counts the checks that passed.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre class="terminal"><code>$ javac -d out Main.java &amp;&amp; java -cp out Main
+== 1. onboard two restaurants and one rider ==
+resta1 menu={alu_pasta=19, bendi_macaroni=8, king_burger=15, samosa_pizza=20} capacity=15 inUse=0
+resta2 menu={alu_pasta=17, bendi_macaroni=12, samosa_pizza=25} capacity=12 inUse=0
+== 2. place orders: lowest price, then most free capacity ==
+BOOK cust1 {bendi_macaroni=3, samosa_pizza=2} (lowest price)
+  [event] o1 PLACED -&gt; ACCEPTED
+  -&gt; o1 at resta1 total=64
+BOOK cust2 {alu_pasta=3} (lowest price)
+  [event] o2 PLACED -&gt; ACCEPTED
+  -&gt; o2 at resta2 total=51
+BOOK cust3 {alu_pasta=3} (most free capacity)
+  [event] o3 PLACED -&gt; ACCEPTED
+  -&gt; o3 at resta1 total=57
+== 3. orders nobody can serve ==
+rejected: no restaurant can serve {samosa_pizza=13} now
+rejected: no restaurant can serve {dosa=1} now
+rejected: bad items {alu_pasta=0}
+== 4. food ready, but only one rider ==
+  [event] o1 ACCEPTED -&gt; READY
+  [event] o1 READY -&gt; PICKED_UP
+  [event] o2 ACCEPTED -&gt; READY
+waiting for a rider: 1
+  [event] o1 PICKED_UP -&gt; DELIVERED
+  [event] o2 READY -&gt; PICKED_UP
+  [event] o2 PICKED_UP -&gt; DELIVERED
+rider1 deliveries: 2
+== 5. cancel, and illegal steps ==
+  [event] o3 ACCEPTED -&gt; CANCELLED
+resta1 free capacity: 15
+rejected: order o1: DELIVERED -&gt; CANCELLED not allowed
+rejected: unknown order o99
+served at resta1: {bendi_macaroni=3, samosa_pizza=2}
+== 6. a price change does not touch an old order ==
+BOOK cust5 {king_burger=1} (most free capacity)
+  [event] o4 PLACED -&gt; ACCEPTED
+  -&gt; o4 at resta1 total=15
+king_burger is now 99; o4 total is still 15
+== 7. race: 16 threads order 1 idli each, capacity 4 ==
+accepted=4 rejected=12 free=0
+ALL 15 CHECKS PASSED</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre class="terminal"><code>$ go run .
+== 1. onboard two restaurants and one rider ==
+resta1 menu={alu_pasta=19, bendi_macaroni=8, king_burger=15, samosa_pizza=20} capacity=15 inUse=0
+resta2 menu={alu_pasta=17, bendi_macaroni=12, samosa_pizza=25} capacity=12 inUse=0
+== 2. place orders: lowest price, then most free capacity ==
+BOOK cust1 {bendi_macaroni=3, samosa_pizza=2} (lowest price)
+  [event] o1 PLACED -&gt; ACCEPTED
+  -&gt; o1 at resta1 total=64
+BOOK cust2 {alu_pasta=3} (lowest price)
+  [event] o2 PLACED -&gt; ACCEPTED
+  -&gt; o2 at resta2 total=51
+BOOK cust3 {alu_pasta=3} (most free capacity)
+  [event] o3 PLACED -&gt; ACCEPTED
+  -&gt; o3 at resta1 total=57
+== 3. orders nobody can serve ==
+rejected: no restaurant can serve {samosa_pizza=13} now
+rejected: no restaurant can serve {dosa=1} now
+rejected: bad items {alu_pasta=0}
+== 4. food ready, but only one rider ==
+  [event] o1 ACCEPTED -&gt; READY
+  [event] o1 READY -&gt; PICKED_UP
+  [event] o2 ACCEPTED -&gt; READY
+waiting for a rider: 1
+  [event] o1 PICKED_UP -&gt; DELIVERED
+  [event] o2 READY -&gt; PICKED_UP
+  [event] o2 PICKED_UP -&gt; DELIVERED
+rider1 deliveries: 2
+== 5. cancel, and illegal steps ==
+  [event] o3 ACCEPTED -&gt; CANCELLED
+resta1 free capacity: 15
+rejected: order o1: DELIVERED -&gt; CANCELLED not allowed
+rejected: unknown order o99
+served at resta1: {bendi_macaroni=3, samosa_pizza=2}
+== 6. a price change does not touch an old order ==
+BOOK cust5 {king_burger=1} (most free capacity)
+  [event] o4 PLACED -&gt; ACCEPTED
+  -&gt; o4 at resta1 total=15
+king_burger is now 99; o4 total is still 15
+== 7. race: 16 threads order 1 idli each, capacity 4 ==
+accepted=4 rejected=12 free=0
+ALL 15 CHECKS PASSED</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre class="terminal"><code>$ g++ -std=c++14 -Wall -Wextra main.cpp -o main &amp;&amp; ./main      # Windows, MinGW g++ 6.3 (no threads)
+$ g++ -std=c++14 -Wall -Wextra -pthread -DHAVE_STD_MUTEX main.cpp -o main &amp;&amp; ./main   # Linux, real threads
+(both print the same lines)
+== 1. onboard two restaurants and one rider ==
+resta1 menu={alu_pasta=19, bendi_macaroni=8, king_burger=15, samosa_pizza=20} capacity=15 inUse=0
+resta2 menu={alu_pasta=17, bendi_macaroni=12, samosa_pizza=25} capacity=12 inUse=0
+== 2. place orders: lowest price, then most free capacity ==
+BOOK cust1 {bendi_macaroni=3, samosa_pizza=2} (lowest price)
+  [event] o1 PLACED -&gt; ACCEPTED
+  -&gt; o1 at resta1 total=64
+BOOK cust2 {alu_pasta=3} (lowest price)
+  [event] o2 PLACED -&gt; ACCEPTED
+  -&gt; o2 at resta2 total=51
+BOOK cust3 {alu_pasta=3} (most free capacity)
+  [event] o3 PLACED -&gt; ACCEPTED
+  -&gt; o3 at resta1 total=57
+== 3. orders nobody can serve ==
+rejected: no restaurant can serve {samosa_pizza=13} now
+rejected: no restaurant can serve {dosa=1} now
+rejected: bad items {alu_pasta=0}
+== 4. food ready, but only one rider ==
+  [event] o1 ACCEPTED -&gt; READY
+  [event] o1 READY -&gt; PICKED_UP
+  [event] o2 ACCEPTED -&gt; READY
+waiting for a rider: 1
+  [event] o1 PICKED_UP -&gt; DELIVERED
+  [event] o2 READY -&gt; PICKED_UP
+  [event] o2 PICKED_UP -&gt; DELIVERED
+rider1 deliveries: 2
+== 5. cancel, and illegal steps ==
+  [event] o3 ACCEPTED -&gt; CANCELLED
+resta1 free capacity: 15
+rejected: order o1: DELIVERED -&gt; CANCELLED not allowed
+rejected: unknown order o99
+served at resta1: {bendi_macaroni=3, samosa_pizza=2}
+== 6. a price change does not touch an old order ==
+BOOK cust5 {king_burger=1} (most free capacity)
+  [event] o4 PLACED -&gt; ACCEPTED
+  -&gt; o4 at resta1 total=15
+king_burger is now 99; o4 total is still 15
+== 7. race: 16 threads order 1 idli each, capacity 4 ==
+accepted=4 rejected=12 free=0
+ALL 15 CHECKS PASSED</code></pre>
+    </div>
+  </div>
+  <div class="callout note"><p><b>About the C++ build:</b> the Windows compiler used here (MinGW g++ 6.3) has no <code>std::mutex</code> or <code>std::thread</code>. So on Windows the lock is an empty class with the same <code>lock()</code>/<code>unlock()</code>, and the race in step 7 runs one worker at a time. The Linux build (<code>-pthread -DHAVE_STD_MUTEX</code>) uses real locks and real threads. It was compiled with g++ 13.3 and run several times, also under ThreadSanitizer (a tool that reports data races): all 15 checks passed and no race was reported.</p></div>

@@ -1,0 +1,1236 @@
+<h3 id="code-part4">Part 4: catalogue and service</h3>
+  <p>The train catalogue with the station index, and <code>ReservationService</code>, the front door.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p><b>ReservationService.java</b>: catalogue and service.</p>
+<pre><code class="language-java">import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicLong;
+
+/** Read-mostly catalogue with a reverse index station -&gt; trains. */
+final class TrainCatalog {
+    private final Map&lt;String, Train&gt; trains = new HashMap&lt;&gt;();
+    private final Map&lt;String, Set&lt;String&gt;&gt; byStation = new HashMap&lt;&gt;();
+
+    synchronized void add(Train t) {
+        trains.put(t.number(), t);
+        for (Station s : t.route().stops()) byStation.computeIfAbsent(s.code(), k -&gt; new HashSet&lt;&gt;()).add(t.number());
+    }
+
+    synchronized Train get(String number) {
+        Train t = trains.get(number);
+        if (t == null) throw new IllegalArgumentException("no train " + number);
+        return t;
+    }
+
+    /** Intersect the two stations' train sets, then keep trains that visit `from` before `to`. */
+    synchronized List&lt;Train&gt; between(String from, String to) {
+        Set&lt;String&gt; a = byStation.getOrDefault(from, Set.of()), b = byStation.getOrDefault(to, Set.of());
+        List&lt;Train&gt; out = new ArrayList&lt;&gt;();
+        for (String n : a) if (b.contains(n) &amp;&amp; trains.get(n).route().serves(from, to)) out.add(trains.get(n));
+        out.sort((x, y) -&gt; x.number().compareTo(y.number()));
+        return out;
+    }
+}
+
+final class ReservationService {
+    static final int MAX_GENERAL = 6, MAX_TATKAL = 4;
+
+    private final TrainCatalog catalog;
+    private final Clock clock;
+    private final FareRule fares;
+    private final BerthPicker picker;
+    private final Map&lt;String, JourneyInventory&gt; inventories = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Booking&gt; bookings = new ConcurrentHashMap&lt;&gt;();
+    private final List&lt;BookingListener&gt; listeners = new CopyOnWriteArrayList&lt;&gt;();
+    private final AtomicLong pnrSeq = new AtomicLong(4_000_000_000L);
+
+    ReservationService(TrainCatalog catalog, Clock clock, FareRule fares, BerthPicker picker) {
+        this.catalog = catalog; this.clock = clock; this.fares = fares; this.picker = picker;
+    }
+
+    void addListener(BookingListener l) { listeners.add(l); }
+
+    List&lt;Train&gt; search(String from, String to) { return catalog.between(from, to); }
+
+    Availability availability(String trainNo, LocalDate date, String cls, String from, String to) {
+        Train t = catalog.get(trainNo);
+        requireServes(t, from, to);
+        return inventory(t, cls, date).availability(t.route().indexOf(from), t.route().indexOf(to));
+    }
+
+    Booking book(String userId, String trainNo, LocalDate date, String cls, String from, String to,
+                 Quota quota, List&lt;Passenger&gt; passengers) {
+        Train t = catalog.get(trainNo);
+        requireServes(t, from, to);
+        TrainClass tc = trainClass(t, cls);
+        int max = quota == Quota.TATKAL ? MAX_TATKAL : MAX_GENERAL;
+        if (passengers.isEmpty() || passengers.size() &gt; max) throw new IllegalArgumentException("1.." + max + " passengers");
+        LocalDateTime now = clock.now();
+        if (!now.isBefore(date.atStartOfDay())) throw new BookingClosedException("train has left");
+        if (quota == Quota.TATKAL &amp;&amp; now.isBefore(tatkalOpens(tc, date)))
+            throw new BookingClosedException("tatkal opens at " + tatkalOpens(tc, date));
+        int a = t.route().indexOf(from), b = t.route().indexOf(to);
+        long fare = fares.fare(tc, t.route().km(a, b), quota) * passengers.size();
+        Booking booking = new Booking(String.valueOf(pnrSeq.incrementAndGet()), userId, trainNo, date, cls,
+                from, to, a, b, quota, fare, passengers);
+        List&lt;StatusEvent&gt; events = inventory(t, cls, date).allocate(booking); // throws NoSeatsException
+        bookings.put(booking.pnr, booking);
+        publish(events);
+        return booking;
+    }
+
+    Booking cancel(String pnr) {
+        Booking b = bookings.get(pnr);
+        if (b == null) throw new IllegalArgumentException("no PNR " + pnr);
+        Train t = catalog.get(b.trainNo);
+        publish(inventory(t, b.classCode, b.date).cancel(b));
+        return b;
+    }
+
+    Booking pnr(String pnr) { return bookings.get(pnr); }
+
+    JourneyInventory inventoryFor(String trainNo, String cls, LocalDate date) {
+        return inventory(catalog.get(trainNo), cls, date);
+    }
+
+    /** AC classes open at 10:00, non-AC at 11:00, one day before the journey. */
+    static LocalDateTime tatkalOpens(TrainClass tc, LocalDate date) {
+        return date.minusDays(1).atTime(tc.ac() ? LocalTime.of(10, 0) : LocalTime.of(11, 0));
+    }
+
+    private JourneyInventory inventory(Train t, String cls, LocalDate date) {
+        TrainClass tc = trainClass(t, cls);
+        return inventories.computeIfAbsent(t.number() + "|" + date + "|" + cls, k -&gt; new JourneyInventory(t, tc, date, picker));
+    }
+
+    private static TrainClass trainClass(Train t, String cls) {
+        TrainClass tc = t.classes().get(cls);
+        if (tc == null) throw new IllegalArgumentException("no class " + cls + " on " + t.number());
+        return tc;
+    }
+
+    private static void requireServes(Train t, String from, String to) {
+        if (!t.route().serves(from, to)) throw new IllegalArgumentException(t.number() + " does not run " + from + "-&gt;" + to);
+    }
+
+    /** Called after the inventory lock is released: a slow SMS gateway never blocks booking. */
+    private void publish(List&lt;StatusEvent&gt; events) {
+        for (StatusEvent e : events)
+            for (BookingListener l : listeners) l.onStatusChange(e.booking(), e.ticket(), e.before(), e.after());
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p><b>main.go</b>, part 4 of 5.</p>
+<pre><code class="language-go">// ================= Catalogue and service =================
+
+// TrainCatalog is read-mostly, with a reverse index station -&gt; trains.
+type TrainCatalog struct {
+	mu        sync.RWMutex
+	trains    map[string]*Train
+	byStation map[string]map[string]bool
+}
+
+func NewTrainCatalog() *TrainCatalog {
+	return &amp;TrainCatalog{trains: map[string]*Train{}, byStation: map[string]map[string]bool{}}
+}
+
+func (c *TrainCatalog) Add(t *Train) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.trains[t.Number] = t
+	for _, s := range t.Route.stops {
+		if c.byStation[s.Code] == nil {
+			c.byStation[s.Code] = map[string]bool{}
+		}
+		c.byStation[s.Code][t.Number] = true
+	}
+}
+
+func (c *TrainCatalog) Get(number string) (*Train, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	t, ok := c.trains[number]
+	if !ok {
+		return nil, &amp;InvalidError{"no train " + number}
+	}
+	return t, nil
+}
+
+// Between intersects the two stations' train sets, then keeps trains that visit from before to.
+func (c *TrainCatalog) Between(from, to string) []*Train {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var out []*Train
+	for n := range c.byStation[from] {
+		if c.byStation[to][n] &amp;&amp; c.trains[n].Route.Serves(from, to) {
+			out = append(out, c.trains[n])
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Number &lt; out[j].Number })
+	return out
+}
+
+const MaxGeneral, MaxTatkal = 6, 4
+
+type ReservationService struct {
+	catalog *TrainCatalog
+	clock   Clock
+	fares   FareRule
+	picker  BerthPicker
+
+	mu          sync.Mutex // guards the three fields below (not the seats)
+	inventories map[string]*JourneyInventory
+	bookings    map[string]*Booking
+	listeners   []BookingListener
+	pnrSeq      atomic.Int64
+}
+
+func NewReservationService(c *TrainCatalog, clock Clock, fares FareRule, picker BerthPicker) *ReservationService {
+	s := &amp;ReservationService{catalog: c, clock: clock, fares: fares, picker: picker,
+		inventories: map[string]*JourneyInventory{}, bookings: map[string]*Booking{}}
+	s.pnrSeq.Store(4_000_000_000)
+	return s
+}
+
+func (s *ReservationService) AddListener(l BookingListener) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.listeners = append(s.listeners, l)
+}
+
+func (s *ReservationService) Search(from, to string) []*Train { return s.catalog.Between(from, to) }
+
+func (s *ReservationService) Availability(trainNo string, date time.Time, cls, from, to string) (Availability, error) {
+	t, err := s.catalog.Get(trainNo)
+	if err == nil {
+		err = requireServes(t, from, to)
+	}
+	var inv *JourneyInventory
+	if err == nil {
+		inv, err = s.inventory(t, cls, date)
+	}
+	if err != nil {
+		return Availability{}, err
+	}
+	return inv.Availability(t.Route.IndexOf(from), t.Route.IndexOf(to)), nil
+}
+
+func (s *ReservationService) Book(userID, trainNo string, date time.Time, cls, from, to string,
+	quota Quota, passengers []Passenger) (*Booking, error) {
+	t, err := s.catalog.Get(trainNo)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireServes(t, from, to); err != nil {
+		return nil, err
+	}
+	tc, err := trainClass(t, cls)
+	if err != nil {
+		return nil, err
+	}
+	max := MaxGeneral
+	if quota == Tatkal {
+		max = MaxTatkal
+	}
+	if len(passengers) == 0 || len(passengers) &gt; max {
+		return nil, &amp;InvalidError{fmt.Sprintf("1..%d passengers", max)}
+	}
+	now := s.clock.Now()
+	if !now.Before(date) { // date is midnight at the start of the journey day
+		return nil, &amp;BookingClosedError{"train has left"}
+	}
+	if opens := TatkalOpens(tc, date); quota == Tatkal &amp;&amp; now.Before(opens) {
+		return nil, &amp;BookingClosedError{"tatkal opens at " + opens.Format("2006-01-02T15:04")}
+	}
+	a, b := t.Route.IndexOf(from), t.Route.IndexOf(to)
+	booking := &amp;Booking{PNR: fmt.Sprint(s.pnrSeq.Add(1)), UserID: userID, TrainNo: trainNo, Date: date,
+		ClassCode: cls, From: from, To: to, FromIdx: a, ToIdx: b, Quota: quota,
+		Fare: s.fares.Fare(tc, t.Route.Km(a, b), quota) * int64(len(passengers))}
+	for _, p := range passengers {
+		booking.Tickets = append(booking.Tickets, &amp;PassengerTicket{Passenger: p, Booking: booking})
+	}
+	inv, _ := s.inventory(t, cls, date)
+	events, err := inv.Allocate(booking)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	s.bookings[booking.PNR] = booking
+	s.mu.Unlock()
+	s.publish(events)
+	return booking, nil
+}
+
+func (s *ReservationService) Cancel(pnr string) (*Booking, error) {
+	s.mu.Lock()
+	b, ok := s.bookings[pnr]
+	s.mu.Unlock()
+	if !ok {
+		return nil, &amp;InvalidError{"no PNR " + pnr}
+	}
+	t, _ := s.catalog.Get(b.TrainNo)
+	inv, _ := s.inventory(t, b.ClassCode, b.Date)
+	s.publish(inv.Cancel(b))
+	return b, nil
+}
+
+func (s *ReservationService) InventoryFor(trainNo, cls string, date time.Time) *JourneyInventory {
+	t, _ := s.catalog.Get(trainNo)
+	inv, _ := s.inventory(t, cls, date)
+	return inv
+}
+
+// TatkalOpens: AC classes open at 10:00, non-AC at 11:00, one day before the journey.
+func TatkalOpens(tc *TrainClass, date time.Time) time.Time {
+	hour := 11
+	if tc.AC {
+		hour = 10
+	}
+	return date.AddDate(0, 0, -1).Add(time.Duration(hour) * time.Hour)
+}
+
+// inventory finds or creates the one inventory of this train + date + class.
+func (s *ReservationService) inventory(t *Train, cls string, date time.Time) (*JourneyInventory, error) {
+	tc, err := trainClass(t, cls)
+	if err != nil {
+		return nil, err
+	}
+	key := t.Number + "|" + date.Format("2006-01-02") + "|" + cls
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	inv, ok := s.inventories[key]
+	if !ok {
+		inv = NewJourneyInventory(tc, s.picker)
+		s.inventories[key] = inv
+	}
+	return inv, nil
+}
+
+func trainClass(t *Train, cls string) (*TrainClass, error) {
+	tc, ok := t.Classes[cls]
+	if !ok {
+		return nil, &amp;InvalidError{"no class " + cls + " on " + t.Number}
+	}
+	return tc, nil
+}
+
+func requireServes(t *Train, from, to string) error {
+	if !t.Route.Serves(from, to) {
+		return &amp;InvalidError{t.Number + " does not run " + from + "-&gt;" + to}
+	}
+	return nil
+}
+
+// publish runs after the inventory lock is released: a slow SMS gateway never blocks booking.
+func (s *ReservationService) publish(events []StatusEvent) {
+	s.mu.Lock()
+	ls := append([]BookingListener(nil), s.listeners...)
+	s.mu.Unlock()
+	for _, e := range events {
+		for _, l := range ls {
+			l.OnStatusChange(e.Booking, e.Ticket, e.Before, e.After)
+		}
+	}
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p><b>main.cpp</b>, part 4 of 5.</p>
+<pre><code class="language-cpp">// ================= Catalogue and service =================
+
+// Read-mostly catalogue with a reverse index station -&gt; trains.
+class TrainCatalog {
+public:
+    void add(std::shared_ptr&lt;Train&gt; t) {
+        LockGuard g(mu_);
+        trains_[t-&gt;number] = t;
+        for (const Station&amp; s : t-&gt;route.stops()) byStation_[s.code].insert(t-&gt;number);
+    }
+    std::shared_ptr&lt;Train&gt; get(const std::string&amp; number) const {
+        LockGuard g(mu_);
+        auto it = trains_.find(number);
+        if (it == trains_.end()) throw InvalidError("no train " + number);
+        return it-&gt;second;
+    }
+    // Intersect the two stations' train sets, then keep trains that visit `from` before `to`.
+    std::vector&lt;std::shared_ptr&lt;Train&gt;&gt; between(const std::string&amp; from, const std::string&amp; to) const {
+        LockGuard g(mu_);
+        std::vector&lt;std::shared_ptr&lt;Train&gt;&gt; out;
+        auto a = byStation_.find(from), b = byStation_.find(to);
+        if (a == byStation_.end() || b == byStation_.end()) return out;
+        for (const std::string&amp; n : a-&gt;second)   // std::set is sorted, so the output is sorted too
+            if (b-&gt;second.count(n) &amp;&amp; trains_.at(n)-&gt;route.serves(from, to)) out.push_back(trains_.at(n));
+        return out;
+    }
+private:
+    mutable Mutex mu_;
+    std::map&lt;std::string, std::shared_ptr&lt;Train&gt;&gt; trains_;
+    std::map&lt;std::string, std::set&lt;std::string&gt;&gt; byStation_;
+};
+
+class ReservationService {
+public:
+    static const int MAX_GENERAL = 6, MAX_TATKAL = 4;
+
+    ReservationService(TrainCatalog&amp; catalog, const Clock&amp; clock, const FareRule&amp; fares, const BerthPicker&amp; picker)
+        : catalog_(catalog), clock_(clock), fares_(fares), picker_(picker), pnrSeq_(4000000000LL) {}
+
+    void addListener(BookingListener* l) { LockGuard g(mu_); listeners_.push_back(l); }
+
+    std::vector&lt;std::shared_ptr&lt;Train&gt;&gt; search(const std::string&amp; from, const std::string&amp; to) const {
+        return catalog_.between(from, to);
+    }
+
+    Availability availability(const std::string&amp; trainNo, long long date, const std::string&amp; cls,
+                              const std::string&amp; from, const std::string&amp; to) {
+        std::shared_ptr&lt;Train&gt; t = catalog_.get(trainNo);
+        requireServes(*t, from, to);
+        return inventory(*t, cls, date).availability(t-&gt;route.indexOf(from), t-&gt;route.indexOf(to));
+    }
+
+    std::shared_ptr&lt;Booking&gt; book(const std::string&amp; userId, const std::string&amp; trainNo, long long date,
+                                  const std::string&amp; cls, const std::string&amp; from, const std::string&amp; to,
+                                  Quota quota, const std::vector&lt;Passenger&gt;&amp; passengers) {
+        std::shared_ptr&lt;Train&gt; t = catalog_.get(trainNo);
+        requireServes(*t, from, to);
+        const TrainClass&amp; tc = trainClass(*t, cls);
+        int max = quota == Quota::TATKAL ? MAX_TATKAL : MAX_GENERAL;
+        if (passengers.empty() || (int)passengers.size() &gt; max) throw InvalidError("1.." + std::to_string(max) + " passengers");
+        long long now = clock_.now();
+        if (now &gt;= date) throw BookingClosedError("train has left");
+        if (quota == Quota::TATKAL &amp;&amp; now &lt; tatkalOpens(tc, date))
+            throw BookingClosedError("tatkal opens at " + formatTime(tatkalOpens(tc, date)));
+        int a = t-&gt;route.indexOf(from), b = t-&gt;route.indexOf(to);
+        std::shared_ptr&lt;Booking&gt; bk = std::make_shared&lt;Booking&gt;();
+        bk-&gt;pnr = std::to_string(++pnrSeq_);
+        bk-&gt;userId = userId; bk-&gt;trainNo = trainNo; bk-&gt;date = date; bk-&gt;classCode = cls;
+        bk-&gt;from = from; bk-&gt;to = to; bk-&gt;fromIdx = a; bk-&gt;toIdx = b; bk-&gt;quota = quota;
+        bk-&gt;fare = fares_.fare(tc, t-&gt;route.km(a, b), quota) * (long long)passengers.size();
+        for (const Passenger&amp; p : passengers) {
+            PassengerTicket ticket;
+            ticket.passenger = p;
+            ticket.booking = bk.get();
+            bk-&gt;tickets.push_back(ticket);
+        }
+        std::vector&lt;StatusEvent&gt; events = inventory(*t, cls, date).allocate(*bk);   // throws NoSeatsError
+        { LockGuard g(mu_); bookings_[bk-&gt;pnr] = bk; }
+        publish(events);
+        return bk;
+    }
+
+    std::shared_ptr&lt;Booking&gt; cancel(const std::string&amp; pnr) {
+        std::shared_ptr&lt;Booking&gt; b;
+        {
+            LockGuard g(mu_);
+            auto it = bookings_.find(pnr);
+            if (it == bookings_.end()) throw InvalidError("no PNR " + pnr);
+            b = it-&gt;second;
+        }
+        std::shared_ptr&lt;Train&gt; t = catalog_.get(b-&gt;trainNo);
+        publish(inventory(*t, b-&gt;classCode, b-&gt;date).cancel(*b));
+        return b;
+    }
+
+    JourneyInventory&amp; inventoryFor(const std::string&amp; trainNo, const std::string&amp; cls, long long date) {
+        return inventory(*catalog_.get(trainNo), cls, date);
+    }
+
+    // AC classes open at 10:00, non-AC at 11:00, one day before the journey.
+    static long long tatkalOpens(const TrainClass&amp; tc, long long date) { return date - DAY + (tc.ac ? 10 : 11) * 60; }
+
+private:
+    // Finds or creates the one inventory of this train + date + class.
+    JourneyInventory&amp; inventory(const Train&amp; t, const std::string&amp; cls, long long date) {
+        const TrainClass&amp; tc = trainClass(t, cls);
+        std::string key = t.number + "|" + std::to_string(date / DAY) + "|" + cls;
+        LockGuard g(mu_);
+        std::unique_ptr&lt;JourneyInventory&gt;&amp; slot = inventories_[key];
+        if (!slot) slot.reset(new JourneyInventory(tc, picker_));
+        return *slot;
+    }
+    static const TrainClass&amp; trainClass(const Train&amp; t, const std::string&amp; cls) {
+        auto it = t.classes.find(cls);
+        if (it == t.classes.end()) throw InvalidError("no class " + cls + " on " + t.number);
+        return it-&gt;second;
+    }
+    static void requireServes(const Train&amp; t, const std::string&amp; from, const std::string&amp; to) {
+        if (!t.route.serves(from, to)) throw InvalidError(t.number + " does not run " + from + "-&gt;" + to);
+    }
+    // Called after the inventory lock is released: a slow SMS gateway never blocks booking.
+    void publish(const std::vector&lt;StatusEvent&gt;&amp; events) {
+        std::vector&lt;BookingListener*&gt; ls;
+        { LockGuard g(mu_); ls = listeners_; }
+        for (const StatusEvent&amp; e : events)
+            for (BookingListener* l : ls) l-&gt;onStatusChange(*e.booking, *e.ticket, e.before, e.after);
+    }
+
+    TrainCatalog&amp; catalog_;
+    const Clock&amp; clock_;
+    const FareRule&amp; fares_;
+    const BerthPicker&amp; picker_;
+    Mutex mu_;   // guards the maps and the listener list (not the seats)
+    std::map&lt;std::string, std::unique_ptr&lt;JourneyInventory&gt;&gt; inventories_;
+    std::map&lt;std::string, std::shared_ptr&lt;Booking&gt;&gt; bookings_;
+    std::vector&lt;BookingListener*&gt; listeners_;
+    std::atomic&lt;long long&gt; pnrSeq_;
+};</code></pre>
+    </div>
+  </div>
+  <h3 id="code-part5">Part 5: the demo and the race tests</h3>
+  <p>Nine scenes and 27 checks, including the 100-user tatkal rush and the 300-booking race.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p><b>Main.java</b>: the demo.</p>
+<pre><code class="language-java">import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class Main {
+    static int checks = 0;
+
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError("FAILED: " + what);
+        checks++;
+    }
+
+    static void expectThrows(Class&lt;? extends RuntimeException&gt; type, Runnable r, String what) {
+        try {
+            r.run();
+        } catch (RuntimeException e) {
+            check(type.isInstance(e), what + " (got " + e.getClass().getSimpleName() + ")");
+            System.out.println("  rejected as expected: " + e.getMessage());
+            return;
+        }
+        throw new AssertionError("FAILED: expected " + type.getSimpleName() + " for " + what);
+    }
+
+    static Station st(String code, int km) { return new Station(code, code, km); }
+
+    /** 3A coach B1: berths 1-4 and 8 general, 5-6 tatkal quota, 7 side-lower sold as two RAC halves. */
+    static TrainClass coach() {
+        List&lt;Berth&gt; b = List.of(
+                new Berth(1, BerthType.LOWER, Quota.GENERAL, false), new Berth(2, BerthType.MIDDLE, Quota.GENERAL, false),
+                new Berth(3, BerthType.UPPER, Quota.GENERAL, false), new Berth(4, BerthType.LOWER, Quota.GENERAL, false),
+                new Berth(5, BerthType.MIDDLE, Quota.TATKAL, false), new Berth(6, BerthType.UPPER, Quota.TATKAL, false),
+                new Berth(7, BerthType.SIDE_LOWER, Quota.GENERAL, true), new Berth(8, BerthType.SIDE_UPPER, Quota.GENERAL, false));
+        return new TrainClass("3A", true, b, 3, 250);
+    }
+
+    static Passenger p(String name) { return new Passenger(name, 30, null); }
+
+    static boolean allHave(Booking b, Status status) {
+        for (PassengerTicket t : b.tickets()) if (t.status != status) return false;
+        return true;
+    }
+
+    static String show(Booking b) {
+        StringBuilder s = new StringBuilder("  PNR " + b.pnr + " " + b.from + "-&gt;" + b.to + " Rs " + b.fare + ":");
+        for (PassengerTicket t : b.tickets()) s.append(" ").append(t.passenger.name()).append("=").append(t.describe());
+        return s.toString();
+    }
+
+    public static void main(String[] args) throws Exception {
+        Station ndls = st("NDLS", 0), agc = st("AGC", 195), gwl = st("GWL", 313), bpl = st("BPL", 701), ngp = st("NGP", 1091);
+        TrainCatalog catalog = new TrainCatalog();
+        catalog.add(new Train("12627", "Dojo Express", new Route(List.of(ndls, agc, gwl, bpl, ngp)), Map.of("3A", coach())));
+        catalog.add(new Train("12001", "Dojo Shatabdi", new Route(List.of(ndls, agc, gwl, bpl)), Map.of("3A", coach())));
+        catalog.add(new Train("12951", "Dojo Rajdhani", new Route(List.of(ndls, st("KOTA", 465), st("BCT", 1386))), Map.of("3A", coach())));
+
+        ManualClock clock = new ManualClock(LocalDateTime.of(2026, 12, 1, 9, 0));
+        FareRule fares = new TatkalSurcharge(new DistanceFare(), 30, 400, 500);
+        ReservationService irctc = new ReservationService(catalog, clock, fares, new PreferenceBestFitPicker());
+        List&lt;String&gt; sms = new ArrayList&lt;&gt;();
+        irctc.addListener((b, t, before, after) -&gt; sms.add(t.passenger.name() + ": " + before + " -&gt; " + after));
+        LocalDate day = LocalDate.of(2026, 12, 10);
+        String T = "12627";
+
+        System.out.println("== 1. search and availability ==");
+        List&lt;String&gt; found = new ArrayList&lt;&gt;();
+        for (Train t : irctc.search("NDLS", "BPL")) found.add(t.number());
+        System.out.println("  trains NDLS-&gt;BPL: " + String.join(", ", found));
+        check(found.equals(List.of("12001", "12627")), "search uses the station index and stop order");
+        check(irctc.search("BPL", "NDLS").isEmpty(), "direction matters");
+        Availability a0 = irctc.availability(T, day, "3A", "NDLS", "NGP");
+        System.out.println("  12627 3A NDLS-&gt;NGP: " + a0.display() + ", tatkal " + a0.tatkal() + ", RAC halves " + a0.racFree());
+        check(a0.general() == 5 &amp;&amp; a0.tatkal() == 2 &amp;&amp; a0.racFree() == 2, "fresh coach counts");
+
+        System.out.println("== 2. one berth, two passengers (segment reuse) ==");
+        Booking alice = irctc.book("u1", T, day, "3A", "NDLS", "GWL", Quota.GENERAL, List.of(new Passenger("Alice", 34, BerthType.LOWER)));
+        Booking bob = irctc.book("u2", T, day, "3A", "GWL", "NGP", Quota.GENERAL, List.of(p("Bob")));
+        System.out.println(show(alice));
+        System.out.println(show(bob));
+        check(alice.tickets().get(0).berth.no() == 1 &amp;&amp; bob.tickets().get(0).berth.no() == 1, "best fit puts Bob on Alice's berth");
+        check(alice.fare == 782 &amp;&amp; bob.fare == 1945, "distance fare: 313 km and 778 km at Rs 2.50");
+        check(irctc.availability(T, day, "3A", "NDLS", "NGP").general() == 4, "berth 1 is now full end to end");
+
+        System.out.println("== 3. general quota runs out: CNF, then RAC, then WL ==");
+        Booking family = irctc.book("u3", T, day, "3A", "NDLS", "NGP", Quota.GENERAL,
+                List.of(p("Chitra"), p("Chirag"), p("Chetan"), p("Chhavi")));
+        Booking rac = irctc.book("u4", T, day, "3A", "NDLS", "NGP", Quota.GENERAL, List.of(p("Dev"), p("Esha")));
+        Booking wl = irctc.book("u5", T, day, "3A", "NDLS", "NGP", Quota.GENERAL, List.of(p("Farah"), p("Gopal")));
+        for (Booking b : List.of(family, rac, wl)) System.out.println(show(b));
+        check(allHave(family, Status.CNF), "family confirmed");
+        check(rac.tickets().get(0).describe().equals("RAC 1 (B1-7)") &amp;&amp; rac.tickets().get(1).describe().equals("RAC 2 (B1-7)"), "two RAC halves of berth 7");
+        check(wl.tickets().get(0).describe().equals("WL 1") &amp;&amp; wl.tickets().get(1).describe().equals("WL 2"), "waitlist numbers");
+        System.out.println("  display now: " + irctc.availability(T, day, "3A", "NDLS", "NGP").display());
+
+        System.out.println("== 4. all or nothing: 2 passengers, 1 waitlist place left ==");
+        expectThrows(NoSeatsException.class, () -&gt; irctc.book("u6", T, day, "3A", "NDLS", "NGP", Quota.GENERAL,
+                List.of(p("Jay"), p("Kiran"))), "second passenger does not fit");
+        check(irctc.availability(T, day, "3A", "NDLS", "NGP").waitlisted() == 2, "Jay's WL 3 was rolled back");
+        Booking hari = irctc.book("u7", T, day, "3A", "NDLS", "NGP", Quota.GENERAL, List.of(p("Hari")));
+        System.out.println(show(hari));
+        expectThrows(NoSeatsException.class, () -&gt; irctc.book("u8", T, day, "3A", "NDLS", "NGP", Quota.GENERAL,
+                List.of(p("Ira"))), "waitlist full");
+        System.out.println("  display now: " + irctc.availability(T, day, "3A", "NDLS", "NGP").display());
+
+        System.out.println("== 5. cancellation promotes RAC and WL in order ==");
+        sms.clear();
+        irctc.cancel(family.pnr);
+        for (String m : sms) System.out.println("  SMS " + m);
+        check(allHave(rac, Status.CNF), "RAC 1 and 2 confirmed");
+        check(allHave(wl, Status.CNF), "WL 1 and 2 confirmed");
+        check(hari.tickets().get(0).describe().equals("RAC 1 (B1-7)"), "WL 3 moved to RAC 1");
+        check(sms.size() == 9, "4 cancellations + 5 promotions notified");
+        expectThrows(IllegalArgumentException.class, () -&gt; irctc.cancel("123"), "unknown PNR");
+
+        System.out.println("== 6. a gap that only fits a shorter trip ==");
+        irctc.cancel(bob.pnr);
+        check(hari.tickets().get(0).status == Status.RAC, "Hari (NDLS-&gt;NGP) does not fit the GWL-&gt;NGP gap");
+        Booking mohan = irctc.book("u9", T, day, "3A", "GWL", "BPL", Quota.GENERAL, List.of(p("Mohan")));
+        System.out.println(show(mohan));
+        check(mohan.tickets().get(0).describe().startsWith("CNF B1-1"), "Mohan gets the gap on berth 1");
+
+        System.out.println("== 7. tatkal window and the 10:00 rush ==");
+        clock.set(LocalDateTime.of(2026, 12, 9, 9, 59));
+        expectThrows(BookingClosedException.class, () -&gt; irctc.book("t0", T, day, "3A", "NDLS", "NGP", Quota.TATKAL,
+                List.of(p("Early"))), "tatkal before 10:00");
+        clock.set(LocalDateTime.of(2026, 12, 9, 10, 0));
+        int users = 100;
+        AtomicInteger won = new AtomicInteger(), regret = new AtomicInteger();
+        ConcurrentLinkedQueue&lt;Booking&gt; winners = new ConcurrentLinkedQueue&lt;&gt;();
+        runConcurrently(users, i -&gt; {
+            try {
+                winners.add(irctc.book("t" + i, T, day, "3A", "NDLS", "NGP", Quota.TATKAL, List.of(p("T" + i))));
+                won.incrementAndGet();
+            } catch (NoSeatsException e) {
+                regret.incrementAndGet();
+            }
+        });
+        System.out.println("  " + users + " users at 10:00:00 -&gt; " + won.get() + " confirmed, " + regret.get() + " regret");
+        for (Booking b : winners) System.out.println(show(b));
+        check(won.get() == 2 &amp;&amp; regret.get() == 98, "exactly the 2 tatkal berths are sold");
+        irctc.inventoryFor(T, "3A", day).checkInvariants();
+
+        System.out.println("== 8. race: 300 bookings then 150 cancellations at once ==");
+        LocalDate day2 = day.plusDays(1);
+        clock.set(LocalDateTime.of(2026, 12, 1, 9, 0));
+        ConcurrentLinkedQueue&lt;Booking&gt; made = new ConcurrentLinkedQueue&lt;&gt;();
+        AtomicInteger full = new AtomicInteger();
+        String[] stops = {"NDLS", "AGC", "GWL", "BPL", "NGP"};
+        runConcurrently(300, i -&gt; {
+            int a = (i * 7) % 4, b = a + 1 + (i * 13) % (4 - a);   // a simple mix of trips, same in Go and C++
+            List&lt;Passenger&gt; ps = i % 2 == 0 ? List.of(p("R" + i)) : List.of(p("R" + i), p("S" + i));
+            try {
+                made.add(irctc.book("r" + i, T, day2, "3A", stops[a], stops[b], Quota.GENERAL, ps));
+            } catch (NoSeatsException e) {
+                full.incrementAndGet();
+            }
+        });
+        JourneyInventory inv2 = irctc.inventoryFor(T, "3A", day2);
+        inv2.checkInvariants();
+        List&lt;Booking&gt; list = new ArrayList&lt;&gt;(made);
+        System.out.println("  booked " + list.size() + ", regret " + full.get() + "; invariants hold");
+        check(list.size() + full.get() == 300, "every request answered");
+        runConcurrently(list.size() / 2, i -&gt; irctc.cancel(list.get(i * 2).pnr));
+        inv2.checkInvariants();
+        int cnf = 0;
+        boolean allSet = true;
+        for (Booking b : list)
+            for (PassengerTicket t : b.tickets()) {
+                if (t.status == Status.CNF) cnf++;
+                if (t.status == null) allSet = false;
+            }
+        System.out.println("  cancelled every second booking: " + cnf + " CNF passengers left; no double sale, no missed promotion");
+        check(allSet, "every passenger has a status");
+
+        System.out.println("== 9. fares and validation ==");
+        clock.set(LocalDateTime.of(2026, 12, 9, 12, 0));
+        Booking tq = irctc.book("x1", "12001", day, "3A", "NDLS", "BPL", Quota.TATKAL, List.of(p("Neha")));
+        System.out.println(show(tq));
+        check(tq.fare == 1752 + 500, "tatkal surcharge 30% capped at Rs 500");
+        expectThrows(IllegalArgumentException.class, () -&gt; irctc.book("x2", "12951", day, "3A", "NDLS", "BPL",
+                Quota.GENERAL, List.of(p("X"))), "train does not serve BPL");
+        expectThrows(IllegalArgumentException.class, () -&gt; irctc.book("x3", T, day, "3A", "NDLS", "NGP", Quota.TATKAL,
+                List.of(p("a"), p("b"), p("c"), p("d"), p("e"))), "5 passengers on tatkal");
+        clock.set(LocalDateTime.of(2026, 12, 10, 0, 0));
+        expectThrows(BookingClosedException.class, () -&gt; irctc.book("x4", T, day, "3A", "NDLS", "AGC",
+                Quota.GENERAL, List.of(p("Late"))), "after departure day starts");
+
+        System.out.println("ALL " + checks + " CHECKS PASSED");
+    }
+
+    interface Task { void run(int i) throws Exception; }
+
+    static void runConcurrently(int n, Task task) throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(32);
+        CountDownLatch start = new CountDownLatch(1);
+        List&lt;Future&lt;Object&gt;&gt; futures = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; n; i++) {
+            final int id = i;
+            futures.add(pool.submit(() -&gt; {
+                start.await();
+                task.run(id);
+                return null;
+            }));
+        }
+        start.countDown();
+        for (Future&lt;Object&gt; f : futures) f.get(30, TimeUnit.SECONDS); // rethrows any unexpected failure
+        pool.shutdown();
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p><b>main.go</b>, part 5 of 5.</p>
+<pre><code class="language-go">// ================= Demo and checks =================
+
+var checks = 0
+
+func check(ok bool, what string) {
+	if !ok {
+		panic("FAILED: " + what)
+	}
+	checks++
+}
+
+// kind names the error type, so a test can say which kind it expects.
+func kind(err error) string {
+	switch err.(type) {
+	case *NoSeatsError:
+		return "NoSeats"
+	case *BookingClosedError:
+		return "BookingClosed"
+	case *InvalidError:
+		return "Invalid"
+	}
+	return "none"
+}
+
+func expectErr(want string, err error, what string) {
+	check(kind(err) == want, what+" (got "+kind(err)+")")
+	fmt.Println("  rejected as expected: " + err.Error())
+}
+
+func mustOK(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func st(code string, km int) Station { return Station{code, code, km} }
+
+// coach is 3A coach B1: berths 1-4 and 8 general, 5-6 tatkal quota, 7 a side-lower sold as two RAC halves.
+func coach() *TrainClass {
+	return &amp;TrainClass{"3A", true, []*Berth{
+		{1, Lower, General, false}, {2, Middle, General, false},
+		{3, Upper, General, false}, {4, Lower, General, false},
+		{5, Middle, Tatkal, false}, {6, Upper, Tatkal, false},
+		{7, SideLower, General, true}, {8, SideUpper, General, false}}, 3, 250}
+}
+
+func p(name string) Passenger { return Passenger{name, 30, AnyBerth} }
+
+func allHave(b *Booking, s Status) bool {
+	for _, t := range b.Tickets {
+		if t.Status != s {
+			return false
+		}
+	}
+	return true
+}
+
+func show(b *Booking) string {
+	var sb strings.Builder
+	fmt.Fprintf(&amp;sb, "  PNR %s %s-&gt;%s Rs %d:", b.PNR, b.From, b.To, b.Fare)
+	for _, t := range b.Tickets {
+		sb.WriteString(" " + t.Passenger.Name + "=" + t.Describe())
+	}
+	return sb.String()
+}
+
+// smsLog is a listener that remembers every message.
+type smsLog struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (s *smsLog) OnStatusChange(b *Booking, t *PassengerTicket, before, after string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.msgs = append(s.msgs, t.Passenger.Name+": "+before+" -&gt; "+after)
+}
+
+// runConcurrently starts n goroutines that all wait on one start signal, then waits for all.
+func runConcurrently(n int, task func(i int)) {
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i &lt; n; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			&lt;-start
+			task(id)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+}
+
+func at(y, mo, d, h, mi int) time.Time { return time.Date(y, time.Month(mo), d, h, mi, 0, 0, time.UTC) }
+
+func main() {
+	ndls, agc, gwl, bpl, ngp := st("NDLS", 0), st("AGC", 195), st("GWL", 313), st("BPL", 701), st("NGP", 1091)
+	catalog := NewTrainCatalog()
+	catalog.Add(&amp;Train{"12627", "Dojo Express", NewRoute([]Station{ndls, agc, gwl, bpl, ngp}), map[string]*TrainClass{"3A": coach()}})
+	catalog.Add(&amp;Train{"12001", "Dojo Shatabdi", NewRoute([]Station{ndls, agc, gwl, bpl}), map[string]*TrainClass{"3A": coach()}})
+	catalog.Add(&amp;Train{"12951", "Dojo Rajdhani", NewRoute([]Station{ndls, st("KOTA", 465), st("BCT", 1386)}), map[string]*TrainClass{"3A": coach()}})
+
+	clock := &amp;ManualClock{now: at(2026, 12, 1, 9, 0)}
+	fares := TatkalSurcharge{DistanceFare{}, 30, 400, 500}
+	irctc := NewReservationService(catalog, clock, fares, PreferenceBestFitPicker{})
+	sms := &amp;smsLog{}
+	irctc.AddListener(sms)
+	day := at(2026, 12, 10, 0, 0)
+	T := "12627"
+	avail := func(from, to string) Availability {
+		a, err := irctc.Availability(T, day, "3A", from, to)
+		mustOK(err)
+		return a
+	}
+	book := func(user, from, to string, q Quota, ps ...Passenger) *Booking {
+		b, err := irctc.Book(user, T, day, "3A", from, to, q, ps)
+		mustOK(err)
+		return b
+	}
+
+	fmt.Println("== 1. search and availability ==")
+	var found []string
+	for _, t := range irctc.Search("NDLS", "BPL") {
+		found = append(found, t.Number)
+	}
+	fmt.Println("  trains NDLS-&gt;BPL: " + strings.Join(found, ", "))
+	check(strings.Join(found, ",") == "12001,12627", "search uses the station index and stop order")
+	check(len(irctc.Search("BPL", "NDLS")) == 0, "direction matters")
+	a0 := avail("NDLS", "NGP")
+	fmt.Printf("  12627 3A NDLS-&gt;NGP: %s, tatkal %d, RAC halves %d\n", a0.Display(), a0.Tatkal, a0.RacFree)
+	check(a0.General == 5 &amp;&amp; a0.Tatkal == 2 &amp;&amp; a0.RacFree == 2, "fresh coach counts")
+
+	fmt.Println("== 2. one berth, two passengers (segment reuse) ==")
+	alice := book("u1", "NDLS", "GWL", General, Passenger{"Alice", 34, Lower})
+	bob := book("u2", "GWL", "NGP", General, p("Bob"))
+	fmt.Println(show(alice))
+	fmt.Println(show(bob))
+	check(alice.Tickets[0].Berth.No == 1 &amp;&amp; bob.Tickets[0].Berth.No == 1, "best fit puts Bob on Alice's berth")
+	check(alice.Fare == 782 &amp;&amp; bob.Fare == 1945, "distance fare: 313 km and 778 km at Rs 2.50")
+	check(avail("NDLS", "NGP").General == 4, "berth 1 is now full end to end")
+
+	fmt.Println("== 3. general quota runs out: CNF, then RAC, then WL ==")
+	family := book("u3", "NDLS", "NGP", General, p("Chitra"), p("Chirag"), p("Chetan"), p("Chhavi"))
+	rac := book("u4", "NDLS", "NGP", General, p("Dev"), p("Esha"))
+	wl := book("u5", "NDLS", "NGP", General, p("Farah"), p("Gopal"))
+	for _, b := range []*Booking{family, rac, wl} {
+		fmt.Println(show(b))
+	}
+	check(allHave(family, CNF), "family confirmed")
+	check(rac.Tickets[0].Describe() == "RAC 1 (B1-7)" &amp;&amp; rac.Tickets[1].Describe() == "RAC 2 (B1-7)", "two RAC halves of berth 7")
+	check(wl.Tickets[0].Describe() == "WL 1" &amp;&amp; wl.Tickets[1].Describe() == "WL 2", "waitlist numbers")
+	fmt.Println("  display now: " + avail("NDLS", "NGP").Display())
+
+	fmt.Println("== 4. all or nothing: 2 passengers, 1 waitlist place left ==")
+	_, err := irctc.Book("u6", T, day, "3A", "NDLS", "NGP", General, []Passenger{p("Jay"), p("Kiran")})
+	expectErr("NoSeats", err, "second passenger does not fit")
+	check(avail("NDLS", "NGP").Waitlisted == 2, "Jay's WL 3 was rolled back")
+	hari := book("u7", "NDLS", "NGP", General, p("Hari"))
+	fmt.Println(show(hari))
+	_, err = irctc.Book("u8", T, day, "3A", "NDLS", "NGP", General, []Passenger{p("Ira")})
+	expectErr("NoSeats", err, "waitlist full")
+	fmt.Println("  display now: " + avail("NDLS", "NGP").Display())
+
+	fmt.Println("== 5. cancellation promotes RAC and WL in order ==")
+	sms.msgs = nil
+	_, err = irctc.Cancel(family.PNR)
+	mustOK(err)
+	for _, m := range sms.msgs {
+		fmt.Println("  SMS " + m)
+	}
+	check(allHave(rac, CNF), "RAC 1 and 2 confirmed")
+	check(allHave(wl, CNF), "WL 1 and 2 confirmed")
+	check(hari.Tickets[0].Describe() == "RAC 1 (B1-7)", "WL 3 moved to RAC 1")
+	check(len(sms.msgs) == 9, "4 cancellations + 5 promotions notified")
+	_, err = irctc.Cancel("123")
+	expectErr("Invalid", err, "unknown PNR")
+
+	fmt.Println("== 6. a gap that only fits a shorter trip ==")
+	_, err = irctc.Cancel(bob.PNR)
+	mustOK(err)
+	check(hari.Tickets[0].Status == RAC, "Hari (NDLS-&gt;NGP) does not fit the GWL-&gt;NGP gap")
+	mohan := book("u9", "GWL", "BPL", General, p("Mohan"))
+	fmt.Println(show(mohan))
+	check(strings.HasPrefix(mohan.Tickets[0].Describe(), "CNF B1-1"), "Mohan gets the gap on berth 1")
+
+	fmt.Println("== 7. tatkal window and the 10:00 rush ==")
+	clock.Set(at(2026, 12, 9, 9, 59))
+	_, err = irctc.Book("t0", T, day, "3A", "NDLS", "NGP", Tatkal, []Passenger{p("Early")})
+	expectErr("BookingClosed", err, "tatkal before 10:00")
+	clock.Set(at(2026, 12, 9, 10, 0))
+	users := 100
+	var won, regret atomic.Int32
+	var winMu sync.Mutex
+	var winners []*Booking
+	runConcurrently(users, func(i int) {
+		b, err := irctc.Book(fmt.Sprint("t", i), T, day, "3A", "NDLS", "NGP", Tatkal, []Passenger{p(fmt.Sprint("T", i))})
+		if err != nil {
+			if kind(err) != "NoSeats" {
+				panic(err)
+			}
+			regret.Add(1)
+			return
+		}
+		winMu.Lock()
+		winners = append(winners, b)
+		winMu.Unlock()
+		won.Add(1)
+	})
+	fmt.Printf("  %d users at 10:00:00 -&gt; %d confirmed, %d regret\n", users, won.Load(), regret.Load())
+	for _, b := range winners {
+		fmt.Println(show(b))
+	}
+	check(won.Load() == 2 &amp;&amp; regret.Load() == 98, "exactly the 2 tatkal berths are sold")
+	mustOK(irctc.InventoryFor(T, "3A", day).CheckInvariants())
+
+	fmt.Println("== 8. race: 300 bookings then 150 cancellations at once ==")
+	day2 := day.AddDate(0, 0, 1)
+	clock.Set(at(2026, 12, 1, 9, 0))
+	stops := []string{"NDLS", "AGC", "GWL", "BPL", "NGP"}
+	var madeMu sync.Mutex
+	var made []*Booking
+	var full atomic.Int32
+	runConcurrently(300, func(i int) {
+		a := (i * 7) % 4
+		b := a + 1 + (i*13)%(4-a) // a simple mix of trips, same in Java and C++
+		ps := []Passenger{p(fmt.Sprint("R", i))}
+		if i%2 != 0 {
+			ps = append(ps, p(fmt.Sprint("S", i)))
+		}
+		bk, err := irctc.Book(fmt.Sprint("r", i), T, day2, "3A", stops[a], stops[b], General, ps)
+		if err != nil {
+			if kind(err) != "NoSeats" {
+				panic(err)
+			}
+			full.Add(1)
+			return
+		}
+		madeMu.Lock()
+		made = append(made, bk)
+		madeMu.Unlock()
+	})
+	inv2 := irctc.InventoryFor(T, "3A", day2)
+	mustOK(inv2.CheckInvariants())
+	fmt.Printf("  booked %d, regret %d; invariants hold\n", len(made), full.Load())
+	check(len(made)+int(full.Load()) == 300, "every request answered")
+	runConcurrently(len(made)/2, func(i int) {
+		_, err := irctc.Cancel(made[i*2].PNR)
+		mustOK(err)
+	})
+	mustOK(inv2.CheckInvariants())
+	cnf, allSet := 0, true
+	for _, b := range made {
+		for _, t := range b.Tickets {
+			if t.Status == CNF {
+				cnf++
+			}
+			if t.Status == NoStatus {
+				allSet = false
+			}
+		}
+	}
+	fmt.Printf("  cancelled every second booking: %d CNF passengers left; no double sale, no missed promotion\n", cnf)
+	check(allSet, "every passenger has a status")
+
+	fmt.Println("== 9. fares and validation ==")
+	clock.Set(at(2026, 12, 9, 12, 0))
+	tq, err := irctc.Book("x1", "12001", day, "3A", "NDLS", "BPL", Tatkal, []Passenger{p("Neha")})
+	mustOK(err)
+	fmt.Println(show(tq))
+	check(tq.Fare == 1752+500, "tatkal surcharge 30% capped at Rs 500")
+	_, err = irctc.Book("x2", "12951", day, "3A", "NDLS", "BPL", General, []Passenger{p("X")})
+	expectErr("Invalid", err, "train does not serve BPL")
+	_, err = irctc.Book("x3", T, day, "3A", "NDLS", "NGP", Tatkal, []Passenger{p("a"), p("b"), p("c"), p("d"), p("e")})
+	expectErr("Invalid", err, "5 passengers on tatkal")
+	clock.Set(at(2026, 12, 10, 0, 0))
+	_, err = irctc.Book("x4", T, day, "3A", "NDLS", "AGC", General, []Passenger{p("Late")})
+	expectErr("BookingClosed", err, "after departure day starts")
+
+	fmt.Printf("ALL %d CHECKS PASSED\n", checks)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p><b>main.cpp</b>, part 5 of 5.</p>
+<pre><code class="language-cpp">// ================= Demo and checks =================
+
+static int checks = 0;
+
+static void check(bool ok, const std::string&amp; what) {
+    if (!ok) { std::cerr &lt;&lt; "FAILED: " &lt;&lt; what &lt;&lt; "\n"; std::exit(1); }
+    checks++;
+}
+
+// Runs f and expects it to throw exactly error type E.
+template &lt;typename E&gt;
+static void expectThrows(const std::function&lt;void()&gt;&amp; f, const std::string&amp; what) {
+    try {
+        f();
+    } catch (const E&amp; e) {
+        check(true, what);
+        std::cout &lt;&lt; "  rejected as expected: " &lt;&lt; e.what() &lt;&lt; "\n";
+        return;
+    } catch (const std::exception&amp; e) {
+        check(false, what + " (got another error: " + e.what() + ")");
+    }
+    check(false, "expected an error for " + what);
+}
+
+static void mustHold(const std::string&amp; problem) {
+    if (!problem.empty()) { std::cerr &lt;&lt; "INVARIANT BROKEN: " &lt;&lt; problem &lt;&lt; "\n"; std::exit(1); }
+}
+
+static Station st(const std::string&amp; code, int km) { return Station{code, code, km}; }
+
+// 3A coach B1: berths 1-4 and 8 general, 5-6 tatkal quota, 7 a side-lower sold as two RAC halves.
+static TrainClass coach() {
+    std::vector&lt;Berth&gt; b = {
+        {1, BerthType::LOWER, Quota::GENERAL, false}, {2, BerthType::MIDDLE, Quota::GENERAL, false},
+        {3, BerthType::UPPER, Quota::GENERAL, false}, {4, BerthType::LOWER, Quota::GENERAL, false},
+        {5, BerthType::MIDDLE, Quota::TATKAL, false}, {6, BerthType::UPPER, Quota::TATKAL, false},
+        {7, BerthType::SIDE_LOWER, Quota::GENERAL, true}, {8, BerthType::SIDE_UPPER, Quota::GENERAL, false}};
+    return TrainClass{"3A", true, b, 3, 250};
+}
+
+static std::shared_ptr&lt;Train&gt; train(const std::string&amp; no, const std::string&amp; name, std::vector&lt;Station&gt; stops) {
+    std::map&lt;std::string, TrainClass&gt; classes;
+    classes.insert(std::make_pair("3A", coach()));
+    return std::make_shared&lt;Train&gt;(Train{no, name, Route(stops), classes});
+}
+
+static Passenger p(const std::string&amp; name) { return Passenger{name, 30, BerthType::ANY}; }
+
+static bool allHave(const Booking&amp; b, Status s) {
+    for (const PassengerTicket&amp; t : b.tickets) if (t.status != s) return false;
+    return true;
+}
+
+static std::string show(const Booking&amp; b) {
+    std::string s = "  PNR " + b.pnr + " " + b.from + "-&gt;" + b.to + " Rs " + std::to_string(b.fare) + ":";
+    for (const PassengerTicket&amp; t : b.tickets) s += " " + t.passenger.name + "=" + t.describe();
+    return s;
+}
+
+// A listener that remembers every message.
+struct SmsLog : BookingListener {
+    Mutex mu;
+    std::vector&lt;std::string&gt; msgs;
+    void onStatusChange(const Booking&amp;, const PassengerTicket&amp; t, const std::string&amp; before, const std::string&amp; after) override {
+        LockGuard g(mu);
+        msgs.push_back(t.passenger.name + ": " + before + " -&gt; " + after);
+    }
+};
+
+// Starts n tasks that all wait for one start signal, then waits for all of them.
+// Without HAVE_STD_MUTEX (no threads on MinGW g++ 6.3) the tasks run one after another.
+static void runConcurrently(int n, const std::function&lt;void(int)&gt;&amp; task) {
+#ifdef HAVE_STD_MUTEX
+    std::mutex m;
+    std::condition_variable cv;
+    bool go = false;
+    std::vector&lt;std::thread&gt; threads;
+    for (int i = 0; i &lt; n; ++i)
+        threads.emplace_back([&amp;, i] {
+            { std::unique_lock&lt;std::mutex&gt; lk(m); cv.wait(lk, [&amp;] { return go; }); }
+            task(i);
+        });
+    { std::lock_guard&lt;std::mutex&gt; lk(m); go = true; }
+    cv.notify_all();
+    for (std::thread&amp; t : threads) t.join();
+#else
+    for (int i = 0; i &lt; n; ++i) task(i);
+#endif
+}
+
+int main() {
+    Station ndls = st("NDLS", 0), agc = st("AGC", 195), gwl = st("GWL", 313), bpl = st("BPL", 701), ngp = st("NGP", 1091);
+    TrainCatalog catalog;
+    catalog.add(train("12627", "Dojo Express", {ndls, agc, gwl, bpl, ngp}));
+    catalog.add(train("12001", "Dojo Shatabdi", {ndls, agc, gwl, bpl}));
+    catalog.add(train("12951", "Dojo Rajdhani", {ndls, st("KOTA", 465), st("BCT", 1386)}));
+
+    ManualClock clock(at(2026, 12, 1, 9, 0));
+    TatkalSurcharge fares(std::unique_ptr&lt;FareRule&gt;(new DistanceFare()), 30, 400, 500);
+    PreferenceBestFitPicker picker;
+    ReservationService irctc(catalog, clock, fares, picker);
+    SmsLog sms;
+    irctc.addListener(&amp;sms);
+    long long day = at(2026, 12, 10, 0, 0);
+    const std::string T = "12627";
+    auto book = [&amp;](const std::string&amp; user, const std::string&amp; from, const std::string&amp; to, Quota q,
+                    std::vector&lt;Passenger&gt; ps) { return irctc.book(user, T, day, "3A", from, to, q, ps); };
+    auto avail = [&amp;](const std::string&amp; from, const std::string&amp; to) { return irctc.availability(T, day, "3A", from, to); };
+
+    std::cout &lt;&lt; "== 1. search and availability ==\n";
+    std::string found;
+    for (auto&amp; t : irctc.search("NDLS", "BPL")) found += (found.empty() ? "" : ", ") + t-&gt;number;
+    std::cout &lt;&lt; "  trains NDLS-&gt;BPL: " &lt;&lt; found &lt;&lt; "\n";
+    check(found == "12001, 12627", "search uses the station index and stop order");
+    check(irctc.search("BPL", "NDLS").empty(), "direction matters");
+    Availability a0 = avail("NDLS", "NGP");
+    std::cout &lt;&lt; "  12627 3A NDLS-&gt;NGP: " &lt;&lt; a0.display() &lt;&lt; ", tatkal " &lt;&lt; a0.tatkal &lt;&lt; ", RAC halves " &lt;&lt; a0.racFree &lt;&lt; "\n";
+    check(a0.general == 5 &amp;&amp; a0.tatkal == 2 &amp;&amp; a0.racFree == 2, "fresh coach counts");
+
+    std::cout &lt;&lt; "== 2. one berth, two passengers (segment reuse) ==\n";
+    auto alice = book("u1", "NDLS", "GWL", Quota::GENERAL, {Passenger{"Alice", 34, BerthType::LOWER}});
+    auto bob = book("u2", "GWL", "NGP", Quota::GENERAL, {p("Bob")});
+    std::cout &lt;&lt; show(*alice) &lt;&lt; "\n" &lt;&lt; show(*bob) &lt;&lt; "\n";
+    check(alice-&gt;tickets[0].berth-&gt;no == 1 &amp;&amp; bob-&gt;tickets[0].berth-&gt;no == 1, "best fit puts Bob on Alice's berth");
+    check(alice-&gt;fare == 782 &amp;&amp; bob-&gt;fare == 1945, "distance fare: 313 km and 778 km at Rs 2.50");
+    check(avail("NDLS", "NGP").general == 4, "berth 1 is now full end to end");
+
+    std::cout &lt;&lt; "== 3. general quota runs out: CNF, then RAC, then WL ==\n";
+    auto family = book("u3", "NDLS", "NGP", Quota::GENERAL, {p("Chitra"), p("Chirag"), p("Chetan"), p("Chhavi")});
+    auto rac = book("u4", "NDLS", "NGP", Quota::GENERAL, {p("Dev"), p("Esha")});
+    auto wl = book("u5", "NDLS", "NGP", Quota::GENERAL, {p("Farah"), p("Gopal")});
+    std::cout &lt;&lt; show(*family) &lt;&lt; "\n" &lt;&lt; show(*rac) &lt;&lt; "\n" &lt;&lt; show(*wl) &lt;&lt; "\n";
+    check(allHave(*family, Status::CNF), "family confirmed");
+    check(rac-&gt;tickets[0].describe() == "RAC 1 (B1-7)" &amp;&amp; rac-&gt;tickets[1].describe() == "RAC 2 (B1-7)", "two RAC halves of berth 7");
+    check(wl-&gt;tickets[0].describe() == "WL 1" &amp;&amp; wl-&gt;tickets[1].describe() == "WL 2", "waitlist numbers");
+    std::cout &lt;&lt; "  display now: " &lt;&lt; avail("NDLS", "NGP").display() &lt;&lt; "\n";
+
+    std::cout &lt;&lt; "== 4. all or nothing: 2 passengers, 1 waitlist place left ==\n";
+    expectThrows&lt;NoSeatsError&gt;([&amp;] { book("u6", "NDLS", "NGP", Quota::GENERAL, {p("Jay"), p("Kiran")}); },
+                               "second passenger does not fit");
+    check(avail("NDLS", "NGP").waitlisted == 2, "Jay's WL 3 was rolled back");
+    auto hari = book("u7", "NDLS", "NGP", Quota::GENERAL, {p("Hari")});
+    std::cout &lt;&lt; show(*hari) &lt;&lt; "\n";
+    expectThrows&lt;NoSeatsError&gt;([&amp;] { book("u8", "NDLS", "NGP", Quota::GENERAL, {p("Ira")}); }, "waitlist full");
+    std::cout &lt;&lt; "  display now: " &lt;&lt; avail("NDLS", "NGP").display() &lt;&lt; "\n";
+
+    std::cout &lt;&lt; "== 5. cancellation promotes RAC and WL in order ==\n";
+    sms.msgs.clear();
+    irctc.cancel(family-&gt;pnr);
+    for (const std::string&amp; m : sms.msgs) std::cout &lt;&lt; "  SMS " &lt;&lt; m &lt;&lt; "\n";
+    check(allHave(*rac, Status::CNF), "RAC 1 and 2 confirmed");
+    check(allHave(*wl, Status::CNF), "WL 1 and 2 confirmed");
+    check(hari-&gt;tickets[0].describe() == "RAC 1 (B1-7)", "WL 3 moved to RAC 1");
+    check(sms.msgs.size() == 9, "4 cancellations + 5 promotions notified");
+    expectThrows&lt;InvalidError&gt;([&amp;] { irctc.cancel("123"); }, "unknown PNR");
+
+    std::cout &lt;&lt; "== 6. a gap that only fits a shorter trip ==\n";
+    irctc.cancel(bob-&gt;pnr);
+    check(hari-&gt;tickets[0].status == Status::RAC, "Hari (NDLS-&gt;NGP) does not fit the GWL-&gt;NGP gap");
+    auto mohan = book("u9", "GWL", "BPL", Quota::GENERAL, {p("Mohan")});
+    std::cout &lt;&lt; show(*mohan) &lt;&lt; "\n";
+    check(mohan-&gt;tickets[0].describe().compare(0, 8, "CNF B1-1") == 0, "Mohan gets the gap on berth 1");
+
+    std::cout &lt;&lt; "== 7. tatkal window and the 10:00 rush ==\n";
+    clock.set(at(2026, 12, 9, 9, 59));
+    expectThrows&lt;BookingClosedError&gt;([&amp;] { book("t0", "NDLS", "NGP", Quota::TATKAL, {p("Early")}); }, "tatkal before 10:00");
+    clock.set(at(2026, 12, 9, 10, 0));
+    const int users = 100;
+    std::atomic&lt;int&gt; won(0), regret(0);
+    Mutex winMu;
+    std::vector&lt;std::shared_ptr&lt;Booking&gt;&gt; winners;
+    runConcurrently(users, [&amp;](int i) {
+        try {
+            auto b = book("t" + std::to_string(i), "NDLS", "NGP", Quota::TATKAL, {p("T" + std::to_string(i))});
+            { LockGuard g(winMu); winners.push_back(b); }
+            won++;
+        } catch (const NoSeatsError&amp;) {
+            regret++;
+        }
+    });
+    std::cout &lt;&lt; "  " &lt;&lt; users &lt;&lt; " users at 10:00:00 -&gt; " &lt;&lt; won &lt;&lt; " confirmed, " &lt;&lt; regret &lt;&lt; " regret\n";
+    for (auto&amp; b : winners) std::cout &lt;&lt; show(*b) &lt;&lt; "\n";
+    check(won == 2 &amp;&amp; regret == 98, "exactly the 2 tatkal berths are sold");
+    mustHold(irctc.inventoryFor(T, "3A", day).checkInvariants());
+
+    std::cout &lt;&lt; "== 8. race: 300 bookings then 150 cancellations at once ==\n";
+    long long day2 = day + DAY;
+    clock.set(at(2026, 12, 1, 9, 0));
+    const char* stops[] = {"NDLS", "AGC", "GWL", "BPL", "NGP"};
+    Mutex madeMu;
+    std::vector&lt;std::shared_ptr&lt;Booking&gt;&gt; made;
+    std::atomic&lt;int&gt; full(0);
+    runConcurrently(300, [&amp;](int i) {
+        int a = (i * 7) % 4, b = a + 1 + (i * 13) % (4 - a);   // a simple mix of trips, same in Java and Go
+        std::vector&lt;Passenger&gt; ps = {p("R" + std::to_string(i))};
+        if (i % 2 != 0) ps.push_back(p("S" + std::to_string(i)));
+        try {
+            auto bk = irctc.book("r" + std::to_string(i), T, day2, "3A", stops[a], stops[b], Quota::GENERAL, ps);
+            LockGuard g(madeMu);
+            made.push_back(bk);
+        } catch (const NoSeatsError&amp;) {
+            full++;
+        }
+    });
+    JourneyInventory&amp; inv2 = irctc.inventoryFor(T, "3A", day2);
+    mustHold(inv2.checkInvariants());
+    std::cout &lt;&lt; "  booked " &lt;&lt; made.size() &lt;&lt; ", regret " &lt;&lt; full &lt;&lt; "; invariants hold\n";
+    check((int)made.size() + full == 300, "every request answered");
+    runConcurrently((int)made.size() / 2, [&amp;](int i) { irctc.cancel(made[i * 2]-&gt;pnr); });
+    mustHold(inv2.checkInvariants());
+    int cnf = 0;
+    bool allSet = true;
+    for (auto&amp; b : made)
+        for (const PassengerTicket&amp; t : b-&gt;tickets) {
+            if (t.status == Status::CNF) cnf++;
+            if (t.status == Status::NONE) allSet = false;
+        }
+    std::cout &lt;&lt; "  cancelled every second booking: " &lt;&lt; cnf &lt;&lt; " CNF passengers left; no double sale, no missed promotion\n";
+    check(allSet, "every passenger has a status");
+
+    std::cout &lt;&lt; "== 9. fares and validation ==\n";
+    clock.set(at(2026, 12, 9, 12, 0));
+    auto tq = irctc.book("x1", "12001", day, "3A", "NDLS", "BPL", Quota::TATKAL, {p("Neha")});
+    std::cout &lt;&lt; show(*tq) &lt;&lt; "\n";
+    check(tq-&gt;fare == 1752 + 500, "tatkal surcharge 30% capped at Rs 500");
+    expectThrows&lt;InvalidError&gt;([&amp;] { irctc.book("x2", "12951", day, "3A", "NDLS", "BPL", Quota::GENERAL, {p("X")}); },
+                               "train does not serve BPL");
+    expectThrows&lt;InvalidError&gt;([&amp;] { book("x3", "NDLS", "NGP", Quota::TATKAL, {p("a"), p("b"), p("c"), p("d"), p("e")}); },
+                               "5 passengers on tatkal");
+    clock.set(at(2026, 12, 10, 0, 0));
+    expectThrows&lt;BookingClosedError&gt;([&amp;] { book("x4", "NDLS", "AGC", Quota::GENERAL, {p("Late")}); },
+                                     "after departure day starts");
+
+    std::cout &lt;&lt; "ALL " &lt;&lt; checks &lt;&lt; " CHECKS PASSED\n";
+    return 0;
+}</code></pre>
+    </div>
+  </div>
+  

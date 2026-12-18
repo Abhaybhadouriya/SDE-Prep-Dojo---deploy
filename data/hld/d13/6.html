@@ -1,0 +1,475 @@
+
+        <h2>Deep dives</h2>
+
+        <h3>1. Resumable, parallel, direct-to-storage upload</h3>
+        <p><b>Everyday example first.</b> You copy 100 photos to a pen drive and it is pulled out at photo 80. A good copy tool continues from photo 81. A bad one starts from photo 1. We want the good one, for a 4 GB file on a shaky phone network.</p>
+        <p>Phones lose signal, laptops go to sleep, and one single 4 GB upload that fails at 99% is a disaster. So we use <strong><a href="{{BASE}}interview/glossary#multipart-upload">multipart upload</a></strong>: the file is cut into numbered parts (S3 allows 5 MB to 5 GB per part and up to 10,000 parts per upload; see the <a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html" target="_blank" rel="noopener">S3 multipart docs</a>). Each part gets an ETag back. Only when the app calls <em>complete</em> with the list of parts does the file appear, all at once (<strong>atomically</strong>: either the whole file is there or nothing is).</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 860 230" role="img" aria-label="File split into parts, part 4 is lost and sent again alone">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <text class="label start" x="20" y="30">4 GB file cut into 16 MB parts</text>
+            <rect class="box svc highlight" x="20" y="45" width="70" height="40"/><text class="label small" x="55" y="70">1</text>
+            <rect class="box svc highlight" x="95" y="45" width="70" height="40"/><text class="label small" x="130" y="70">2</text>
+            <rect class="box svc highlight" x="170" y="45" width="70" height="40"/><text class="label small" x="205" y="70">3</text>
+            <rect class="box fail" x="245" y="45" width="70" height="40"/><text class="label small" x="280" y="70">4 lost</text>
+            <rect class="box svc highlight" x="320" y="45" width="70" height="40"/><text class="label small" x="355" y="70">5</text>
+            <rect class="box ghost" x="395" y="45" width="70" height="40"/><text class="label small" x="430" y="70">...256</text>
+            <rect class="box db" x="600" y="40" width="240" height="150"/>
+            <text class="label" x="720" y="70">Raw storage</text>
+            <text class="label small" x="720" y="96">has: 1, 2, 3, 5 ...</text>
+            <text class="label small" x="720" y="120">missing: 4</text>
+            <text class="label small" x="720" y="150">complete() joins</text>
+            <text class="label small" x="720" y="172">parts in order</text>
+            <path class="arrow" d="M440 90 C 500 120, 540 120, 593 115"/>
+            <path class="arrow bad dashed" d="M280 85 L280 150 L593 150"/>
+            <text class="label small bad" x="420" y="170">send part 4 again</text>
+            <circle class="packet" r="5"><animateMotion dur="2.5s" repeatCount="indefinite" path="M55 85 C 300 130, 500 120, 600 115"/></circle>
+            <circle class="packet bad" r="5"><animateMotion dur="3s" begin="1s" repeatCount="indefinite" path="M280 85 L280 150 L600 150"/></circle>
+          </svg>
+          <figcaption>Parts go up side by side, and only the lost part is sent again.</figcaption>
+        </figure>
+        <ul>
+          <li><b>Part size is a trade-off.</b> Small parts (5-8 MB) lose less work when a part fails, which suits phones. Big parts mean fewer requests, which suits fast home internet. Let the server suggest a size from the file size and device type.</li>
+          <li><b>Parallel parts:</b> 3-6 parts in flight fill a fast link without starving the user's other apps.</li>
+          <li><b>Checking the bytes:</b> send a <strong>checksum</strong> (a short fingerprint calculated from the bytes, such as <code>Content-MD5</code> or SHA-256) with each part. Storage rejects a part whose bytes do not match. A hash of the whole file also spots the same file uploaded twice.</li>
+          <li><b>Leftovers:</b> abandoned uploads leave orphan parts that still cost money. Add a <strong>lifecycle rule</strong> (an automatic clean-up rule on the bucket) such as "abort unfinished multipart uploads after 7 days".</li>
+          <li><b>Open standard option:</b> <a href="https://tus.io/" target="_blank" rel="noopener">tus</a> is an open resumable-upload protocol with a Go server (<a href="https://github.com/tus/tusd" target="_blank" rel="noopener">tusd</a>), if you do not want a cloud vendor's own multipart style.</li>
+        </ul>
+        <p>Here is the idea in a tiny program. The server side remembers which parts of one upload arrived. Part 4 is lost, the app asks what is missing, and resends only that part. Signing real URLs needs a cloud SDK, so this program leaves that out and keeps only the logic.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.*;
+
+public class Upload {
+    // Server side: remembers which parts of ONE upload have arrived.
+    static class UploadSession {
+        final int totalParts;
+        final Map&lt;Integer, String&gt; etags = new TreeMap&lt;&gt;(); // part number -&gt; ETag
+
+        UploadSession(int totalParts) { this.totalParts = totalParts; }
+
+        // Save one part. Sending the same part again just replaces it.
+        void putPart(int n, String etag) { etags.put(n, etag); }
+
+        // "Which parts are still missing?"
+        List&lt;Integer&gt; missing() {
+            List&lt;Integer&gt; out = new ArrayList&lt;&gt;();
+            for (int n = 1; n &lt;= totalParts; n++) {
+                if (!etags.containsKey(n)) out.add(n);
+            }
+            return out;
+        }
+
+        // The file only appears when every part is there.
+        boolean complete() { return missing().isEmpty(); }
+    }
+
+    public static void main(String[] args) {
+        UploadSession s = new UploadSession(6);     // a tiny file: 6 parts
+        for (int n = 1; n &lt;= 6; n++) {
+            if (n == 4) continue;                    // part 4 is lost in a tunnel
+            s.putPart(n, "etag-" + n);
+        }
+        System.out.println("missing after first try: " + s.missing());
+        System.out.println("complete? " + s.complete());
+
+        for (int n : s.missing()) s.putPart(n, "etag-" + n); // resend only the gaps
+        s.putPart(2, "etag-2");                      // a repeated retry does no harm
+        System.out.println("missing after resend: " + s.missing());
+        System.out.println("complete? " + s.complete());
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import "fmt"
+
+// UploadSession is the server side: it remembers which parts of ONE upload arrived.
+type UploadSession struct {
+	TotalParts int
+	ETags      map[int]string // part number -&gt; ETag
+}
+
+func NewUploadSession(total int) *UploadSession {
+	return &amp;UploadSession{TotalParts: total, ETags: map[int]string{}}
+}
+
+// PutPart saves one part. Sending the same part again just replaces it.
+func (s *UploadSession) PutPart(n int, etag string) { s.ETags[n] = etag }
+
+// Missing answers "which parts are still missing?"
+func (s *UploadSession) Missing() []int {
+	out := []int{}
+	for n := 1; n &lt;= s.TotalParts; n++ {
+		if _, ok := s.ETags[n]; !ok {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// Complete is true only when every part is there.
+func (s *UploadSession) Complete() bool { return len(s.Missing()) == 0 }
+
+func main() {
+	s := NewUploadSession(6) // a tiny file: 6 parts
+	for n := 1; n &lt;= 6; n++ {
+		if n == 4 {
+			continue // part 4 is lost in a tunnel
+		}
+		s.PutPart(n, fmt.Sprintf("etag-%d", n))
+	}
+	fmt.Println("missing after first try:", s.Missing())
+	fmt.Println("complete?", s.Complete())
+
+	for _, n := range s.Missing() { // resend only the gaps
+		s.PutPart(n, fmt.Sprintf("etag-%d", n))
+	}
+	s.PutPart(2, "etag-2") // a repeated retry does no harm
+	fmt.Println("missing after resend:", s.Missing())
+	fmt.Println("complete?", s.Complete())
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+
+// Server side: remembers which parts of ONE upload have arrived.
+class UploadSession {
+public:
+    explicit UploadSession(int totalParts) : totalParts_(totalParts) {}
+
+    // Save one part. Sending the same part again just replaces it.
+    void putPart(int n, const std::string&amp; etag) { etags_[n] = etag; }
+
+    // "Which parts are still missing?"
+    std::vector&lt;int&gt; missing() const {
+        std::vector&lt;int&gt; out;
+        for (int n = 1; n &lt;= totalParts_; n++) {
+            if (etags_.count(n) == 0) out.push_back(n);
+        }
+        return out;
+    }
+
+    // The file only appears when every part is there.
+    bool complete() const { return missing().empty(); }
+
+private:
+    int totalParts_;
+    std::map&lt;int, std::string&gt; etags_;  // part number -&gt; ETag
+};
+
+// Prints a list like [4] so the output matches Java and Go.
+std::string show(const std::vector&lt;int&gt;&amp; v) {
+    std::string s = "[";
+    for (size_t i = 0; i &lt; v.size(); i++) {
+        if (i &gt; 0) s += " ";
+        s += std::to_string(v[i]);
+    }
+    return s + "]";
+}
+
+int main() {
+    UploadSession s(6);                          // a tiny file: 6 parts
+    for (int n = 1; n &lt;= 6; n++) {
+        if (n == 4) continue;                    // part 4 is lost in a tunnel
+        s.putPart(n, "etag-" + std::to_string(n));
+    }
+    std::cout &lt;&lt; "missing after first try: " &lt;&lt; show(s.missing()) &lt;&lt; "\n";
+    std::cout &lt;&lt; "complete? " &lt;&lt; (s.complete() ? "true" : "false") &lt;&lt; "\n";
+
+    for (int n : s.missing()) s.putPart(n, "etag-" + std::to_string(n)); // resend only the gaps
+    s.putPart(2, "etag-2");                      // a repeated retry does no harm
+    std::cout &lt;&lt; "missing after resend: " &lt;&lt; show(s.missing()) &lt;&lt; "\n";
+    std::cout &lt;&lt; "complete? " &lt;&lt; (s.complete() ? "true" : "false") &lt;&lt; "\n";
+}</code></pre>
+  </div>
+</div>
+<pre class="terminal"><code>missing after first try: [4]
+complete? false
+missing after resend: []
+complete? true</code></pre>
+        <p class="small">Run: <code>javac Upload.java &amp;&amp; java Upload</code>, <code>go run main.go</code>, <code>g++ -std=c++14 upload.cpp -o upload &amp;&amp; ./upload</code>. All three print the same lines.</p>
+        <ul>
+          <li>The map from part number to ETag is the server's memory. In real life it lives in storage (S3 keeps it) or in our database, so it survives a restart.</li>
+          <li><code>missing()</code> is the "which parts do you have?" question from API step 3.</li>
+          <li>Saving a part twice just overwrites it, so a retry is harmless (idempotent).</li>
+          <li><code>complete()</code> is true only when no part is missing. Real storage also checks each ETag in the list.</li>
+        </ul>
+        <p>On the real server, signing is one SDK call per part. In <b>pseudo-code</b> (not a real language):</p>
+<pre><code class="language-text" data-snippet>upload_id = storage.create_multipart_upload(bucket="raw-videos", key="raw/v_9Kx2/source.mp4")
+for n in 1..256:
+    urls[n] = storage.presign(action="upload_part", key="raw/v_9Kx2/source.mp4",
+                              upload_id=upload_id, part=n, expires_in=1 hour)
+# later, after the app reports its ETags:
+storage.complete_multipart_upload(key, upload_id, [(1, etag1), (2, etag2), ...])</code></pre>
+
+        <h3>2. The transcoding DAG and parallel segments</h3>
+        <p><b>Everyday example first.</b> One teacher needs 30 hours to check 300 exam papers. Thirty teachers, 10 papers each, finish in one hour. The head teacher waits until every pile is back, then puts the marks in order. That is <strong><a href="{{BASE}}interview/glossary#fan-out">fan-out</a></strong> (spread the work out) and <strong>fan-in</strong> (collect it back).</p>
+        <p>Converting a 2-hour 4K movie on one machine can take hours. So we split it. The orchestrator cuts the source at <b>keyframes</b> into chunks of a few seconds. It then fans out one task per chunk per profile. A <b>DAG</b> describes which steps must wait for which. Example: "encode" waits for "split", and "package" waits for all encodes of that profile.</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 880 300" role="img" aria-label="Task graph: check, split, many encodes in parallel, wait for all, package, ready; thumbnails and copyright check run on the side">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <rect class="box svc" x="10" y="125" width="100" height="50"/><text class="label small" x="60" y="155">check file</text>
+            <rect class="box svc" x="140" y="125" width="100" height="50"/><text class="label small" x="190" y="155">split</text>
+            <rect class="box k8s" x="290" y="20" width="120" height="40"/><text class="label small" x="350" y="45">seg 1, 1080p</text>
+            <rect class="box k8s" x="290" y="70" width="120" height="40"/><text class="label small" x="350" y="95">seg 2, 1080p</text>
+            <rect class="box k8s" x="290" y="120" width="120" height="40"/><text class="label small" x="350" y="145">seg 1, 480p</text>
+            <rect class="box k8s" x="290" y="170" width="120" height="40"/><text class="label small" x="350" y="195">seg N, 240p</text>
+            <rect class="box cache" x="290" y="235" width="120" height="40"/><text class="label small" x="350" y="260">thumbnails</text>
+            <rect class="box queue" x="460" y="95" width="110" height="50"/><text class="label small" x="515" y="125">all done?</text>
+            <rect class="box queue" x="610" y="95" width="110" height="50"/><text class="label small" x="665" y="125">package</text>
+            <rect class="box fail" x="460" y="225" width="150" height="50"/><text class="label small" x="535" y="255">copyright check</text>
+            <rect class="box svc highlight" x="760" y="125" width="100" height="50"/><text class="label small" x="810" y="155">READY</text>
+            <path class="arrow" d="M110 150 L133 150"/>
+            <path class="arrow" d="M240 140 L283 40"/>
+            <path class="arrow" d="M240 145 L283 90"/>
+            <path class="arrow" d="M240 150 L283 140"/>
+            <path class="arrow" d="M240 155 L283 190"/>
+            <path class="arrow" d="M240 160 L283 255"/>
+            <path class="arrow" d="M410 40 L453 110"/>
+            <path class="arrow" d="M410 90 L453 115"/>
+            <path class="arrow" d="M410 140 L453 122"/>
+            <path class="arrow" d="M410 190 L453 132"/>
+            <path class="arrow" d="M570 120 L603 120"/>
+            <path class="arrow" d="M720 125 L753 145"/>
+            <path class="arrow" d="M410 255 L453 252"/>
+            <path class="arrow" d="M610 250 L760 172"/>
+            <path class="arrow dashed" d="M410 255 C 600 290, 760 260, 800 182"/>
+            <circle class="packet" r="5"><animateMotion dur="3s" repeatCount="indefinite" path="M110 150 L140 150 L240 140 L290 40 L410 40 L460 110 L570 120 L610 120 L720 125 L760 150"/></circle>
+            <circle class="packet alt" r="5"><animateMotion dur="3s" begin="1s" repeatCount="indefinite" path="M110 150 L140 150 L240 155 L290 190 L410 190 L460 132 L570 120 L610 120 L720 125 L760 150"/></circle>
+          </svg>
+          <figcaption>One video becomes many small tasks that run at once, then "all done?" waits for every segment before packaging, while the copyright check can still block the video.</figcaption>
+        </figure>
+        <ul>
+          <li><b>Idempotent tasks.</b> A task's identity is <code>(video_id, profile, seg_no)</code>, and its output file name is built from it. If a spot machine dies mid-task and the task runs twice, the second run writes the same bytes to the same file name. No duplicates, no locks.</li>
+          <li><b>Fan-in without a race.</b> A <strong><a href="{{BASE}}interview/glossary#race-condition">race</a></strong> is a bug where two workers act at the same moment and the result depends on who was first. When a worker finishes, it marks its row DONE with a conditional update and then checks "are all segments of this profile DONE?" Only the worker whose update completed the set starts packaging. Or let a <strong>workflow engine</strong> (a ready-made tool that stores the DAG's state and retries steps, such as Temporal or AWS Step Functions) do this bookkeeping.</li>
+          <li><b>Slow machines (stragglers).</b> One slow machine delays the whole video. Track how long each task takes. If one runs much longer than its neighbours, start a <strong>speculative copy</strong> (the same task again on another machine) and keep whichever finishes first. This is safe only because tasks are idempotent.</li>
+          <li><b>Poison segments.</b> A broken chunk crashes ffmpeg every time. Count attempts. After 3, mark the task FAILED and send the details to a <strong><a href="{{BASE}}interview/glossary#dlq">dead-letter queue</a></strong> (a side queue for messages that keep failing, for a human or a tool to look at). Then fail the video, or publish it without that rendition. Never retry forever.</li>
+          <li><b>Keyframes in the same places.</b> Every rendition must put keyframes at the same times (for example every 2 seconds, with "extra keyframe on scene change" turned off). Otherwise the player cannot switch quality cleanly at a segment edge. Mentioning this shows you have really done it.</li>
+          <li><b>Fast first rendition.</b> Convert a low and a medium rendition first, so the video can be watched quickly. Add 4K and extra formats later in the background.</li>
+        </ul>
+        <p>The fan-in rule in a tiny program: three segments of the 720p profile finish, segment 2 runs twice (its machine died before it said "ok"), and packaging starts exactly once.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.*;
+
+public class FanIn {
+    static final int SEGMENTS = 3;                          // this video has 3 segments
+    static final Map&lt;String, String&gt; storage = new HashMap&lt;&gt;(); // fake blob store
+    static final Set&lt;String&gt; done = new HashSet&lt;&gt;();        // tasks already marked DONE
+    static final Map&lt;String, Integer&gt; doneCount = new HashMap&lt;&gt;(); // DONE tasks per quality
+
+    // The task's identity decides its output file name.
+    static String outputKey(String video, String profile, int seg) {
+        return "out/" + video + "/" + profile + "/seg_" + seg + ".ts";
+    }
+
+    // A worker calls this when it finishes. It may be called twice for one task.
+    static void finish(String video, String profile, int seg) {
+        String key = outputKey(video, profile, seg);
+        storage.put(key, "encoded bytes");      // same key: overwrite, never a copy
+        if (!done.add(key)) {                   // like UPDATE ... WHERE status &lt;&gt; 'DONE'
+            System.out.println("seg " + seg + " again: already DONE, ignored");
+            return;
+        }
+        int n = doneCount.merge(profile, 1, Integer::sum);
+        System.out.println("seg " + seg + " DONE (" + n + " of " + SEGMENTS + ")");
+        if (n == SEGMENTS) System.out.println(profile + " finished -&gt; start packaging");
+    }
+
+    public static void main(String[] args) {
+        finish("v1", "720p", 1);
+        finish("v1", "720p", 2);
+        finish("v1", "720p", 2);   // the machine died before it said "ok", so it ran again
+        finish("v1", "720p", 3);
+        System.out.println("files in storage: " + storage.size());
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import "fmt"
+
+const Segments = 3 // this video has 3 segments
+
+var (
+	storage   = map[string]string{} // fake blob store
+	done      = map[string]bool{}   // tasks already marked DONE
+	doneCount = map[string]int{}    // DONE tasks per quality
+)
+
+// OutputKey: the task's identity decides its output file name.
+func OutputKey(video, profile string, seg int) string {
+	return fmt.Sprintf("out/%s/%s/seg_%d.ts", video, profile, seg)
+}
+
+// Finish is called by a worker when it is done. It may be called twice for one task.
+func Finish(video, profile string, seg int) {
+	key := OutputKey(video, profile, seg)
+	storage[key] = "encoded bytes" // same key: overwrite, never a copy
+	if done[key] {                 // like UPDATE ... WHERE status &lt;&gt; 'DONE'
+		fmt.Printf("seg %d again: already DONE, ignored\n", seg)
+		return
+	}
+	done[key] = true
+	doneCount[profile]++
+	n := doneCount[profile]
+	fmt.Printf("seg %d DONE (%d of %d)\n", seg, n, Segments)
+	if n == Segments {
+		fmt.Println(profile + " finished -&gt; start packaging")
+	}
+}
+
+func main() {
+	Finish("v1", "720p", 1)
+	Finish("v1", "720p", 2)
+	Finish("v1", "720p", 2) // the machine died before it said "ok", so it ran again
+	Finish("v1", "720p", 3)
+	fmt.Println("files in storage:", len(storage))
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;set&gt;
+#include &lt;string&gt;
+
+const int SEGMENTS = 3;                       // this video has 3 segments
+std::map&lt;std::string, std::string&gt; storage;   // fake blob store
+std::set&lt;std::string&gt; done;                   // tasks already marked DONE
+std::map&lt;std::string, int&gt; doneCount;         // DONE tasks per quality
+
+// The task's identity decides its output file name.
+std::string outputKey(const std::string&amp; video, const std::string&amp; profile, int seg) {
+    return "out/" + video + "/" + profile + "/seg_" + std::to_string(seg) + ".ts";
+}
+
+// A worker calls this when it finishes. It may be called twice for one task.
+void finish(const std::string&amp; video, const std::string&amp; profile, int seg) {
+    std::string key = outputKey(video, profile, seg);
+    storage[key] = "encoded bytes";            // same key: overwrite, never a copy
+    if (!done.insert(key).second) {            // like UPDATE ... WHERE status &lt;&gt; 'DONE'
+        std::cout &lt;&lt; "seg " &lt;&lt; seg &lt;&lt; " again: already DONE, ignored\n";
+        return;
+    }
+    int n = ++doneCount[profile];
+    std::cout &lt;&lt; "seg " &lt;&lt; seg &lt;&lt; " DONE (" &lt;&lt; n &lt;&lt; " of " &lt;&lt; SEGMENTS &lt;&lt; ")\n";
+    if (n == SEGMENTS) std::cout &lt;&lt; profile &lt;&lt; " finished -&gt; start packaging\n";
+}
+
+int main() {
+    finish("v1", "720p", 1);
+    finish("v1", "720p", 2);
+    finish("v1", "720p", 2);   // the machine died before it said "ok", so it ran again
+    finish("v1", "720p", 3);
+    std::cout &lt;&lt; "files in storage: " &lt;&lt; storage.size() &lt;&lt; "\n";
+}</code></pre>
+  </div>
+</div>
+<pre class="terminal"><code>seg 1 DONE (1 of 3)
+seg 2 DONE (2 of 3)
+seg 2 again: already DONE, ignored
+seg 3 DONE (3 of 3)
+720p finished -&gt; start packaging
+files in storage: 3</code></pre>
+        <ul>
+          <li><code>outputKey</code> builds the file name only from the task's identity, so a rerun writes to the same place.</li>
+          <li>The "already DONE?" check plays the role of a conditional SQL update. In a real system the database does this check, not a set in memory.</li>
+          <li>The counter only goes up on the first DONE, so the duplicate run of segment 2 cannot start packaging early or twice.</li>
+          <li>Storage ends with 3 files, not 4: the duplicate overwrote its own file.</li>
+        </ul>
+
+        <h3>3. Cost: do not convert everything for everyone</h3>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>A bakery bakes plain bread for every customer every morning. The fancy cake with your name on it is made only when someone orders it. Plain bread is the basic ladder every video gets. The fancy formats are made only for videos people actually watch.</p>
+        </div>
+        <p>Most uploads get few views, while a small number get most of the views. Converting every video into every format at every size wastes computers and storage on videos nobody watches. A <strong>codec</strong> is a method for squeezing video into fewer bytes. <strong>H.264</strong> is old and plays everywhere. <strong>VP9</strong> and <strong>AV1</strong> are newer: smaller files, but slower to make. The usual policy:</p>
+        <ul>
+          <li><b>At upload:</b> a basic H.264 ladder that every device can play.</li>
+          <li><b>When a video becomes popular:</b> convert it again into VP9 or AV1. They cost more CPU once, but every later view uses less CDN bandwidth, and for popular videos bandwidth is the bigger bill.</li>
+          <li><b>Tune per video:</b> a cartoon with flat colours needs far fewer bits than a concert full of confetti. Netflix has publicly described choosing the ladder per title by how complex it is; the same idea works here.</li>
+          <li><b>Storage tiers:</b> move rarely watched copies and originals to slower, cheaper storage with erasure coding. Keep popular segments on fast storage and in the CDN.</li>
+          <li><b>Hardware:</b> use spot machines for batch converting (tasks are short and idempotent, so losing a machine costs little), and GPUs or special video chips at large scale. Google has publicly described building its own video-converting chips for YouTube.</li>
+        </ul>
+
+        <h3>4. Adaptive streaming: HLS and DASH</h3>
+        <p><b>Everyday example first.</b> A restaurant menu does not contain the food. It lists the dishes and where to find them. A video manifest is the menu: it lists the renditions and the address of each segment, and the player orders one segment at a time.</p>
+        <p>The player never downloads "the video" in one go. It first downloads the small text <b>manifest</b>, then fetches segments one by one over normal <strong>HTTP</strong> (the protocol web pages use). Two standards exist. <strong><a href="{{BASE}}interview/glossary#hls-dash">HLS</a></strong> (HTTP Live Streaming, from Apple, <a href="https://www.rfc-editor.org/rfc/rfc8216" target="_blank" rel="noopener">RFC 8216</a>) uses <code>.m3u8</code> playlists. <strong>DASH</strong> (Dynamic Adaptive Streaming over HTTP, an open standard) uses an XML file ending in <code>.mpd</code>. Because every segment is a normal web file that can be cached, any CDN can serve video.</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 860 240" role="img" aria-label="Bitrate ladder: the player moves up and down between renditions as the internet speed changes">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <text class="label start" x="10" y="25">Rendition</text>
+            <text class="label small start" x="10" y="60">1080p 5 Mbit/s</text>
+            <text class="label small start" x="10" y="110">720p 2.8 Mbit/s</text>
+            <text class="label small start" x="10" y="160">480p 1.4 Mbit/s</text>
+            <text class="label small start" x="10" y="210">240p 0.4 Mbit/s</text>
+            <rect class="box ghost" x="140" y="42" width="700" height="30"/>
+            <rect class="box ghost" x="140" y="92" width="700" height="30"/>
+            <rect class="box ghost" x="140" y="142" width="700" height="30"/>
+            <rect class="box ghost" x="140" y="192" width="700" height="30"/>
+            <rect class="box svc" x="140" y="142" width="80" height="30"/>
+            <rect class="box svc" x="225" y="92" width="80" height="30"/>
+            <rect class="box svc" x="310" y="42" width="80" height="30"/>
+            <rect class="box svc" x="395" y="42" width="80" height="30"/>
+            <rect class="box fail" x="480" y="192" width="80" height="30"/>
+            <rect class="box fail" x="565" y="192" width="80" height="30"/>
+            <rect class="box svc" x="650" y="142" width="80" height="30"/>
+            <rect class="box svc" x="735" y="92" width="80" height="30"/>
+            <text class="label small" x="562" y="185">tunnel!</text>
+            <circle class="packet" r="6"><animateMotion dur="6s" repeatCount="indefinite" path="M180 157 L265 107 L350 57 L435 57 L520 207 L605 207 L690 157 L775 107"/></circle>
+          </svg>
+          <figcaption>Each box is one 4-6 second segment: the player starts low, climbs as the network allows, drops to 240p in a tunnel instead of freezing, then climbs again.</figcaption>
+        </figure>
+        <p>Here is a real ffmpeg command that makes a 3-step HLS ladder with keyframes in the same places. You can try it on any MP4 file on your laptop:</p>
+<pre><code class="language-bash">mkdir -p out
+ffmpeg -i input.mp4 \
+  -filter_complex "[0:v]split=3[a][b][c];[a]scale=-2:1080[v0];[b]scale=-2:720[v1];[c]scale=-2:480[v2]" \
+  -map "[v0]" -map "[v1]" -map "[v2]" -map 0:a -map 0:a -map 0:a \
+  -c:v libx264 -preset veryfast -g 48 -keyint_min 48 -sc_threshold 0 \
+  -b:v:0 5M -b:v:1 2800k -b:v:2 1400k \
+  -c:a aac -b:a 128k \
+  -f hls -hls_time 6 -hls_playlist_type vod \
+  -hls_segment_filename "out/v%v/seg_%03d.ts" \
+  -master_pl_name master.m3u8 \
+  -var_stream_map "v:0,a:0 v:1,a:1 v:2,a:2" \
+  "out/v%v/index.m3u8"</code></pre>
+<pre class="terminal"><code>$ ls out out/v1 | head
+out:
+master.m3u8  v0  v1  v2
+
+out/v1:
+index.m3u8  seg_000.ts  seg_001.ts  seg_002.ts  ...
+
+$ cat out/master.m3u8        # bandwidth numbers will differ for your file
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-STREAM-INF:BANDWIDTH=5640800,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2"
+v0/index.m3u8
+
+#EXT-X-STREAM-INF:BANDWIDTH=3220800,RESOLUTION=1280x720,CODECS="avc1.64001f,mp4a.40.2"
+v1/index.m3u8
+
+#EXT-X-STREAM-INF:BANDWIDTH=1680800,RESOLUTION=854x480,CODECS="avc1.64001f,mp4a.40.2"
+v2/index.m3u8</code></pre>
+        <ul>
+          <li><code>split=3</code> and the three <code>scale</code> parts make three sizes from one input.</li>
+          <li><code>-b:v:0 5M</code> and friends set the bitrate of each size.</li>
+          <li><code>-hls_time 6</code> asks for 6-second segments. <code>master.m3u8</code> is the menu that points at the three per-size playlists.</li>
+          <li><code>-g 48 -keyint_min 48 -sc_threshold 0</code> forces a keyframe every 48 frames and no extra ones, so all three sizes line up.</li>
+        </ul>
+        <p>Watch out: "every 48 frames" equals 2 seconds only if the video has 24 <strong>fps</strong> (frames, or pictures, per second). At 30 fps it is 1.6 s, and at 60 fps it is 0.8 s. Real pipelines set keyframes <b>by time</b> instead: replace <code>-g 48 -keyint_min 48</code> with <code>-force_key_frames "expr:gte(t,n_forced*2)"</code> (keep <code>-sc_threshold 0</code>), or compute <code>-g</code> = 2 x the source fps after probing. Probe a file first with <code>ffprobe -v error -show_entries format=duration:stream=codec_name,width,height -of json input.mp4</code>. The orchestrator does the same to plan the ladder: there is no point making 1080p from a 720p source.</p>
+
+        <h3>5. Metadata, view counts and hot videos</h3>
+        <p><b>Everyday example first.</b> A temple with one donation box and one priest who writes every coin in a book would have a queue to the street on a festival day. Instead, volunteers count coins in batches and the priest adds one total per hour. View counts work the same way.</p>
+        <ul>
+          <li><b>Metadata at scale.</b> YouTube built <a href="https://vitess.io/docs/overview/history/" target="_blank" rel="noopener">Vitess</a> in 2010 to split MySQL into shards behind a proxy layer, so programs still see one database. Shard by <code>video_id</code>. Keep renditions and tasks in the same shard as their video. Put a cache (<strong>Memcached</strong> or <strong><a href="{{BASE}}interview/glossary#redis">Redis</a></strong>, fast in-memory stores) in front of the watch-page reads.</li>
+          <li><b>View counts.</b> Never run <code>UPDATE videos SET views = views + 1</code> per view. A viral video would make that one row the most fought-over lock in the company (a <strong>hot key</strong>). Instead, send view events to Kafka, add them up per video per minute in a <strong><a href="{{BASE}}interview/glossary#stream-processing">stream job</a></strong> (a program that processes events as they flow in), and add the totals to a counter store. Counts lag by seconds to minutes, which is fine. See <a href="{{BASE}}hld/d35">Top-K / Heavy Hitters</a> for the same streaming pattern.</li>
+          <li><b>Hot videos.</b> A viral video is a CDN problem, not a database problem. Segments never change, so the CDN can keep them for a long <strong><a href="{{BASE}}interview/glossary#ttl">TTL</a></strong> (time to live: how long a cached copy stays valid). Use <strong><a href="{{BASE}}interview/glossary#single-flight">request coalescing</a></strong> at the CDN (many misses for the same segment become one fetch from the origin) and an <strong>origin shield</strong> (a middle layer of cache in front of storage), so a new viral video does not flood the storage.</li>
+        </ul>
+      

@@ -1,0 +1,1059 @@
+<h3 id="full-listing-2">The full code, part 2: the service and the demo</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.*;
+
+// Quick-commerce order + inventory (Zepto style), part 2: the service and the demo.
+// Reserve stock when an order is created, deduct it when payment succeeds,
+// release it when payment fails, the order is cancelled, or the hold times out.
+// Build and run: javac -d out Model.java Main.java &amp;&amp; java -cp out Main
+
+// ---------- the service (Facade): the one class callers use ----------
+final class QuickCommerce {
+    private final Object reg = new Object();           // guards catalog, stores, orders and seq
+    private final Map&lt;String, Product&gt; catalog = new HashMap&lt;&gt;();
+    private final List&lt;DarkStore&gt; stores = new ArrayList&lt;&gt;();
+    private final Map&lt;String, Order&gt; orders = new LinkedHashMap&lt;&gt;();
+    private int seq = 0;
+    private final StoreSelector selector;
+    private final Clock clock;
+    private final long holdMs;
+
+    QuickCommerce(StoreSelector selector, Clock clock, long holdMs) {
+        this.selector = selector; this.clock = clock; this.holdMs = holdMs;
+    }
+
+    void addProduct(String sku, String name, int price) {
+        synchronized (reg) { catalog.put(sku, new Product(sku, name, price)); }
+    }
+    void addStore(String id, double x, double y) {
+        synchronized (reg) { stores.add(new DarkStore(id, x, y)); }
+    }
+    void restock(String storeId, String sku, int qty) {
+        synchronized (reg) { if (!catalog.containsKey(sku) || qty &lt;= 0) throw new QcException("bad restock " + sku); }
+        store(storeId).item(sku).restock(qty);
+    }
+
+    // Pick a store, reserve the whole basket there, and make the order (waiting for payment).
+    Order createOrder(String customer, double cx, double cy, Map&lt;String, Integer&gt; lines) {
+        if (lines.isEmpty()) throw new QcException("empty basket");
+        int total = 0;
+        List&lt;DarkStore&gt; candidates;
+        synchronized (reg) {
+            for (Map.Entry&lt;String, Integer&gt; e : lines.entrySet()) {
+                Product p = catalog.get(e.getKey());
+                if (p == null || e.getValue() &lt;= 0) throw new QcException("bad line " + e.getKey());
+                total += p.price * e.getValue();
+            }
+            candidates = new ArrayList&lt;&gt;(stores);
+        }
+        while (true) {
+            DarkStore s = selector.pick(candidates, cx, cy, lines);
+            if (s == null) throw new QcException("out of stock nearby");
+            if (s.reserveAll(lines)) {                   // the real check, under the SKU locks
+                synchronized (reg) {
+                    seq++;
+                    Order o = new Order("q" + seq, customer, s, lines, total, clock.nowMs() + holdMs);
+                    orders.put(o.id, o);
+                    return o;
+                }
+            }
+            candidates.remove(s);                        // stock changed since hasAll(): try the next store
+        }
+    }
+
+    // Payment result from the payment company. It acts only while the order is CREATED.
+    // A duplicate, or a late message after the order moved on, changes nothing.
+    OrderStatus onPayment(String orderId, boolean success) {
+        Order o = order(orderId);
+        synchronized (o) {                               // lock order: the order first, then its SKUs
+            if (o.status() == OrderStatus.CREATED &amp;&amp; clock.nowMs() &gt; o.expiresAtMs) expireLocked(o);
+            OrderStatus now = o.status();
+            if (now != OrderStatus.CREATED) {            // duplicate or late message
+                if (success &amp;&amp; (now == OrderStatus.EXPIRED || now == OrderStatus.CANCELLED))
+                    throw new QcException("order " + orderId + " is " + now + ": refund the payment");
+                return now;                              // e.g. failure after success: ignored
+            }
+            if (success) { o.moveTo(OrderStatus.CONFIRMED); o.store.commitAll(o.lines); }
+            else         { o.moveTo(OrderStatus.CANCELLED); o.store.releaseAll(o.lines); }
+            return o.status();
+        }
+    }
+
+    void pack(String orderId)     { move(orderId, OrderStatus.PACKED); }
+    void dispatch(String orderId) { move(orderId, OrderStatus.OUT_FOR_DELIVERY); }
+    void deliver(String orderId)  { move(orderId, OrderStatus.DELIVERED); }
+    private void move(String orderId, OrderStatus next) {
+        Order o = order(orderId);
+        synchronized (o) { o.moveTo(next); }
+    }
+
+    void cancel(String orderId) {
+        Order o = order(orderId);
+        synchronized (o) {                               // the state change and its stock change together
+            OrderStatus old = o.moveTo(OrderStatus.CANCELLED);
+            if (old.holdsReservation()) o.store.releaseAll(o.lines);       // never paid: drop the promise
+            else if (old.holdsDeductedStock())                              // paid: put it back on the shelf
+                for (Map.Entry&lt;String, Integer&gt; e : o.lines.entrySet()) o.store.item(e.getKey()).restock(e.getValue());
+        }
+    }
+
+    // A timer calls this every few seconds. Returns how many holds were released.
+    int sweepExpired() {
+        List&lt;Order&gt; all;
+        synchronized (reg) { all = new ArrayList&lt;&gt;(orders.values()); }
+        int n = 0;
+        for (Order o : all) {
+            synchronized (o) {
+                if (o.status() == OrderStatus.CREATED &amp;&amp; clock.nowMs() &gt; o.expiresAtMs &amp;&amp; expireLocked(o)) n++;
+            }
+        }
+        return n;
+    }
+
+    // The caller holds the order's lock.
+    private boolean expireLocked(Order o) {
+        if (!o.status().canMoveTo(OrderStatus.EXPIRED)) return false;
+        o.moveTo(OrderStatus.EXPIRED);
+        o.store.releaseAll(o.lines);
+        return true;
+    }
+
+    Order order(String id) {
+        synchronized (reg) {
+            Order o = orders.get(id);
+            if (o == null) throw new QcException("unknown order " + id);
+            return o;
+        }
+    }
+    DarkStore store(String id) {
+        synchronized (reg) {
+            for (DarkStore s : stores) if (s.id.equals(id)) return s;
+            throw new QcException("unknown store " + id);
+        }
+    }
+}
+
+// ---------- demo and checks ----------
+public class Main {
+    static int checks = 0;
+
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError("FAILED: " + what);
+        checks++;
+    }
+    static void expectFail(Runnable r) {
+        try { r.run(); check(false, "should fail"); }
+        catch (QcException e) { System.out.println("rejected: " + e.getMessage()); checks++; }
+    }
+    static Map&lt;String, Integer&gt; basket(String sku, int qty) {
+        Map&lt;String, Integer&gt; b = new LinkedHashMap&lt;&gt;();
+        b.put(sku, qty);
+        return b;
+    }
+    static Map&lt;String, Integer&gt; basket(String sku1, int qty1, String sku2, int qty2) {
+        Map&lt;String, Integer&gt; b = basket(sku1, qty1);
+        b.put(sku2, qty2);
+        return b;
+    }
+    static String stock(DarkStore s, String sku) {
+        StockItem i = s.item(sku);
+        return sku + "@" + s.id + " onHand=" + i.onHand() + " reserved=" + i.reserved() + " available=" + i.available();
+    }
+
+    public static void main(String[] args) throws Exception {
+        ManualClock clock = new ManualClock();
+        QuickCommerce qc = new QuickCommerce(new NearestFullBasketSelector(3.0), clock, 5 * 60_000);
+        qc.addProduct("milk", "Milk 1L", 60);
+        qc.addProduct("bread", "Bread", 40);
+        qc.addProduct("eggs", "Eggs x6", 50);
+        qc.addStore("DS-near", 0.5, 0.5);
+        qc.addStore("DS-far", 2.0, 1.5);
+        qc.restock("DS-near", "milk", 2);
+        qc.restock("DS-near", "bread", 10);
+        qc.restock("DS-far", "milk", 10);
+        qc.restock("DS-far", "bread", 10);
+        qc.restock("DS-far", "eggs", 10);
+        DarkStore near = qc.store("DS-near"), far = qc.store("DS-far");
+
+        System.out.println("CREATE q1: milk x2, bread x1 (customer at 0,0)");
+        Order q1 = qc.createOrder("asha", 0, 0, basket("milk", 2, "bread", 1));
+        System.out.println("  -&gt; " + q1.id + " at " + q1.store.id + ", total=" + q1.total + ", status=" + q1.status());
+        System.out.println("  " + stock(near, "milk"));
+        check(q1.store == near &amp;&amp; q1.total == 160, "nearest store, 2 x 60 + 40");
+        check(near.item("milk").available() == 0 &amp;&amp; near.item("milk").onHand() == 2, "reserved, not deducted");
+
+        System.out.println("CREATE q2: milk x1, eggs x1 (DS-near has no free milk and no eggs)");
+        Order q2 = qc.createOrder("ravi", 0, 0, basket("milk", 1, "eggs", 1));
+        System.out.println("  -&gt; " + q2.id + " at " + q2.store.id);
+        check(q2.store == far, "falls back to the farther store that has the full basket");
+
+        System.out.println("BAD requests");
+        expectFail(() -&gt; qc.createOrder("tom", 9, 9, basket("milk", 1)));
+        expectFail(() -&gt; qc.createOrder("tom", 0, 0, basket("caviar", 1)));
+        expectFail(() -&gt; qc.createOrder("tom", 0, 0, new LinkedHashMap&lt;&gt;()));
+
+        System.out.println("PAY q1 success, twice (the same message sent again)");
+        OrderStatus first = qc.onPayment(q1.id, true);
+        OrderStatus second = qc.onPayment(q1.id, true);
+        System.out.println("  -&gt; " + first + ", " + second);
+        System.out.println("  " + stock(near, "milk"));
+        check(second == OrderStatus.CONFIRMED, "second success changes nothing");
+        check(near.item("milk").onHand() == 0 &amp;&amp; near.item("milk").reserved() == 0, "deducted once");
+
+        System.out.println("PAY q1 failure arrives late");
+        OrderStatus late = qc.onPayment(q1.id, false);
+        System.out.println("  -&gt; " + late + " (ignored)");
+        System.out.println("  " + stock(near, "milk"));
+        check(late == OrderStatus.CONFIRMED, "late failure does not cancel a paid order");
+        check(near.item("milk").onHand() == 0 &amp;&amp; near.item("milk").reserved() == 0, "counters unchanged");
+
+        System.out.println("PAY q2 failure");
+        System.out.println("  -&gt; " + qc.onPayment(q2.id, false) + ", " + stock(far, "eggs"));
+        check(q2.status() == OrderStatus.CANCELLED &amp;&amp; far.item("eggs").available() == 10, "eggs released");
+
+        System.out.println("PACK q1, then CANCEL q1");
+        qc.pack(q1.id);
+        qc.cancel(q1.id);
+        System.out.println("  " + stock(near, "milk"));
+        check(near.item("milk").available() == 2, "paid milk goes back on the shelf");
+
+        System.out.println("CREATE q3: bread x1; pay, pack, dispatch; then CANCEL");
+        Order q3 = qc.createOrder("meera", 0, 0, basket("bread", 1));
+        qc.onPayment(q3.id, true);
+        qc.pack(q3.id);
+        qc.dispatch(q3.id);
+        expectFail(() -&gt; qc.cancel(q3.id));
+        qc.deliver(q3.id);
+        System.out.println("  -&gt; " + q3.status());
+        check(q3.status() == OrderStatus.DELIVERED, "delivered");
+
+        System.out.println("TIMEOUT: q4 holds bread x4; clock +6 min; sweep");
+        Order q4 = qc.createOrder("meera", 0, 0, basket("bread", 4));
+        clock.advance(6 * 60_000);
+        int swept = qc.sweepExpired();
+        System.out.println("  swept=" + swept + ", " + q4.id + "=" + q4.status() + ", " + stock(near, "bread"));
+        check(swept == 1 &amp;&amp; q4.status() == OrderStatus.EXPIRED, "hold expired");
+        check(near.item("bread").available() == 9, "bread released");
+        System.out.println("PAY q4 success after the hold expired");
+        expectFail(() -&gt; qc.onPayment(q4.id, true));
+
+        System.out.println("RACE: 20 shoppers, 5 milk in DS-race; half the baskets list bread first");
+        QuickCommerce race = new QuickCommerce(new NearestFullBasketSelector(5.0), clock, 60_000);
+        race.addProduct("milk", "Milk 1L", 60);
+        race.addProduct("bread", "Bread", 40);
+        race.addStore("DS-race", 0, 0);
+        race.restock("DS-race", "milk", 5);
+        race.restock("DS-race", "bread", 100);
+        List&lt;Order&gt; won = new ArrayList&lt;&gt;();
+        List&lt;Thread&gt; threads = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; 20; i++) {
+            Map&lt;String, Integer&gt; b = (i % 2 == 0) ? basket("milk", 1, "bread", 1) : basket("bread", 1, "milk", 1);
+            String who = "u" + i;
+            Thread t = new Thread(() -&gt; {
+                try {
+                    Order o = race.createOrder(who, 0, 0, b);
+                    synchronized (won) { won.add(o); }
+                } catch (QcException e) { /* out of stock: expected for 15 of them */ }
+            });
+            threads.add(t);
+            t.start();
+        }
+        for (Thread t : threads) t.join();
+        DarkStore ds = race.store("DS-race");
+        System.out.println("  orders=" + won.size() + "  " + stock(ds, "milk"));
+        check(won.size() == 5 &amp;&amp; ds.item("milk").reserved() == 5 &amp;&amp; ds.item("milk").available() == 0, "never oversold");
+        for (int i = 0; i &lt; 3; i++) race.onPayment(won.get(i).id, true);
+        clock.advance(2 * 60_000);
+        int raceSwept = race.sweepExpired();
+        System.out.println("  3 paid, clock +2 min, swept=" + raceSwept);
+        System.out.println("  " + stock(ds, "milk"));
+        check(raceSwept == 2, "two unpaid holds expire");
+        check(ds.item("milk").onHand() == 2 &amp;&amp; ds.item("milk").reserved() == 0, "sold 3, 2 back on sale");
+
+        System.out.println("ALL " + checks + " CHECKS PASSED");
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// Quick-commerce order + inventory (Zepto style), part 2: the service and the demo.
+// Reserve stock when an order is created, deduct it when payment succeeds,
+// release it when payment fails, the order is cancelled, or the hold times out.
+// Run both files: go run .
+package main
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+)
+
+// ---------- the service (Facade): the one type callers use ----------
+
+type QuickCommerce struct {
+	reg      sync.Mutex // guards catalog, stores, orders, order IDs and seq
+	catalog  map[string]Product
+	stores   []*DarkStore
+	orders   map[string]*Order
+	orderIDs []string // creation order, so the sweep is predictable
+	seq      int
+	selector StoreSelector
+	clock    Clock
+	holdMs   int64
+}
+
+func NewQuickCommerce(selector StoreSelector, clock Clock, holdMs int64) *QuickCommerce {
+	return &amp;QuickCommerce{catalog: map[string]Product{}, orders: map[string]*Order{},
+		selector: selector, clock: clock, holdMs: holdMs}
+}
+
+func (q *QuickCommerce) AddProduct(sku, name string, price int) {
+	q.reg.Lock()
+	defer q.reg.Unlock()
+	q.catalog[sku] = Product{SKU: sku, Name: name, Price: price}
+}
+
+func (q *QuickCommerce) AddStore(id string, x, y float64) {
+	q.reg.Lock()
+	defer q.reg.Unlock()
+	q.stores = append(q.stores, NewDarkStore(id, x, y))
+}
+
+func (q *QuickCommerce) Restock(storeID, sku string, qty int) error {
+	q.reg.Lock()
+	_, known := q.catalog[sku]
+	q.reg.Unlock()
+	if !known || qty &lt;= 0 {
+		return errors.New("bad restock " + sku)
+	}
+	s, err := q.Store(storeID)
+	if err != nil {
+		return err
+	}
+	s.Item(sku).Restock(qty)
+	return nil
+}
+
+// CreateOrder picks a store, reserves the whole basket there, and makes the order (waiting for payment).
+func (q *QuickCommerce) CreateOrder(customer string, cx, cy float64, lines Lines) (*Order, error) {
+	if len(lines) == 0 {
+		return nil, errors.New("empty basket")
+	}
+	total := 0
+	q.reg.Lock()
+	for _, sku := range sortedSKUs(lines) {
+		p, ok := q.catalog[sku]
+		if !ok || lines[sku] &lt;= 0 {
+			q.reg.Unlock()
+			return nil, errors.New("bad line " + sku)
+		}
+		total += p.Price * lines[sku]
+	}
+	candidates := append([]*DarkStore(nil), q.stores...)
+	q.reg.Unlock()
+	for {
+		s := q.selector.Pick(candidates, cx, cy, lines)
+		if s == nil {
+			return nil, errors.New("out of stock nearby")
+		}
+		if s.ReserveAll(lines) { // the real check, under the SKU locks
+			q.reg.Lock()
+			q.seq++
+			copied := Lines{}
+			for sku, n := range lines {
+				copied[sku] = n
+			}
+			o := &amp;Order{ID: fmt.Sprintf("q%d", q.seq), Customer: customer, Store: s, Lines: copied,
+				Total: total, ExpiresAtMs: q.clock.NowMs() + q.holdMs, status: Created}
+			q.orders[o.ID] = o
+			q.orderIDs = append(q.orderIDs, o.ID)
+			q.reg.Unlock()
+			return o, nil
+		}
+		candidates = remove(candidates, s) // stock changed since HasAll(): try the next store
+	}
+}
+
+func remove(stores []*DarkStore, gone *DarkStore) []*DarkStore {
+	var out []*DarkStore
+	for _, s := range stores {
+		if s != gone {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// OnPayment handles the payment result. It acts only while the order is CREATED.
+// A duplicate, or a late message after the order moved on, changes nothing.
+func (q *QuickCommerce) OnPayment(orderID string, success bool) (OrderStatus, error) {
+	o, err := q.Order(orderID)
+	if err != nil {
+		return 0, err
+	}
+	o.mu.Lock() // lock order: the order first, then its SKUs
+	defer o.mu.Unlock()
+	if o.status == Created &amp;&amp; q.clock.NowMs() &gt; o.ExpiresAtMs {
+		q.expireLocked(o)
+	}
+	if o.status != Created { // duplicate or late message
+		if success &amp;&amp; (o.status == Expired || o.status == Cancelled) {
+			return o.status, fmt.Errorf("order %s is %v: refund the payment", orderID, o.status)
+		}
+		return o.status, nil // e.g. failure after success: ignored
+	}
+	if success {
+		o.moveToLocked(Confirmed)
+		o.Store.CommitAll(o.Lines)
+	} else {
+		o.moveToLocked(Cancelled)
+		o.Store.ReleaseAll(o.Lines)
+	}
+	return o.status, nil
+}
+
+func (q *QuickCommerce) Pack(orderID string) error     { return q.move(orderID, Packed) }
+func (q *QuickCommerce) Dispatch(orderID string) error { return q.move(orderID, OutForDelivery) }
+func (q *QuickCommerce) Deliver(orderID string) error  { return q.move(orderID, Delivered) }
+
+func (q *QuickCommerce) move(orderID string, next OrderStatus) error {
+	o, err := q.Order(orderID)
+	if err != nil {
+		return err
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	_, err = o.moveToLocked(next)
+	return err
+}
+
+func (q *QuickCommerce) Cancel(orderID string) error {
+	o, err := q.Order(orderID)
+	if err != nil {
+		return err
+	}
+	o.mu.Lock() // the state change and its stock change together
+	defer o.mu.Unlock()
+	old, err := o.moveToLocked(Cancelled)
+	if err != nil {
+		return err
+	}
+	if old.HoldsReservation() { // never paid: drop the promise
+		o.Store.ReleaseAll(o.Lines)
+	} else if old.HoldsDeductedStock() { // paid: put it back on the shelf
+		for sku, n := range o.Lines {
+			o.Store.Item(sku).Restock(n)
+		}
+	}
+	return nil
+}
+
+// SweepExpired is called by a timer every few seconds. Returns how many holds were released.
+func (q *QuickCommerce) SweepExpired() int {
+	q.reg.Lock()
+	var all []*Order
+	for _, id := range q.orderIDs {
+		all = append(all, q.orders[id])
+	}
+	q.reg.Unlock()
+	n := 0
+	for _, o := range all {
+		o.mu.Lock()
+		if o.status == Created &amp;&amp; q.clock.NowMs() &gt; o.ExpiresAtMs &amp;&amp; q.expireLocked(o) {
+			n++
+		}
+		o.mu.Unlock()
+	}
+	return n
+}
+
+// expireLocked: the caller holds o.mu.
+func (q *QuickCommerce) expireLocked(o *Order) bool {
+	if !o.status.CanMoveTo(Expired) {
+		return false
+	}
+	o.moveToLocked(Expired)
+	o.Store.ReleaseAll(o.Lines)
+	return true
+}
+
+func (q *QuickCommerce) Order(id string) (*Order, error) {
+	q.reg.Lock()
+	defer q.reg.Unlock()
+	o, ok := q.orders[id]
+	if !ok {
+		return nil, errors.New("unknown order " + id)
+	}
+	return o, nil
+}
+
+func (q *QuickCommerce) Store(id string) (*DarkStore, error) {
+	q.reg.Lock()
+	defer q.reg.Unlock()
+	for _, s := range q.stores {
+		if s.ID == id {
+			return s, nil
+		}
+	}
+	return nil, errors.New("unknown store " + id)
+}
+
+// ---------- demo and checks ----------
+
+var checks = 0
+
+func check(ok bool, what string) {
+	if !ok {
+		panic("FAILED: " + what)
+	}
+	checks++
+}
+
+func expectFail(err error) {
+	if err == nil {
+		check(false, "should fail")
+	}
+	fmt.Println("rejected: " + err.Error())
+	checks++
+}
+
+func stock(s *DarkStore, sku string) string {
+	i := s.Item(sku)
+	return fmt.Sprintf("%s@%s onHand=%d reserved=%d available=%d", sku, s.ID, i.OnHand(), i.Reserved(), i.Available())
+}
+
+// must stops the demo on an error we did not expect.
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+func main() {
+	clock := &amp;ManualClock{}
+	qc := NewQuickCommerce(NearestFullBasketSelector{MaxKm: 3.0}, clock, 5*60_000)
+	qc.AddProduct("milk", "Milk 1L", 60)
+	qc.AddProduct("bread", "Bread", 40)
+	qc.AddProduct("eggs", "Eggs x6", 50)
+	qc.AddStore("DS-near", 0.5, 0.5)
+	qc.AddStore("DS-far", 2.0, 1.5)
+	qc.Restock("DS-near", "milk", 2)
+	qc.Restock("DS-near", "bread", 10)
+	qc.Restock("DS-far", "milk", 10)
+	qc.Restock("DS-far", "bread", 10)
+	qc.Restock("DS-far", "eggs", 10)
+	near := must(qc.Store("DS-near"))
+	far := must(qc.Store("DS-far"))
+
+	fmt.Println("CREATE q1: milk x2, bread x1 (customer at 0,0)")
+	q1 := must(qc.CreateOrder("asha", 0, 0, Lines{"milk": 2, "bread": 1}))
+	fmt.Printf("  -&gt; %s at %s, total=%d, status=%v\n", q1.ID, q1.Store.ID, q1.Total, q1.Status())
+	fmt.Println("  " + stock(near, "milk"))
+	check(q1.Store == near &amp;&amp; q1.Total == 160, "nearest store, 2 x 60 + 40")
+	check(near.Item("milk").Available() == 0 &amp;&amp; near.Item("milk").OnHand() == 2, "reserved, not deducted")
+
+	fmt.Println("CREATE q2: milk x1, eggs x1 (DS-near has no free milk and no eggs)")
+	q2 := must(qc.CreateOrder("ravi", 0, 0, Lines{"milk": 1, "eggs": 1}))
+	fmt.Printf("  -&gt; %s at %s\n", q2.ID, q2.Store.ID)
+	check(q2.Store == far, "falls back to the farther store that has the full basket")
+
+	fmt.Println("BAD requests")
+	_, err := qc.CreateOrder("tom", 9, 9, Lines{"milk": 1})
+	expectFail(err)
+	_, err = qc.CreateOrder("tom", 0, 0, Lines{"caviar": 1})
+	expectFail(err)
+	_, err = qc.CreateOrder("tom", 0, 0, Lines{})
+	expectFail(err)
+
+	fmt.Println("PAY q1 success, twice (the same message sent again)")
+	first := must(qc.OnPayment(q1.ID, true))
+	second := must(qc.OnPayment(q1.ID, true))
+	fmt.Printf("  -&gt; %v, %v\n", first, second)
+	fmt.Println("  " + stock(near, "milk"))
+	check(second == Confirmed, "second success changes nothing")
+	check(near.Item("milk").OnHand() == 0 &amp;&amp; near.Item("milk").Reserved() == 0, "deducted once")
+
+	fmt.Println("PAY q1 failure arrives late")
+	late := must(qc.OnPayment(q1.ID, false))
+	fmt.Printf("  -&gt; %v (ignored)\n", late)
+	fmt.Println("  " + stock(near, "milk"))
+	check(late == Confirmed, "late failure does not cancel a paid order")
+	check(near.Item("milk").OnHand() == 0 &amp;&amp; near.Item("milk").Reserved() == 0, "counters unchanged")
+
+	fmt.Println("PAY q2 failure")
+	fmt.Printf("  -&gt; %v, %s\n", must(qc.OnPayment(q2.ID, false)), stock(far, "eggs"))
+	check(q2.Status() == Cancelled &amp;&amp; far.Item("eggs").Available() == 10, "eggs released")
+
+	fmt.Println("PACK q1, then CANCEL q1")
+	qc.Pack(q1.ID)
+	qc.Cancel(q1.ID)
+	fmt.Println("  " + stock(near, "milk"))
+	check(near.Item("milk").Available() == 2, "paid milk goes back on the shelf")
+
+	fmt.Println("CREATE q3: bread x1; pay, pack, dispatch; then CANCEL")
+	q3 := must(qc.CreateOrder("meera", 0, 0, Lines{"bread": 1}))
+	qc.OnPayment(q3.ID, true)
+	qc.Pack(q3.ID)
+	qc.Dispatch(q3.ID)
+	expectFail(qc.Cancel(q3.ID))
+	qc.Deliver(q3.ID)
+	fmt.Printf("  -&gt; %v\n", q3.Status())
+	check(q3.Status() == Delivered, "delivered")
+
+	fmt.Println("TIMEOUT: q4 holds bread x4; clock +6 min; sweep")
+	q4 := must(qc.CreateOrder("meera", 0, 0, Lines{"bread": 4}))
+	clock.Advance(6 * 60_000)
+	swept := qc.SweepExpired()
+	fmt.Printf("  swept=%d, %s=%v, %s\n", swept, q4.ID, q4.Status(), stock(near, "bread"))
+	check(swept == 1 &amp;&amp; q4.Status() == Expired, "hold expired")
+	check(near.Item("bread").Available() == 9, "bread released")
+	fmt.Println("PAY q4 success after the hold expired")
+	_, err = qc.OnPayment(q4.ID, true)
+	expectFail(err)
+
+	fmt.Println("RACE: 20 shoppers, 5 milk in DS-race; half the baskets list bread first")
+	race := NewQuickCommerce(NearestFullBasketSelector{MaxKm: 5.0}, clock, 60_000)
+	race.AddProduct("milk", "Milk 1L", 60)
+	race.AddProduct("bread", "Bread", 40)
+	race.AddStore("DS-race", 0, 0)
+	race.Restock("DS-race", "milk", 5)
+	race.Restock("DS-race", "bread", 100)
+	var wonMu sync.Mutex
+	var won []*Order
+	var wg sync.WaitGroup
+	for i := 0; i &lt; 20; i++ {
+		wg.Add(1)
+		go func(i int) { // one goroutine per shopper
+			defer wg.Done()
+			// Go maps have no order; the lock order comes from sortedSKUs either way.
+			o, err := race.CreateOrder(fmt.Sprintf("u%d", i), 0, 0, Lines{"milk": 1, "bread": 1})
+			if err != nil {
+				return // out of stock: expected for 15 of them
+			}
+			wonMu.Lock()
+			won = append(won, o)
+			wonMu.Unlock()
+		}(i)
+	}
+	wg.Wait()
+	ds := must(race.Store("DS-race"))
+	fmt.Printf("  orders=%d  %s\n", len(won), stock(ds, "milk"))
+	check(len(won) == 5 &amp;&amp; ds.Item("milk").Reserved() == 5 &amp;&amp; ds.Item("milk").Available() == 0, "never oversold")
+	for i := 0; i &lt; 3; i++ {
+		race.OnPayment(won[i].ID, true)
+	}
+	clock.Advance(2 * 60_000)
+	raceSwept := race.SweepExpired()
+	fmt.Printf("  3 paid, clock +2 min, swept=%d\n", raceSwept)
+	fmt.Println("  " + stock(ds, "milk"))
+	check(raceSwept == 2, "two unpaid holds expire")
+	check(ds.Item("milk").OnHand() == 2 &amp;&amp; ds.Item("milk").Reserved() == 0, "sold 3, 2 back on sale")
+
+	fmt.Printf("ALL %d CHECKS PASSED\n", checks)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Quick-commerce order + inventory (Zepto style), part 2: the service and the demo (C++14).
+// Reserve stock when an order is created, deduct it when payment succeeds,
+// release it when payment fails, the order is cancelled, or the hold times out.
+// Windows (MinGW g++ 6.3):   g++ -std=c++14 -Wall -Wextra main.cpp -o main &amp;&amp; ./main
+// Linux (real locks/threads): g++ -std=c++14 -Wall -Wextra -pthread -DHAVE_STD_MUTEX main.cpp -o main &amp;&amp; ./main
+// MinGW g++ 6.3 has no std::mutex or std::thread. Without HAVE_STD_MUTEX, Mutex is a do-nothing lock
+// with the same lock()/unlock(), and the 20 shoppers run one after another. Same output both ways.
+#include &lt;algorithm&gt;
+#include &lt;cstdlib&gt;
+#include &lt;functional&gt;
+#include &lt;iostream&gt;
+#include &lt;memory&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+#include "model.h"
+#ifdef HAVE_STD_MUTEX
+#include &lt;thread&gt;
+#endif
+
+// ---------- the service (Facade): the one class callers use ----------
+class QuickCommerce {
+public:
+    QuickCommerce(StoreSelector&amp; selector, Clock&amp; clock, long long holdMs)
+        : selector_(selector), clock_(clock), holdMs_(holdMs) {}
+
+    void addProduct(const string&amp; sku, const string&amp; name, int price) {
+        LockGuard g(reg_);
+        catalog_[sku] = Product{sku, name, price};
+    }
+    void addStore(const string&amp; id, double x, double y) {
+        LockGuard g(reg_);
+        stores_.emplace_back(new DarkStore(id, x, y));
+    }
+    void restock(const string&amp; storeId, const string&amp; sku, int qty) {
+        {
+            LockGuard g(reg_);
+            if (!catalog_.count(sku) || qty &lt;= 0) throw QcError("bad restock " + sku);
+        }
+        store(storeId).item(sku).restock(qty);
+    }
+
+    // Pick a store, reserve the whole basket there, and make the order (waiting for payment).
+    Order&amp; createOrder(const string&amp; customer, double cx, double cy, const Lines&amp; lines) {
+        if (lines.empty()) throw QcError("empty basket");
+        int total = 0;
+        vector&lt;DarkStore*&gt; candidates;
+        {
+            LockGuard g(reg_);
+            for (const auto&amp; kv : lines) {
+                auto p = catalog_.find(kv.first);
+                if (p == catalog_.end() || kv.second &lt;= 0) throw QcError("bad line " + kv.first);
+                total += p-&gt;second.price * kv.second;
+            }
+            for (auto&amp; s : stores_) candidates.push_back(s.get());
+        }
+        while (true) {
+            DarkStore* s = selector_.pick(candidates, cx, cy, lines);
+            if (s == nullptr) throw QcError("out of stock nearby");
+            if (s-&gt;reserveAll(lines)) {                  // the real check, under the SKU locks
+                LockGuard g(reg_);
+                ++seq_;
+                string id = "q" + std::to_string(seq_);
+                orders_.emplace_back(new Order(id, customer, s, lines, total, clock_.nowMs() + holdMs_));
+                return *orders_.back();
+            }
+            candidates.erase(std::find(candidates.begin(), candidates.end(), s));   // stock changed: try the next store
+        }
+    }
+
+    // Payment result from the payment company. It acts only while the order is CREATED.
+    // A duplicate, or a late message after the order moved on, changes nothing.
+    OrderStatus onPayment(const string&amp; orderId, bool success) {
+        Order&amp; o = order(orderId);
+        LockGuard g(o.mu);                               // lock order: the order first, then its SKUs
+        if (o.statusLocked() == OrderStatus::CREATED &amp;&amp; clock_.nowMs() &gt; o.expiresAtMs) expireLocked(o);
+        OrderStatus now = o.statusLocked();
+        if (now != OrderStatus::CREATED) {               // duplicate or late message
+            if (success &amp;&amp; (now == OrderStatus::EXPIRED || now == OrderStatus::CANCELLED))
+                throw QcError("order " + orderId + " is " + name(now) + ": refund the payment");
+            return now;                                  // e.g. failure after success: ignored
+        }
+        if (success) { o.moveToLocked(OrderStatus::CONFIRMED); o.store-&gt;commitAll(o.lines); }
+        else         { o.moveToLocked(OrderStatus::CANCELLED); o.store-&gt;releaseAll(o.lines); }
+        return o.statusLocked();
+    }
+
+    void pack(const string&amp; orderId)     { move(orderId, OrderStatus::PACKED); }
+    void dispatch(const string&amp; orderId) { move(orderId, OrderStatus::OUT_FOR_DELIVERY); }
+    void deliver(const string&amp; orderId)  { move(orderId, OrderStatus::DELIVERED); }
+
+    void cancel(const string&amp; orderId) {
+        Order&amp; o = order(orderId);
+        LockGuard g(o.mu);                               // the state change and its stock change together
+        OrderStatus old = o.moveToLocked(OrderStatus::CANCELLED);
+        if (holdsReservation(old)) o.store-&gt;releaseAll(o.lines);            // never paid: drop the promise
+        else if (holdsDeductedStock(old))                                    // paid: put it back on the shelf
+            for (const auto&amp; kv : o.lines) o.store-&gt;item(kv.first).restock(kv.second);
+    }
+
+    // A timer calls this every few seconds. Returns how many holds were released.
+    int sweepExpired() {
+        vector&lt;Order*&gt; all;
+        {
+            LockGuard g(reg_);
+            for (auto&amp; o : orders_) all.push_back(o.get());
+        }
+        int n = 0;
+        for (Order* o : all) {
+            LockGuard g(o-&gt;mu);
+            if (o-&gt;statusLocked() == OrderStatus::CREATED &amp;&amp; clock_.nowMs() &gt; o-&gt;expiresAtMs &amp;&amp; expireLocked(*o)) ++n;
+        }
+        return n;
+    }
+
+    Order&amp; order(const string&amp; id) {
+        LockGuard g(reg_);
+        for (auto&amp; o : orders_) if (o-&gt;id == id) return *o;
+        throw QcError("unknown order " + id);
+    }
+    DarkStore&amp; store(const string&amp; id) {
+        LockGuard g(reg_);
+        for (auto&amp; s : stores_) if (s-&gt;id == id) return *s;
+        throw QcError("unknown store " + id);
+    }
+
+private:
+    Mutex reg_;                                        // guards catalog, stores, orders and seq
+    std::map&lt;string, Product&gt; catalog_;
+    vector&lt;std::unique_ptr&lt;DarkStore&gt;&gt; stores_;
+    vector&lt;std::unique_ptr&lt;Order&gt;&gt; orders_;
+    int seq_ = 0;
+    StoreSelector&amp; selector_;
+    Clock&amp; clock_;
+    long long holdMs_;
+
+    void move(const string&amp; orderId, OrderStatus next) {
+        Order&amp; o = order(orderId);
+        LockGuard g(o.mu);
+        o.moveToLocked(next);
+    }
+
+    // The caller holds the order's lock.
+    bool expireLocked(Order&amp; o) {
+        if (!canMoveTo(o.statusLocked(), OrderStatus::EXPIRED)) return false;
+        o.moveToLocked(OrderStatus::EXPIRED);
+        o.store-&gt;releaseAll(o.lines);
+        return true;
+    }
+};
+
+// ---------- demo and checks ----------
+static int checks = 0;
+
+static void check(bool ok, const string&amp; what) {
+    if (!ok) { std::cerr &lt;&lt; "FAILED: " &lt;&lt; what &lt;&lt; "\n"; std::exit(1); }
+    ++checks;
+}
+static void expectFail(const std::function&lt;void()&gt;&amp; f) {
+    try { f(); check(false, "should fail"); }
+    catch (const QcError&amp; e) { std::cout &lt;&lt; "rejected: " &lt;&lt; e.what() &lt;&lt; "\n"; ++checks; }
+}
+static string stock(DarkStore&amp; s, const string&amp; sku) {
+    StockItem&amp; i = s.item(sku);
+    return sku + "@" + s.id + " onHand=" + std::to_string(i.onHand()) + " reserved=" + std::to_string(i.reserved()) +
+           " available=" + std::to_string(i.available());
+}
+
+int main() {
+    ManualClock clock;
+    NearestFullBasketSelector nearest(3.0);
+    QuickCommerce qc(nearest, clock, 5 * 60000);
+    qc.addProduct("milk", "Milk 1L", 60);
+    qc.addProduct("bread", "Bread", 40);
+    qc.addProduct("eggs", "Eggs x6", 50);
+    qc.addStore("DS-near", 0.5, 0.5);
+    qc.addStore("DS-far", 2.0, 1.5);
+    qc.restock("DS-near", "milk", 2);
+    qc.restock("DS-near", "bread", 10);
+    qc.restock("DS-far", "milk", 10);
+    qc.restock("DS-far", "bread", 10);
+    qc.restock("DS-far", "eggs", 10);
+    DarkStore&amp; near = qc.store("DS-near");
+    DarkStore&amp; far = qc.store("DS-far");
+
+    std::cout &lt;&lt; "CREATE q1: milk x2, bread x1 (customer at 0,0)\n";
+    Order&amp; q1 = qc.createOrder("asha", 0, 0, {{"milk", 2}, {"bread", 1}});
+    std::cout &lt;&lt; "  -&gt; " &lt;&lt; q1.id &lt;&lt; " at " &lt;&lt; q1.store-&gt;id &lt;&lt; ", total=" &lt;&lt; q1.total &lt;&lt; ", status=" &lt;&lt; name(q1.status()) &lt;&lt; "\n";
+    std::cout &lt;&lt; "  " &lt;&lt; stock(near, "milk") &lt;&lt; "\n";
+    check(q1.store == &amp;near &amp;&amp; q1.total == 160, "nearest store, 2 x 60 + 40");
+    check(near.item("milk").available() == 0 &amp;&amp; near.item("milk").onHand() == 2, "reserved, not deducted");
+
+    std::cout &lt;&lt; "CREATE q2: milk x1, eggs x1 (DS-near has no free milk and no eggs)\n";
+    Order&amp; q2 = qc.createOrder("ravi", 0, 0, {{"milk", 1}, {"eggs", 1}});
+    std::cout &lt;&lt; "  -&gt; " &lt;&lt; q2.id &lt;&lt; " at " &lt;&lt; q2.store-&gt;id &lt;&lt; "\n";
+    check(q2.store == &amp;far, "falls back to the farther store that has the full basket");
+
+    std::cout &lt;&lt; "BAD requests\n";
+    expectFail([&amp;] { qc.createOrder("tom", 9, 9, {{"milk", 1}}); });
+    expectFail([&amp;] { qc.createOrder("tom", 0, 0, {{"caviar", 1}}); });
+    expectFail([&amp;] { qc.createOrder("tom", 0, 0, Lines()); });
+
+    std::cout &lt;&lt; "PAY q1 success, twice (the same message sent again)\n";
+    OrderStatus first = qc.onPayment(q1.id, true);
+    OrderStatus second = qc.onPayment(q1.id, true);
+    std::cout &lt;&lt; "  -&gt; " &lt;&lt; name(first) &lt;&lt; ", " &lt;&lt; name(second) &lt;&lt; "\n";
+    std::cout &lt;&lt; "  " &lt;&lt; stock(near, "milk") &lt;&lt; "\n";
+    check(second == OrderStatus::CONFIRMED, "second success changes nothing");
+    check(near.item("milk").onHand() == 0 &amp;&amp; near.item("milk").reserved() == 0, "deducted once");
+
+    std::cout &lt;&lt; "PAY q1 failure arrives late\n";
+    OrderStatus late = qc.onPayment(q1.id, false);
+    std::cout &lt;&lt; "  -&gt; " &lt;&lt; name(late) &lt;&lt; " (ignored)\n";
+    std::cout &lt;&lt; "  " &lt;&lt; stock(near, "milk") &lt;&lt; "\n";
+    check(late == OrderStatus::CONFIRMED, "late failure does not cancel a paid order");
+    check(near.item("milk").onHand() == 0 &amp;&amp; near.item("milk").reserved() == 0, "counters unchanged");
+
+    std::cout &lt;&lt; "PAY q2 failure\n";
+    OrderStatus q2After = qc.onPayment(q2.id, false);
+    std::cout &lt;&lt; "  -&gt; " &lt;&lt; name(q2After) &lt;&lt; ", " &lt;&lt; stock(far, "eggs") &lt;&lt; "\n";
+    check(q2.status() == OrderStatus::CANCELLED &amp;&amp; far.item("eggs").available() == 10, "eggs released");
+
+    std::cout &lt;&lt; "PACK q1, then CANCEL q1\n";
+    qc.pack(q1.id);
+    qc.cancel(q1.id);
+    std::cout &lt;&lt; "  " &lt;&lt; stock(near, "milk") &lt;&lt; "\n";
+    check(near.item("milk").available() == 2, "paid milk goes back on the shelf");
+
+    std::cout &lt;&lt; "CREATE q3: bread x1; pay, pack, dispatch; then CANCEL\n";
+    Order&amp; q3 = qc.createOrder("meera", 0, 0, {{"bread", 1}});
+    qc.onPayment(q3.id, true);
+    qc.pack(q3.id);
+    qc.dispatch(q3.id);
+    expectFail([&amp;] { qc.cancel(q3.id); });
+    qc.deliver(q3.id);
+    std::cout &lt;&lt; "  -&gt; " &lt;&lt; name(q3.status()) &lt;&lt; "\n";
+    check(q3.status() == OrderStatus::DELIVERED, "delivered");
+
+    std::cout &lt;&lt; "TIMEOUT: q4 holds bread x4; clock +6 min; sweep\n";
+    Order&amp; q4 = qc.createOrder("meera", 0, 0, {{"bread", 4}});
+    clock.advance(6 * 60000);
+    int swept = qc.sweepExpired();
+    std::cout &lt;&lt; "  swept=" &lt;&lt; swept &lt;&lt; ", " &lt;&lt; q4.id &lt;&lt; "=" &lt;&lt; name(q4.status()) &lt;&lt; ", " &lt;&lt; stock(near, "bread") &lt;&lt; "\n";
+    check(swept == 1 &amp;&amp; q4.status() == OrderStatus::EXPIRED, "hold expired");
+    check(near.item("bread").available() == 9, "bread released");
+    std::cout &lt;&lt; "PAY q4 success after the hold expired\n";
+    expectFail([&amp;] { qc.onPayment(q4.id, true); });
+
+    std::cout &lt;&lt; "RACE: 20 shoppers, 5 milk in DS-race; half the baskets list bread first\n";
+    NearestFullBasketSelector wide(5.0);
+    QuickCommerce race(wide, clock, 60000);
+    race.addProduct("milk", "Milk 1L", 60);
+    race.addProduct("bread", "Bread", 40);
+    race.addStore("DS-race", 0, 0);
+    race.restock("DS-race", "milk", 5);
+    race.restock("DS-race", "bread", 100);
+    Mutex wonMu;
+    vector&lt;Order*&gt; won;
+    auto shopper = [&amp;](int i) {
+        // std::map sorts the basket anyway, so "bread first" and "milk first" lock the same way.
+        try {
+            Order&amp; o = race.createOrder("u" + std::to_string(i), 0, 0, {{"milk", 1}, {"bread", 1}});
+            LockGuard g(wonMu);
+            won.push_back(&amp;o);
+        } catch (const QcError&amp;) { /* out of stock: expected for 15 of them */ }
+    };
+#ifdef HAVE_STD_MUTEX
+    vector&lt;std::thread&gt; threads;
+    for (int i = 0; i &lt; 20; ++i) threads.emplace_back(shopper, i);
+    for (auto&amp; t : threads) t.join();
+#else
+    for (int i = 0; i &lt; 20; ++i) shopper(i);           // no threads on MinGW g++ 6.3: one after another
+#endif
+    DarkStore&amp; ds = race.store("DS-race");
+    std::cout &lt;&lt; "  orders=" &lt;&lt; won.size() &lt;&lt; "  " &lt;&lt; stock(ds, "milk") &lt;&lt; "\n";
+    check(won.size() == 5 &amp;&amp; ds.item("milk").reserved() == 5 &amp;&amp; ds.item("milk").available() == 0, "never oversold");
+    for (int i = 0; i &lt; 3; ++i) race.onPayment(won[i]-&gt;id, true);
+    clock.advance(2 * 60000);
+    int raceSwept = race.sweepExpired();
+    std::cout &lt;&lt; "  3 paid, clock +2 min, swept=" &lt;&lt; raceSwept &lt;&lt; "\n";
+    std::cout &lt;&lt; "  " &lt;&lt; stock(ds, "milk") &lt;&lt; "\n";
+    check(raceSwept == 2, "two unpaid holds expire");
+    check(ds.item("milk").onHand() == 2 &amp;&amp; ds.item("milk").reserved() == 0, "sold 3, 2 back on sale");
+
+    std::cout &lt;&lt; "ALL " &lt;&lt; checks &lt;&lt; " CHECKS PASSED\n";
+    return 0;
+}</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li><code>createOrder</code> loops: ask the selector, try <code>reserveAll</code>, and on failure drop that store and ask again. It stops with "out of stock nearby" when no store is left.</li>
+    <li><code>onPayment</code>, <code>cancel</code> and the sweeper each hold the order's lock while they change the state <i>and</i> the stock, so two of them can never act on one order at the same time. Lock order is always: the order first, then its SKUs.</li>
+    <li>The service keeps one small lock (<code>reg</code>) for its own maps and lists. It is held only for a moment and never while waiting for another lock.</li>
+    <li><code>main</code> runs every case: nearest store, fallback store, bad input, a repeated and a late payment message, cancel before and after the rider leaves, a hold that runs out, and 20 shoppers racing for 5 cartons.</li>
+  </ul>
+  <h3>How to build and run</h3>
+  <p>C++ note: this machine has g++ 6.3 (MinGW, for Windows), which has no <code>std::mutex</code> or <code>std::thread</code>. So by default the file uses a do-nothing lock, and the 20 shoppers run one after another. On Linux, add <code>-pthread -DHAVE_STD_MUTEX</code>: the same lines then use a real <code>std::mutex</code> and 20 real threads. Both builds were run (the Linux one with g++ 13.3, 20 runs, and also under ThreadSanitizer, a tool that reports unsafe sharing between threads, with no warnings), and both print the same lines as Java and Go.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre class="terminal"><code>$ javac -d out Model.java Main.java &amp;&amp; java -cp out Main
+CREATE q1: milk x2, bread x1 (customer at 0,0)
+  -&gt; q1 at DS-near, total=160, status=CREATED
+  milk@DS-near onHand=2 reserved=2 available=0
+CREATE q2: milk x1, eggs x1 (DS-near has no free milk and no eggs)
+  -&gt; q2 at DS-far
+BAD requests
+rejected: out of stock nearby
+rejected: bad line caviar
+rejected: empty basket
+PAY q1 success, twice (the same message sent again)
+  -&gt; CONFIRMED, CONFIRMED
+  milk@DS-near onHand=0 reserved=0 available=0
+PAY q1 failure arrives late
+  -&gt; CONFIRMED (ignored)
+  milk@DS-near onHand=0 reserved=0 available=0
+PAY q2 failure
+  -&gt; CANCELLED, eggs@DS-far onHand=10 reserved=0 available=10
+PACK q1, then CANCEL q1
+  milk@DS-near onHand=2 reserved=0 available=2
+CREATE q3: bread x1; pay, pack, dispatch; then CANCEL
+rejected: order q3: OUT_FOR_DELIVERY -&gt; CANCELLED not allowed
+  -&gt; DELIVERED
+TIMEOUT: q4 holds bread x4; clock +6 min; sweep
+  swept=1, q4=EXPIRED, bread@DS-near onHand=9 reserved=0 available=9
+PAY q4 success after the hold expired
+rejected: order q4 is EXPIRED: refund the payment
+RACE: 20 shoppers, 5 milk in DS-race; half the baskets list bread first
+  orders=5  milk@DS-race onHand=5 reserved=5 available=0
+  3 paid, clock +2 min, swept=2
+  milk@DS-race onHand=2 reserved=0 available=2
+ALL 20 CHECKS PASSED</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre class="terminal"><code>$ go run .      # builds model.go and main.go together
+CREATE q1: milk x2, bread x1 (customer at 0,0)
+  -&gt; q1 at DS-near, total=160, status=CREATED
+  milk@DS-near onHand=2 reserved=2 available=0
+CREATE q2: milk x1, eggs x1 (DS-near has no free milk and no eggs)
+  -&gt; q2 at DS-far
+BAD requests
+rejected: out of stock nearby
+rejected: bad line caviar
+rejected: empty basket
+PAY q1 success, twice (the same message sent again)
+  -&gt; CONFIRMED, CONFIRMED
+  milk@DS-near onHand=0 reserved=0 available=0
+PAY q1 failure arrives late
+  -&gt; CONFIRMED (ignored)
+  milk@DS-near onHand=0 reserved=0 available=0
+PAY q2 failure
+  -&gt; CANCELLED, eggs@DS-far onHand=10 reserved=0 available=10
+PACK q1, then CANCEL q1
+  milk@DS-near onHand=2 reserved=0 available=2
+CREATE q3: bread x1; pay, pack, dispatch; then CANCEL
+rejected: order q3: OUT_FOR_DELIVERY -&gt; CANCELLED not allowed
+  -&gt; DELIVERED
+TIMEOUT: q4 holds bread x4; clock +6 min; sweep
+  swept=1, q4=EXPIRED, bread@DS-near onHand=9 reserved=0 available=9
+PAY q4 success after the hold expired
+rejected: order q4 is EXPIRED: refund the payment
+RACE: 20 shoppers, 5 milk in DS-race; half the baskets list bread first
+  orders=5  milk@DS-race onHand=5 reserved=5 available=0
+  3 paid, clock +2 min, swept=2
+  milk@DS-race onHand=2 reserved=0 available=2
+ALL 20 CHECKS PASSED</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre class="terminal"><code>$ g++ -std=c++14 -Wall -Wextra main.cpp -o main &amp;&amp; ./main      # Windows, MinGW g++ 6.3 (no threads); main.cpp includes model.h
+$ g++ -std=c++14 -Wall -Wextra -pthread -DHAVE_STD_MUTEX main.cpp -o main &amp;&amp; ./main   # Linux, real threads: same lines
+CREATE q1: milk x2, bread x1 (customer at 0,0)
+  -&gt; q1 at DS-near, total=160, status=CREATED
+  milk@DS-near onHand=2 reserved=2 available=0
+CREATE q2: milk x1, eggs x1 (DS-near has no free milk and no eggs)
+  -&gt; q2 at DS-far
+BAD requests
+rejected: out of stock nearby
+rejected: bad line caviar
+rejected: empty basket
+PAY q1 success, twice (the same message sent again)
+  -&gt; CONFIRMED, CONFIRMED
+  milk@DS-near onHand=0 reserved=0 available=0
+PAY q1 failure arrives late
+  -&gt; CONFIRMED (ignored)
+  milk@DS-near onHand=0 reserved=0 available=0
+PAY q2 failure
+  -&gt; CANCELLED, eggs@DS-far onHand=10 reserved=0 available=10
+PACK q1, then CANCEL q1
+  milk@DS-near onHand=2 reserved=0 available=2
+CREATE q3: bread x1; pay, pack, dispatch; then CANCEL
+rejected: order q3: OUT_FOR_DELIVERY -&gt; CANCELLED not allowed
+  -&gt; DELIVERED
+TIMEOUT: q4 holds bread x4; clock +6 min; sweep
+  swept=1, q4=EXPIRED, bread@DS-near onHand=9 reserved=0 available=9
+PAY q4 success after the hold expired
+rejected: order q4 is EXPIRED: refund the payment
+RACE: 20 shoppers, 5 milk in DS-race; half the baskets list bread first
+  orders=5  milk@DS-race onHand=5 reserved=5 available=0
+  3 paid, clock +2 min, swept=2
+  milk@DS-race onHand=2 reserved=0 available=2
+ALL 20 CHECKS PASSED</code></pre>
+    </div>
+  </div>
+  <div class="callout note"><p>Read the "PAY q1 failure arrives late" block closely. The order is already paid, so the late failure message is ignored and the milk numbers do not move. That is the bug from the if-chain above, and most candidates never test it.</p></div>

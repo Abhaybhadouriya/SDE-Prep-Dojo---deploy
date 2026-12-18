@@ -1,0 +1,773 @@
+
+        <h2>Live-coding prompts 4-6: rate limiter, retry, text splitter</h2>
+        <p>These three are "AI infrastructure" prompts: small pieces every LLM product needs. They test clean code and edge cases more than algorithms.</p>
+
+        <h3>Prompt 4: token-bucket rate limiter per API key</h3>
+        <p><b>The task.</b> "Each API key may make 5 requests in a burst and 2 requests a second on average. Return allowed or 429." A <b><a href="{{BASE}}interview/glossary#token-bucket">token bucket</a></b> holds up to 5 tokens and refills 2 tokens a second; each request spends 1. A <b>429</b> is the HTTP status "too many requests".</p>
+        <p><b>Arithmetic first.</b> Alice sends 6 requests at time 0: the full bucket has 5, so 5 pass and the 6th gets 429. At 1,500 ms the bucket has refilled 1.5 s x 2 = 3 tokens, so 3 of her next 4 requests pass. After that the bucket is empty: one token needs 1 / 2 = 0.5 s = 500 ms, which is the <code>Retry-After</code> to send back. Bob has his own bucket, so Alice's burst does not affect him.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.HashMap;
+import java.util.Map;
+
+// Token-bucket rate limiter with one bucket per API key.
+// Capacity 5 requests, refill 2 requests a second. We count in milli-tokens
+// (1 request = 1,000) so the refill is exact whole numbers: 2 milli-tokens per ms.
+public class KeyRateLimiter {
+    static final long COST = 1_000;           // one request
+    private final long capacity, perMs;       // in milli-tokens
+    private final Map&lt;String, long[]&gt; buckets = new HashMap&lt;&gt;(); // key -&gt; {tokens, lastMs}
+
+    KeyRateLimiter(long capacityRequests, long requestsPerSecond) {
+        this.capacity = capacityRequests * COST;
+        this.perMs = requestsPerSecond;       // r per s * 1,000 milli / 1,000 ms = r per ms
+    }
+
+    private long[] refill(String key, long nowMs) {
+        long[] b = buckets.computeIfAbsent(key, k -&gt; new long[]{capacity, nowMs}); // new key: full
+        b[0] = Math.min(capacity, b[0] + (nowMs - b[1]) * perMs);
+        b[1] = nowMs;
+        return b;
+    }
+
+    // synchronized: check-and-spend is one step even with many threads
+    synchronized boolean allow(String key, long nowMs) {
+        long[] b = refill(key, nowMs);
+        if (b[0] &gt;= COST) { b[0] -= COST; return true; }
+        return false;
+    }
+
+    // how long to wait before one request fits (the Retry-After value)
+    synchronized long waitMs(String key, long nowMs) {
+        long[] b = refill(key, nowMs);
+        return b[0] &gt;= COST ? 0 : (COST - b[0] + perMs - 1) / perMs;
+    }
+
+    public static void main(String[] args) {
+        KeyRateLimiter rl = new KeyRateLimiter(5, 2);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i &lt; 6; i++) sb.append(rl.allow("alice", 0) ? "ok " : "429 ");
+        System.out.println("t=0     alice x6: " + sb.toString().trim());
+        System.out.println("t=0     bob   x1: " + (rl.allow("bob", 0) ? "ok" : "429"));
+        System.out.println("t=0     alice retry after " + rl.waitMs("alice", 0) + " ms");
+        sb.setLength(0);
+        for (int i = 0; i &lt; 4; i++) sb.append(rl.allow("alice", 1500) ? "ok " : "429 ");
+        System.out.println("t=1500  alice x4: " + sb.toString().trim());
+        System.out.println("t=1500  alice retry after " + rl.waitMs("alice", 1500) + " ms");
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+)
+
+// Token-bucket rate limiter with one bucket per API key.
+// Capacity 5 requests, refill 2 requests a second. We count in milli-tokens
+// (1 request = 1,000) so the refill is exact whole numbers: 2 milli-tokens per ms.
+const cost = 1000 // one request
+
+type bucket struct{ tokens, lastMs int64 }
+
+type KeyRateLimiter struct {
+	mu       sync.Mutex // check-and-spend is one step even with many goroutines
+	capacity int64      // in milli-tokens
+	perMs    int64
+	buckets  map[string]*bucket
+}
+
+func NewKeyRateLimiter(capacityRequests, requestsPerSecond int64) *KeyRateLimiter {
+	return &amp;KeyRateLimiter{capacity: capacityRequests * cost, perMs: requestsPerSecond,
+		buckets: map[string]*bucket{}}
+}
+
+// only called while holding the lock
+func (r *KeyRateLimiter) refill(key string, nowMs int64) *bucket {
+	b, ok := r.buckets[key]
+	if !ok { // new key: full bucket
+		b = &amp;bucket{r.capacity, nowMs}
+		r.buckets[key] = b
+	}
+	b.tokens = min(r.capacity, b.tokens+(nowMs-b.lastMs)*r.perMs)
+	b.lastMs = nowMs
+	return b
+}
+
+func (r *KeyRateLimiter) Allow(key string, nowMs int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b := r.refill(key, nowMs)
+	if b.tokens &gt;= cost {
+		b.tokens -= cost
+		return true
+	}
+	return false
+}
+
+// how long to wait before one request fits (the Retry-After value)
+func (r *KeyRateLimiter) WaitMs(key string, nowMs int64) int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b := r.refill(key, nowMs)
+	if b.tokens &gt;= cost {
+		return 0
+	}
+	return (cost - b.tokens + r.perMs - 1) / r.perMs
+}
+
+func burst(r *KeyRateLimiter, key string, n int, nowMs int64) string {
+	out := []string{}
+	for i := 0; i &lt; n; i++ {
+		if r.Allow(key, nowMs) {
+			out = append(out, "ok")
+		} else {
+			out = append(out, "429")
+		}
+	}
+	return strings.Join(out, " ")
+}
+
+func main() {
+	rl := NewKeyRateLimiter(5, 2)
+	fmt.Println("t=0     alice x6: " + burst(rl, "alice", 6, 0))
+	fmt.Println("t=0     bob   x1: " + burst(rl, "bob", 1, 0))
+	fmt.Printf("t=0     alice retry after %d ms\n", rl.WaitMs("alice", 0))
+	fmt.Println("t=1500  alice x4: " + burst(rl, "alice", 4, 1500))
+	fmt.Printf("t=1500  alice retry after %d ms\n", rl.WaitMs("alice", 1500))
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;algorithm&gt;
+#include &lt;cstdio&gt;
+#include &lt;map&gt;
+#include &lt;string&gt;
+// Turn the lock on unless this is a MinGW build without thread support.
+#if !defined(HAVE_STD_MUTEX) &amp;&amp; (!defined(__MINGW32__) || defined(_GLIBCXX_HAS_GTHREADS))
+#define HAVE_STD_MUTEX
+#endif
+#ifdef HAVE_STD_MUTEX
+#include &lt;mutex&gt;
+#endif
+using namespace std;
+
+// Build: g++ -std=c++14 -Wall key_rate_limiter.cpp   (add -pthread on Linux)
+// The lock turns on by itself; only an old MinGW g++ with win32 threads
+// (no std::mutex) builds without it.
+// Token-bucket rate limiter with one bucket per API key.
+// Capacity 5 requests, refill 2 requests a second. We count in milli-tokens
+// (1 request = 1,000) so the refill is exact whole numbers: 2 milli-tokens per ms.
+const long long COST = 1000; // one request
+
+class KeyRateLimiter {
+    struct Bucket { long long tokens, lastMs; };
+    long long capacity, perMs; // in milli-tokens
+    map&lt;string, Bucket&gt; buckets;
+#ifdef HAVE_STD_MUTEX
+    mutex mu; // check-and-spend is one step even with many threads
+#endif
+
+    Bucket&amp; refill(const string&amp; key, long long nowMs) {
+        if (!buckets.count(key)) buckets[key] = Bucket{capacity, nowMs}; // new key: full
+        Bucket&amp; b = buckets[key];
+        b.tokens = min(capacity, b.tokens + (nowMs - b.lastMs) * perMs);
+        b.lastMs = nowMs;
+        return b;
+    }
+
+public:
+    KeyRateLimiter(long long capacityRequests, long long requestsPerSecond)
+        : capacity(capacityRequests * COST), perMs(requestsPerSecond) {}
+
+    bool allow(const string&amp; key, long long nowMs) {
+#ifdef HAVE_STD_MUTEX
+        lock_guard&lt;mutex&gt; g(mu); // unlocks automatically when the function returns
+#endif
+        Bucket&amp; b = refill(key, nowMs);
+        if (b.tokens &gt;= COST) { b.tokens -= COST; return true; }
+        return false;
+    }
+
+    // how long to wait before one request fits (the Retry-After value)
+    long long waitMs(const string&amp; key, long long nowMs) {
+#ifdef HAVE_STD_MUTEX
+        lock_guard&lt;mutex&gt; g(mu);
+#endif
+        Bucket&amp; b = refill(key, nowMs);
+        return b.tokens &gt;= COST ? 0 : (COST - b.tokens + perMs - 1) / perMs;
+    }
+};
+
+string burst(KeyRateLimiter&amp; r, const string&amp; key, int n, long long nowMs) {
+    string out;
+    for (int i = 0; i &lt; n; i++) out += string(i ? " " : "") + (r.allow(key, nowMs) ? "ok" : "429");
+    return out;
+}
+
+int main() {
+    KeyRateLimiter rl(5, 2);
+    printf("t=0     alice x6: %s\n", burst(rl, "alice", 6, 0).c_str());
+    printf("t=0     bob   x1: %s\n", burst(rl, "bob", 1, 0).c_str());
+    printf("t=0     alice retry after %d ms\n", (int)rl.waitMs("alice", 0));
+    printf("t=1500  alice x4: %s\n", burst(rl, "alice", 4, 1500).c_str());
+    printf("t=1500  alice retry after %d ms\n", (int)rl.waitMs("alice", 1500));
+    return 0;
+}</code></pre>
+  </div>
+</div>
+        <p>Output (the same in all three; the C++ program was also built under Linux g++ with <code>-std=c++14 -pthread</code>, where the lock turns on by itself):</p>
+<pre><code class="language-text">t=0     alice x6: ok ok ok ok ok 429
+t=0     bob   x1: ok
+t=0     alice retry after 500 ms
+t=1500  alice x4: ok ok ok 429
+t=1500  alice retry after 500 ms</code></pre>
+        <ul>
+          <li>Counting in milli-tokens (1 request = 1,000) makes the refill exact whole numbers: 2 milli-tokens per millisecond. No floating-point drift.</li>
+          <li>A new key starts with a full bucket, created on first use.</li>
+          <li>The lock (<code>synchronized</code>, <code>sync.Mutex</code>, <code>std::mutex</code>) makes check-and-spend one step, so two threads can never spend the same token. The C++ version turns the lock on by itself (<code>HAVE_STD_MUTEX</code>); only an old MinGW g++ with win32 threads, which has no <code>std::mutex</code>, builds without it.</li>
+          <li><code>waitMs</code> rounds up, so the client never retries a millisecond too early.</li>
+        </ul>
+        <div class="stepper" data-stepper>
+          <svg viewBox="0 0 860 330" role="img" aria-label="Alice's bucket level over time. At t = 0 it is full at 5; five requests pass and the level falls to 0; a sixth gets 429 with Retry-After 500 ms. The bucket refills 2 per second, a rising line to 3 at t = 1500 ms. Then three requests pass, the level falls to 0, and a fourth gets 429 with Retry-After 500 ms.">
+            <text class="label small start" x="20" y="22">Alice's bucket: capacity 5, refill 2 per second</text>
+            <line class="line" x1="80" y1="250" x2="790" y2="250"/><line class="line" x1="80" y1="250" x2="80" y2="60"/>
+            <text class="label small end" x="72" y="250">0</text>
+            <text class="label small end" x="72" y="214">1</text>
+            <text class="label small end" x="72" y="178">2</text>
+            <text class="label small end" x="72" y="142">3</text>
+            <text class="label small end" x="72" y="106">4</text>
+            <text class="label small end" x="72" y="70">5</text>
+            <text class="label small" x="80" y="270">0 ms</text>
+            <text class="label small" x="280" y="270">500 ms</text>
+            <text class="label small" x="480" y="270">1000 ms</text>
+            <text class="label small" x="680" y="270">1500 ms</text>
+            <text class="label small" x="40" y="50">tokens</text>
+            <g data-step="1">
+              <path class="line" d="M80 70 L110 70"/>
+              <path class="arrow bad" d="M110 70 L110 246"/>
+              <text class="label small ok start" x="120" y="106">5 x ok: 5 -&gt; 0</text>
+              <rect class="box fail" x="120" y="130" width="56" height="24"/><text class="label small" x="148" y="142">429</text>
+            </g>
+            <g data-step="2">
+              <path class="line" d="M110 250 L680 142"/>
+              <path class="line dashed" d="M280 250 L280 70"/>
+              <text class="label small start" x="286" y="80">Retry-After 500 ms: 1 token is back</text>
+              <text class="label small start" x="400" y="234.8">+2 tokens per second</text>
+            </g>
+            <g data-step="3">
+              <path class="arrow bad" d="M680 142 L680 246"/>
+              <text class="label small ok start" x="690" y="160">3 x ok: 3 -&gt; 0</text>
+              <rect class="box fail" x="690" y="184" width="56" height="24"/><text class="label small" x="718" y="196">429</text>
+              <text class="label small start" x="690" y="228.4">retry after 500 ms</text>
+            </g>
+          </svg>
+          <ol class="stepper-captions">
+            <li><b>Burst.</b> Five requests empty the full bucket; the sixth gets 429.</li>
+            <li><b>Refill.</b> 2 tokens a second: after 1,500 ms the bucket holds 3.</li>
+            <li><b>Burst again.</b> Three requests pass and the fourth gets 429.</li>
+          </ol>
+        </div>
+        <div class="followups"><h5>Likely follow-ups</h5><ul>
+          <li>Many servers? Each process has its own map. Share the bucket in Redis and update it atomically (a Lua script), or give each of N servers 1/N of the limit.</li>
+          <li>Memory for a million keys? Two numbers per key, about 16 bytes plus map overhead; remove buckets that have been full and idle for a while.</li>
+          <li>LLM providers limit tokens per minute, not requests. Charge the estimated tokens (prompt characters / 4 + max output) instead of 1, then refund the unused part. That version is on <a href="{{BASE}}hld/ai-14#rate-limit-code">LLM Cost, Latency &amp; Reliability</a>.</li>
+        </ul></div>
+
+        <h3>Prompt 5: retry with exponential backoff and jitter</h3>
+        <p><b>The task.</b> "Wrap a flaky API call: retry failures with exponential backoff and jitter, at most 5 attempts." <b>Exponential backoff</b> means each wait is twice as long as the last: 100, 200, 400, 800 ms (capped at 2,000). <b>Jitter</b> adds randomness so that 1,000 clients that failed at the same moment do not all retry at the same moment. This uses "full jitter": wait a random time between 0 and the ceiling.</p>
+        <p><b>What to retry.</b> 429 (too many requests), 500, 502, 503 and 504 (server errors; some providers also send 529 "overloaded"), timeouts and connection resets can succeed later. 501 (not implemented) never will. A 400 (bad request: for example the prompt is too long) will fail the same way every time, so retrying only wastes time and money.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.function.IntUnaryOperator;
+
+// Retry with exponential backoff and full jitter.
+// wait = random(0 .. min(cap, base * 2^attempt)). Only 429, 500, 502, 503, 504 and 529 are retried
+// (a real client also retries timeouts and connection resets; never 400/401/403/501).
+// The random numbers come from a tiny fixed generator so every language prints the same.
+public class RetryBackoff {
+    static long seed = 42;
+    static long nextRand() {                        // linear congruential generator
+        seed = (seed * 1103515245L + 12345L) &amp; 0x7fffffffL;
+        return seed;
+    }
+
+    static boolean retryable(int status) {
+        return status == 429 || status == 500 || status == 502 || status == 503 || status == 504 || status == 529;
+    }
+
+    // call.applyAsInt(attempt) returns an HTTP status; 200 means success
+    static int callWithRetry(IntUnaryOperator call, int maxAttempts, long baseMs, long capMs) {
+        long waited = 0;
+        for (int attempt = 0; ; attempt++) {
+            int status = call.applyAsInt(attempt);
+            if (status == 200) {
+                System.out.printf("  attempt %d: 200 OK (total wait %d ms)%n", attempt + 1, waited);
+                return status;
+            }
+            if (!retryable(status)) {
+                System.out.printf("  attempt %d: %d, not retryable, give up%n", attempt + 1, status);
+                return status;
+            }
+            if (attempt + 1 == maxAttempts) {
+                System.out.printf("  attempt %d: %d, out of attempts, give up%n", attempt + 1, status);
+                return status;
+            }
+            long ceiling = Math.min(capMs, baseMs &lt;&lt; attempt);   // base * 2^attempt
+            long wait = nextRand() % (ceiling + 1);              // full jitter
+            waited += wait;
+            System.out.printf("  attempt %d: %d, wait %d ms (ceiling %d)%n", attempt + 1, status, wait, ceiling);
+            // real code: Thread.sleep(wait); here we only print it
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println("flaky: 503 three times, then OK");
+        callWithRetry(a -&gt; a &lt; 3 ? 503 : 200, 5, 100, 2000);
+        System.out.println("bad request: 400");
+        callWithRetry(a -&gt; 400, 5, 100, 2000);
+        System.out.println("provider down: always 503");
+        callWithRetry(a -&gt; 503, 5, 100, 2000);
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import "fmt"
+
+// Retry with exponential backoff and full jitter.
+// wait = random(0 .. min(cap, base * 2^attempt)). Only 429, 500, 502, 503, 504 and 529 are retried
+// (a real client also retries timeouts and connection resets; never 400/401/403/501).
+// The random numbers come from a tiny fixed generator so every language prints the same.
+var seed int64 = 42
+
+func nextRand() int64 { // linear congruential generator
+	seed = (seed*1103515245 + 12345) &amp; 0x7fffffff
+	return seed
+}
+
+func retryable(status int) bool {
+	return status == 429 || status == 500 || status == 502 || status == 503 || status == 504 || status == 529
+}
+
+// call(attempt) returns an HTTP status; 200 means success
+func callWithRetry(call func(int) int, maxAttempts int, baseMs, capMs int64) int {
+	var waited int64
+	for attempt := 0; ; attempt++ {
+		status := call(attempt)
+		if status == 200 {
+			fmt.Printf("  attempt %d: 200 OK (total wait %d ms)\n", attempt+1, waited)
+			return status
+		}
+		if !retryable(status) {
+			fmt.Printf("  attempt %d: %d, not retryable, give up\n", attempt+1, status)
+			return status
+		}
+		if attempt+1 == maxAttempts {
+			fmt.Printf("  attempt %d: %d, out of attempts, give up\n", attempt+1, status)
+			return status
+		}
+		ceiling := min(capMs, baseMs&lt;&lt;attempt) // base * 2^attempt
+		wait := nextRand() % (ceiling + 1)     // full jitter
+		waited += wait
+		fmt.Printf("  attempt %d: %d, wait %d ms (ceiling %d)\n", attempt+1, status, wait, ceiling)
+		// real code: time.Sleep(time.Duration(wait) * time.Millisecond); here we only print it
+	}
+}
+
+func main() {
+	fmt.Println("flaky: 503 three times, then OK")
+	callWithRetry(func(a int) int {
+		if a &lt; 3 {
+			return 503
+		}
+		return 200
+	}, 5, 100, 2000)
+	fmt.Println("bad request: 400")
+	callWithRetry(func(int) int { return 400 }, 5, 100, 2000)
+	fmt.Println("provider down: always 503")
+	callWithRetry(func(int) int { return 503 }, 5, 100, 2000)
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;algorithm&gt;
+#include &lt;cstdio&gt;
+#include &lt;functional&gt;
+using namespace std;
+
+// Retry with exponential backoff and full jitter.
+// wait = random(0 .. min(cap, base * 2^attempt)). Only 429, 500, 502, 503, 504 and 529 are retried
+// (a real client also retries timeouts and connection resets; never 400/401/403/501).
+// The random numbers come from a tiny fixed generator so every language prints the same.
+long long seed = 42;
+long long nextRand() { // linear congruential generator
+    seed = (seed * 1103515245LL + 12345LL) &amp; 0x7fffffffLL;
+    return seed;
+}
+
+bool retryable(int status) {
+    return status == 429 || status == 500 || status == 502 || status == 503 || status == 504 || status == 529;
+}
+
+// call(attempt) returns an HTTP status; 200 means success
+int callWithRetry(function&lt;int(int)&gt; call, int maxAttempts, long long baseMs, long long capMs) {
+    long long waited = 0;
+    for (int attempt = 0;; attempt++) {
+        int status = call(attempt);
+        if (status == 200) {
+            printf("  attempt %d: 200 OK (total wait %d ms)\n", attempt + 1, (int)waited);
+            return status;
+        }
+        if (!retryable(status)) {
+            printf("  attempt %d: %d, not retryable, give up\n", attempt + 1, status);
+            return status;
+        }
+        if (attempt + 1 == maxAttempts) {
+            printf("  attempt %d: %d, out of attempts, give up\n", attempt + 1, status);
+            return status;
+        }
+        long long ceiling = min(capMs, baseMs &lt;&lt; attempt); // base * 2^attempt
+        long long wait = nextRand() % (ceiling + 1);       // full jitter
+        waited += wait;
+        printf("  attempt %d: %d, wait %d ms (ceiling %d)\n", attempt + 1, status, (int)wait, (int)ceiling);
+        // real code: sleep for wait ms; here we only print it
+    }
+}
+
+int main() {
+    printf("flaky: 503 three times, then OK\n");
+    callWithRetry([](int a) { return a &lt; 3 ? 503 : 200; }, 5, 100, 2000);
+    printf("bad request: 400\n");
+    callWithRetry([](int) { return 400; }, 5, 100, 2000);
+    printf("provider down: always 503\n");
+    callWithRetry([](int) { return 503; }, 5, 100, 2000);
+    return 0;
+}</code></pre>
+  </div>
+</div>
+        <p>Output (the same in all three languages):</p>
+<pre><code class="language-text">flaky: 503 three times, then OK
+  attempt 1: 503, wait 79 ms (ceiling 100)
+  attempt 2: 503, wait 122 ms (ceiling 200)
+  attempt 3: 503, wait 100 ms (ceiling 400)
+  attempt 4: 200 OK (total wait 301 ms)
+bad request: 400
+  attempt 1: 400, not retryable, give up
+provider down: always 503
+  attempt 1: 503, wait 74 ms (ceiling 100)
+  attempt 2: 503, wait 46 ms (ceiling 200)
+  attempt 3: 503, wait 213 ms (ceiling 400)
+  attempt 4: 503, wait 512 ms (ceiling 800)
+  attempt 5: 503, out of attempts, give up</code></pre>
+        <ul>
+          <li>Flaky case: three 503s, then success on attempt 4 after 79 + 122 + 100 = 301 ms of waiting in total.</li>
+          <li>The 400 stops at once: not retryable.</li>
+          <li>Provider down: the ceilings double 100, 200, 400, 800, and after 5 attempts we give up instead of waiting forever. The caller should then use a fallback (another model or region, or a friendly error).</li>
+          <li>The random numbers come from a tiny fixed generator (a linear congruential generator) so all three languages print the same; real code uses the language's normal random source. The call and the sleep are passed in, so the logic is easy to test without really waiting.</li>
+        </ul>
+        <div class="followups"><h5>Likely follow-ups</h5><ul>
+          <li>The server sends <code>Retry-After: 2</code>? Wait at least that long; it knows better than your formula.</li>
+          <li>Is it safe to retry a payment or "send email" call? Only with an idempotency key, so the server can spot a repeat and not do it twice.</li>
+          <li>Retries during an outage make it worse. Add a retry budget (for example at most 10% extra calls) or a circuit breaker that stops calling a failing provider for a while.</li>
+          <li>Streaming? Retry only before the first token arrives; after that, a retry would show the user a second, different answer.</li>
+        </ul></div>
+
+        <h3>Prompt 6: a text splitter with overlap</h3>
+        <p><b>The task.</b> "Split documents into chunks of at most N characters with some overlap, for RAG." Two parts. First, fixed windows: a 1,000-token document with size 300 and overlap 50 starts a new window every 300 - 50 = 250 tokens: 0-300, 250-550, 500-800, 750-1,000, so 4 chunks. Second, a <b>recursive splitter</b>: cut at the biggest natural break first (paragraph, then line, then sentence, then word) so chunks do not end mid-sentence, and repeat the last whole sentence or two at the start of the next chunk.</p>
+        <p><b>The idea.</b> If the text fits, return it. Otherwise find the first separator that occurs, cut after each one (keeping the separator, so no text is lost), and pack pieces into chunks up to the size. When a chunk is full, start the next one with its last few pieces, as long as they are no longer than the overlap. A piece that alone is too big is split again with the next, smaller separator.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+
+// 1. Fixed windows with overlap.  2. A recursive splitter that cuts at the
+// biggest natural break first (paragraph, line, sentence, word) and repeats
+// whole pieces at the start of the next chunk as overlap. Lengths are characters.
+public class TextSplitter {
+    static List&lt;int[]&gt; windows(int total, int size, int overlap) {
+        List&lt;int[]&gt; out = new ArrayList&lt;&gt;();
+        for (int start = 0; ; start += size - overlap) {   // each window starts size-overlap later
+            int end = Math.min(start + size, total);
+            out.add(new int[]{start, end});
+            if (end == total) break;
+        }
+        return out;
+    }
+
+    static final String[] SEPS = {"\n\n", "\n", ". ", " "};
+
+    // cut after every separator and keep it on the piece, so no text is lost
+    static List&lt;String&gt; pieces(String text, String sep) {
+        List&lt;String&gt; out = new ArrayList&lt;&gt;();
+        int i = 0;
+        while (true) {
+            int j = text.indexOf(sep, i);
+            if (j &lt; 0) { if (i &lt; text.length()) out.add(text.substring(i)); break; }
+            out.add(text.substring(i, j + sep.length()));
+            i = j + sep.length();
+        }
+        return out;
+    }
+
+    static void emit(List&lt;String&gt; chunks, String s) {
+        s = s.replaceAll("\\s+$", "");                 // drop trailing spaces and newlines
+        if (!s.isEmpty()) chunks.add(s);
+    }
+
+    static List&lt;String&gt; split(String text, int size, int overlap, int from) {
+        List&lt;String&gt; chunks = new ArrayList&lt;&gt;();
+        if (text.length() &lt;= size) { emit(chunks, text); return chunks; }
+        int si = from;                                 // first separator found in the text
+        while (si &lt; SEPS.length &amp;&amp; !text.contains(SEPS[si])) si++;
+        if (si == SEPS.length) {                       // no break at all: hard cut
+            for (int[] w : windows(text.length(), size, overlap)) emit(chunks, text.substring(w[0], w[1]));
+            return chunks;
+        }
+        List&lt;String&gt; cur = new ArrayList&lt;&gt;();          // pieces of the chunk being built
+        for (String p : pieces(text, SEPS[si])) {
+            if (p.length() &gt; size) {                   // too big: flush, then split it finer
+                if (!cur.isEmpty()) { emit(chunks, String.join("", cur)); cur.clear(); }
+                chunks.addAll(split(p, size, overlap, si + 1));
+                continue;
+            }
+            if (!cur.isEmpty() &amp;&amp; len(cur) + p.length() &gt; size) {
+                emit(chunks, String.join("", cur));
+                // keep the last pieces as overlap while short enough and p still fits
+                while (!cur.isEmpty() &amp;&amp; (len(cur) &gt; overlap || len(cur) + p.length() &gt; size)) cur.remove(0);
+            }
+            cur.add(p);
+        }
+        if (!cur.isEmpty()) emit(chunks, String.join("", cur));
+        return chunks;
+    }
+
+    static int len(List&lt;String&gt; parts) { return String.join("", parts).length(); }
+
+    public static void main(String[] args) {
+        for (int[] w : windows(1000, 300, 50)) System.out.print(w[0] + "-" + w[1] + " ");
+        System.out.println();
+        String text = "RAG finds facts. It writes an answer. It cites sources.\n\n"
+                + "Chunks must be small. Overlap keeps context. Tables stay whole.\nThe end.";
+        for (String c : split(text, 50, 25, 0)) System.out.println(c.length() + " [" + c + "]");
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+// 1. Fixed windows with overlap.  2. A recursive splitter that cuts at the
+// biggest natural break first (paragraph, line, sentence, word) and repeats
+// whole pieces at the start of the next chunk as overlap. Lengths are characters.
+
+func windows(total, size, overlap int) [][2]int {
+	out := [][2]int{}
+	for start := 0; ; start += size - overlap { // each window starts size-overlap later
+		end := min(start+size, total)
+		out = append(out, [2]int{start, end})
+		if end == total {
+			break
+		}
+	}
+	return out
+}
+
+var seps = []string{"\n\n", "\n", ". ", " "}
+
+// cut after every separator and keep it on the piece, so no text is lost
+func pieces(text, sep string) []string {
+	out := []string{}
+	for {
+		j := strings.Index(text, sep)
+		if j &lt; 0 {
+			if text != "" {
+				out = append(out, text)
+			}
+			return out
+		}
+		out = append(out, text[:j+len(sep)])
+		text = text[j+len(sep):]
+	}
+}
+
+func emit(chunks []string, s string) []string {
+	s = strings.TrimRight(s, " \n\t") // drop trailing spaces and newlines
+	if s != "" {
+		chunks = append(chunks, s)
+	}
+	return chunks
+}
+
+func split(text string, size, overlap, from int) []string {
+	chunks := []string{}
+	if len(text) &lt;= size {
+		return emit(chunks, text)
+	}
+	si := from // first separator found in the text
+	for si &lt; len(seps) &amp;&amp; !strings.Contains(text, seps[si]) {
+		si++
+	}
+	if si == len(seps) { // no break at all: hard cut
+		for _, w := range windows(len(text), size, overlap) {
+			chunks = emit(chunks, text[w[0]:w[1]])
+		}
+		return chunks
+	}
+	cur := []string{} // pieces of the chunk being built
+	length := func() int { return len(strings.Join(cur, "")) }
+	for _, p := range pieces(text, seps[si]) {
+		if len(p) &gt; size { // too big: flush, then split it finer
+			if len(cur) &gt; 0 {
+				chunks = emit(chunks, strings.Join(cur, ""))
+				cur = cur[:0]
+			}
+			chunks = append(chunks, split(p, size, overlap, si+1)...)
+			continue
+		}
+		if len(cur) &gt; 0 &amp;&amp; length()+len(p) &gt; size {
+			chunks = emit(chunks, strings.Join(cur, ""))
+			// keep the last pieces as overlap while short enough and p still fits
+			for len(cur) &gt; 0 &amp;&amp; (length() &gt; overlap || length()+len(p) &gt; size) {
+				cur = cur[1:]
+			}
+		}
+		cur = append(cur, p)
+	}
+	if len(cur) &gt; 0 {
+		chunks = emit(chunks, strings.Join(cur, ""))
+	}
+	return chunks
+}
+
+func main() {
+	for _, w := range windows(1000, 300, 50) {
+		fmt.Printf("%d-%d ", w[0], w[1])
+	}
+	fmt.Println()
+	text := "RAG finds facts. It writes an answer. It cites sources.\n\n" +
+		"Chunks must be small. Overlap keeps context. Tables stay whole.\nThe end."
+	for _, c := range split(text, 50, 25, 0) {
+		fmt.Printf("%d [%s]\n", len(c), c)
+	}
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;algorithm&gt;
+#include &lt;cstdio&gt;
+#include &lt;string&gt;
+#include &lt;utility&gt;
+#include &lt;vector&gt;
+using namespace std;
+
+// 1. Fixed windows with overlap.  2. A recursive splitter that cuts at the
+// biggest natural break first (paragraph, line, sentence, word) and repeats
+// whole pieces at the start of the next chunk as overlap. Lengths are characters.
+vector&lt;pair&lt;int, int&gt;&gt; windows(int total, int size, int overlap) {
+    vector&lt;pair&lt;int, int&gt;&gt; out;
+    for (int start = 0;; start += size - overlap) { // each window starts size-overlap later
+        int end = min(start + size, total);
+        out.push_back(make_pair(start, end));
+        if (end == total) break;
+    }
+    return out;
+}
+
+const vector&lt;string&gt; SEPS = {"\n\n", "\n", ". ", " "};
+
+// cut after every separator and keep it on the piece, so no text is lost
+vector&lt;string&gt; pieces(const string&amp; text, const string&amp; sep) {
+    vector&lt;string&gt; out;
+    size_t i = 0;
+    while (true) {
+        size_t j = text.find(sep, i);
+        if (j == string::npos) { if (i &lt; text.size()) out.push_back(text.substr(i)); break; }
+        out.push_back(text.substr(i, j + sep.size() - i));
+        i = j + sep.size();
+    }
+    return out;
+}
+
+string join(const vector&lt;string&gt;&amp; parts) {
+    string s;
+    for (const string&amp; p : parts) s += p;
+    return s;
+}
+
+void emit(vector&lt;string&gt;&amp; chunks, string s) {
+    while (!s.empty() &amp;&amp; (s.back() == ' ' || s.back() == '\n' || s.back() == '\t')) s.pop_back();
+    if (!s.empty()) chunks.push_back(s); // drop empty chunks
+}
+
+vector&lt;string&gt; split(const string&amp; text, int size, int overlap, size_t from) {
+    vector&lt;string&gt; chunks;
+    if ((int)text.size() &lt;= size) { emit(chunks, text); return chunks; }
+    size_t si = from; // first separator found in the text
+    while (si &lt; SEPS.size() &amp;&amp; text.find(SEPS[si]) == string::npos) si++;
+    if (si == SEPS.size()) { // no break at all: hard cut
+        for (const auto&amp; w : windows(text.size(), size, overlap))
+            emit(chunks, text.substr(w.first, w.second - w.first));
+        return chunks;
+    }
+    vector&lt;string&gt; cur; // pieces of the chunk being built
+    for (const string&amp; p : pieces(text, SEPS[si])) {
+        if ((int)p.size() &gt; size) { // too big: flush, then split it finer
+            if (!cur.empty()) { emit(chunks, join(cur)); cur.clear(); }
+            vector&lt;string&gt; sub = split(p, size, overlap, si + 1);
+            chunks.insert(chunks.end(), sub.begin(), sub.end());
+            continue;
+        }
+        if (!cur.empty() &amp;&amp; (int)(join(cur).size() + p.size()) &gt; size) {
+            emit(chunks, join(cur));
+            // keep the last pieces as overlap while short enough and p still fits
+            while (!cur.empty() &amp;&amp; ((int)join(cur).size() &gt; overlap ||
+                                    (int)(join(cur).size() + p.size()) &gt; size))
+                cur.erase(cur.begin());
+        }
+        cur.push_back(p);
+    }
+    if (!cur.empty()) emit(chunks, join(cur));
+    return chunks;
+}
+
+int main() {
+    for (const auto&amp; w : windows(1000, 300, 50)) printf("%d-%d ", w.first, w.second);
+    printf("\n");
+    string text = "RAG finds facts. It writes an answer. It cites sources.\n\n"
+                  "Chunks must be small. Overlap keeps context. Tables stay whole.\nThe end.";
+    for (const string&amp; c : split(text, 50, 25, 0)) printf("%d [%s]\n", (int)c.size(), c.c_str());
+    return 0;
+}</code></pre>
+  </div>
+</div>
+        <p>Output (the same in all three languages):</p>
+<pre><code class="language-text">0-300 250-550 500-800 750-1000 
+37 [RAG finds facts. It writes an answer.]
+38 [It writes an answer. It cites sources.]
+44 [Chunks must be small. Overlap keeps context.]
+41 [Overlap keeps context. Tables stay whole.]
+8 [The end.]</code></pre>
+        <ul>
+          <li>The first line checks the fixed-window case: four windows, as calculated.</li>
+          <li>"It writes an answer." appears in chunks 1 and 2: that is the overlap. A question about "the answer" finds it with its context either way.</li>
+          <li>The first paragraph (57 characters with its blank line) is too big for 50, so it is split again at sentences; the second paragraph is split at the line break and then at sentences.</li>
+          <li>Trailing spaces and newlines are trimmed and empty chunks are dropped, a common bug in quick versions.</li>
+          <li>Lengths here are characters to keep the code short. Real splitters count tokens with the model's tokenizer.</li>
+        </ul>
+        <div class="followups"><h5>Likely follow-ups</h5><ul>
+          <li>Tables and code blocks? Detect them while parsing and keep each as one chunk, even if it is a little over the size.</li>
+          <li>Each chunk loses its heading. Fix? Add the document title and section heading to the front of each chunk before embedding ("contextual chunk headers").</li>
+          <li>Complexity? Roughly O(n) per level; this short version rebuilds strings when measuring, which is fine for an interview but worth mentioning.</li>
+        </ul></div>
+        <div class="callout tip"><p><b>Two more prompts to practise without code here.</b> (1) "Parse the model's JSON reply, validate it against a schema, and retry once with the error message": write a validator that checks required fields, types and enum values, and returns a list of errors to send back. (2) "Implement an agent loop with a step limit": the pseudo-code is in the <a href="#bank-l2">Intermediate bank</a>. Both were reported in 2025-2026 loops and both test the same thing: never trust model output without checking it in code.</p></div>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>A shop counter has a ticket machine (rate limiter: only so many customers served per minute), a "please try again in a moment" sign that waits a little longer each time and not everyone at once (backoff with jitter), and a clerk who cuts a long receipt at the end of a line, not mid-word, and repeats the last line on the next page so nothing is lost (the splitter).</p>
+        </div>
+      

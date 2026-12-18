@@ -1,0 +1,890 @@
+<h3 id="code-service">2. The service: the one front door</h3>
+  <p class="small">Files: <code>java/QaService.java</code>, <code>go/service.go</code>, <code>cpp/service.h</code></p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// QaService.java: the one class the driver talks to.
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
+// ---------- service (facade: the one class the driver talks to) ----------
+final class QaService {
+    private final ReputationPolicy reputation;
+    private final List&lt;PermissionRule&gt; rules;
+    private final Map&lt;String, User&gt; users = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Question&gt; questions = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Post&gt; posts = new ConcurrentHashMap&lt;&gt;();            // questions and answers
+    private final Map&lt;String, Set&lt;String&gt;&gt; wordIndex = new ConcurrentHashMap&lt;&gt;(); // word -&gt; question ids
+    private final List&lt;QaListener&gt; listeners = new CopyOnWriteArrayList&lt;&gt;();
+    private final AtomicLong clock = new AtomicLong();                          // time as 1, 2, 3 ...
+    private final AtomicInteger nextUser = new AtomicInteger(1), nextQ = new AtomicInteger(1),
+            nextA = new AtomicInteger(1), nextC = new AtomicInteger(1);
+
+    QaService(ReputationPolicy reputation, List&lt;PermissionRule&gt; rules) {
+        this.reputation = reputation; this.rules = rules;
+    }
+
+    void addListener(QaListener l) { listeners.add(l); }
+
+    String register(String name) {
+        String id = "U" + nextUser.getAndIncrement();
+        users.put(id, new User(id, name));
+        return id;
+    }
+
+    void subscribe(String userId, String... topics) { user(userId).topics.addAll(Arrays.asList(topics)); }
+    void unsubscribe(String userId, String topic) { user(userId).topics.remove(topic); }
+    void bonus(String userId, int points) { user(userId).addReputation(points); }   // e.g. a sign-up bonus
+
+    String ask(String userId, String title, String body, String... tags) {
+        User u = user(userId);
+        if (title == null || title.trim().isEmpty()) throw new QaException("title is empty");
+        if (tags.length == 0) throw new QaException("a question needs at least one tag");
+        Set&lt;String&gt; tagSet = new HashSet&lt;&gt;(Arrays.asList(tags));
+        allow(u, Action.ASK, tagSet);                        // check before taking an id
+        Question q = new Question("Q" + nextQ.getAndIncrement(), u, title.trim(), body, tagSet, clock.incrementAndGet());
+        q.followers.add(u.id);
+        questions.put(q.id, q);
+        posts.put(q.id, q);
+        for (String w : words(q.title + " " + q.body)) {
+            // computeIfAbsent: get the set for w, or create an empty one if missing (in one safe step)
+            wordIndex.computeIfAbsent(w, k -&gt; ConcurrentHashMap.newKeySet()).add(q.id);
+        }
+        return q.id;
+    }
+
+    String answer(String userId, String questionId, String body) {
+        User u = user(userId);
+        Question q = question(questionId);
+        if (body == null || body.trim().isEmpty()) throw new QaException("answer is empty");
+        allow(u, Action.ANSWER, q.tags);
+        Answer a = new Answer("A" + nextA.getAndIncrement(), u, q, body.trim(), clock.incrementAndGet());
+        posts.put(a.id, a);
+        q.answers.add(a);
+        q.followers.add(u.id);
+        List&lt;String[]&gt; events = new ArrayList&lt;&gt;();
+        for (String f : new TreeSet&lt;&gt;(q.followers))          // sorted, so the output is always the same
+            if (!f.equals(u.id)) events.add(new String[]{f, u.name + " answered " + q.id + ": " + q.title});
+        fire(events);
+        return a.id;
+    }
+
+    String comment(String userId, String postId, String text) {
+        User u = user(userId);
+        Post p = post(postId);
+        allow(u, Action.COMMENT, p.question().tags);
+        Comment c = new Comment("C" + nextC.getAndIncrement(), u, text);
+        p.comments.add(c);
+        if (!p.author.id.equals(u.id)) fire(Collections.singletonList(new String[]{p.author.id, u.name + " commented on " + p.id}));
+        return c.id;
+    }
+
+    /** Cast or change a vote. The same vote twice is rejected; UP after DOWN undoes the old points first. */
+    void vote(String userId, String postId, VoteType v) {
+        User u = user(userId);
+        Post p = post(postId);
+        if (p.author.id.equals(u.id)) throw new QaException(u.name + " cannot vote on own post");
+        allow(u, v == VoteType.UP ? Action.UPVOTE : Action.DOWNVOTE, p.question().tags);
+        p.lock.lock();
+        try {
+            VoteType old = p.putVote(u.id, v);
+            if (old == v) throw new QaException(u.name + " already voted " + v + " on " + p.id);
+            if (old != null) applyVote(u, p, old, -1);       // undo the old vote's points
+            applyVote(u, p, v, +1);
+        } finally { p.lock.unlock(); }
+    }
+
+    void retractVote(String userId, String postId) {
+        User u = user(userId);
+        Post p = post(postId);
+        p.lock.lock();
+        try {
+            VoteType old = p.removeVote(u.id);
+            if (old == null) throw new QaException(u.name + " has no vote on " + p.id);
+            applyVote(u, p, old, -1);
+        } finally { p.lock.unlock(); }
+    }
+
+    /** Only the asker accepts. Accepting another answer moves the +15 to the new answerer. */
+    void accept(String userId, String answerId) {
+        User u = user(userId);
+        Post p = post(answerId);
+        if (p.isQuestion()) throw new QaException(answerId + " is not an answer");
+        Answer a = (Answer) p;
+        Question q = a.parent;
+        if (!q.author.id.equals(u.id)) throw new QaException("only " + q.author.name + " can accept answers on " + q.id);
+        allow(u, Action.ACCEPT, q.tags);
+        List&lt;String[]&gt; events = new ArrayList&lt;&gt;();
+        q.lock.lock();
+        try {
+            Answer old = q.accepted;
+            if (old == a) return;
+            boolean oldPaid = old != null &amp;&amp; !old.author.id.equals(u.id);   // your own answer earns nothing
+            boolean newPays = !a.author.id.equals(u.id);
+            if (oldPaid) old.author.addReputation(-reputation.forAccepted());
+            u.addReputation(reputation.forAcceptor() * ((newPays ? 1 : 0) - (oldPaid ? 1 : 0)));
+            q.accepted = a;
+            if (newPays) {
+                a.author.addReputation(reputation.forAccepted());
+                events.add(new String[]{a.author.id, "your answer " + a.id + " was accepted on " + q.id});
+            }
+        } finally { q.lock.unlock(); }
+        fire(events);                                        // after the lock is released
+    }
+
+    /** Questions in my topics that pass the filter, newest first. */
+    List&lt;Question&gt; feed(String userId, Predicate&lt;Question&gt; filter) {
+        Predicate&lt;Question&gt; mine = Filters.anyTopic(user(userId).topics);
+        List&lt;Question&gt; out = new ArrayList&lt;&gt;();
+        for (Question q : questions.values()) if (mine.test(q) &amp;&amp; filter.test(q)) out.add(q);
+        out.sort((x, y) -&gt; Long.compare(y.createdAt, x.createdAt));
+        return out;
+    }
+
+    /** Questions that contain every word and pass the filter; best score first, then newest. */
+    List&lt;Question&gt; search(String text, Predicate&lt;Question&gt; filter) {
+        Set&lt;String&gt; ids = null;                              // null = no word seen yet
+        for (String w : words(text)) {
+            Set&lt;String&gt; hit = wordIndex.getOrDefault(w, Collections.emptySet());
+            if (ids == null) ids = new HashSet&lt;&gt;(hit); else ids.retainAll(hit);   // retainAll = keep only common ids
+        }
+        List&lt;Question&gt; out = new ArrayList&lt;&gt;();
+        if (ids == null) { for (Question q : questions.values()) if (filter.test(q)) out.add(q); }
+        else { for (String id : ids) if (filter.test(questions.get(id))) out.add(questions.get(id)); }
+        out.sort((x, y) -&gt; x.score() != y.score() ? y.score() - x.score() : Long.compare(y.createdAt, x.createdAt));
+        return out;
+    }
+
+    /** The thread as text. Answer order: accepted first, then higher score, then older. */
+    String show(String questionId) {
+        Question q = question(questionId);
+        Answer acc = q.accepted;
+        List&lt;Answer&gt; list = new ArrayList&lt;&gt;(q.answers);
+        list.sort((x, y) -&gt; {
+            if ((x == acc) != (y == acc)) return x == acc ? -1 : 1;
+            if (x.score() != y.score()) return y.score() - x.score();
+            return Long.compare(x.createdAt, y.createdAt);
+        });
+        StringBuilder sb = new StringBuilder();
+        sb.append(q.id).append(" [").append(q.score()).append("] ").append(q.title).append(" ").append(q.tags)
+          .append(" by ").append(q.author.name);
+        for (Answer a : list) {
+            sb.append("\n   ").append(a == acc ? "* " : "  ").append(a.id).append(" [").append(a.score()).append("] ")
+              .append(a.body).append(" - ").append(a.author.name);
+            for (Comment c : a.comments) sb.append("\n        ").append(c.author.name).append(": ").append(c.text);
+        }
+        return sb.toString();
+    }
+
+    int reputationOf(String userId) { return user(userId).reputation(); }
+    int scoreOf(String postId) { return post(postId).score(); }
+
+    // ----- helpers -----
+    // One method gives points (sign +1) and takes them back (sign -1), so the amounts always match.
+    private void applyVote(User voter, Post p, VoteType v, int sign) {
+        p.author.addReputation(sign * reputation.forAuthor(p.isQuestion(), v));
+        voter.addReputation(sign * reputation.forVoter(p.isQuestion(), v));
+    }
+
+    private void allow(User u, Action a, Set&lt;String&gt; tags) { for (PermissionRule r : rules) r.check(u, a, tags); }
+
+    private void fire(List&lt;String[]&gt; events) {                 // called with no lock held
+        for (String[] e : events) for (QaListener l : listeners) l.onEvent(users.get(e[0]).name, e[1]);
+    }
+
+    /** Lower-case words of 2+ letters or digits ('+' and '#' count as letters, for "c++" and "c#"). */
+    static List&lt;String&gt; words(String text) {
+        List&lt;String&gt; r = new ArrayList&lt;&gt;();
+        StringBuilder w = new StringBuilder();
+        for (char c : (text + " ").toCharArray()) {
+            char l = Character.toLowerCase(c);
+            if ((l &gt;= 'a' &amp;&amp; l &lt;= 'z') || (l &gt;= '0' &amp;&amp; l &lt;= '9') || l == '+' || l == '#') w.append(l);
+            else { if (w.length() &gt; 1) r.add(w.toString()); w.setLength(0); }
+        }
+        return r;
+    }
+
+    private User user(String id) {
+        User u = users.get(id);
+        if (u == null) throw new QaException("unknown user " + id);
+        return u;
+    }
+
+    private Question question(String id) {
+        Question q = questions.get(id);
+        if (q == null) throw new QaException("unknown question " + id);
+        return q;
+    }
+
+    private Post post(String id) {
+        Post p = posts.get(id);
+        if (p == null) throw new QaException("unknown post " + id);
+        return p;
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// service.go: QaService, the one type the driver talks to.
+package main
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+)
+
+// ---------- service (facade: the one type the driver talks to) ----------
+
+type QaService struct {
+	reputation          ReputationPolicy
+	rules               []PermissionRule
+	mu                  sync.Mutex // guards everything below
+	users               map[string]*User
+	questions           map[string]*Question
+	posts               map[string]post            // questions and answers
+	wordIndex           map[string]map[string]bool // word -&gt; question ids
+	listeners           []Listener
+	clock               int64 // time as 1, 2, 3 ...
+	nextU, nextQ, nextA int
+}
+
+func NewQaService(rep ReputationPolicy, rules ...PermissionRule) *QaService {
+	return &amp;QaService{reputation: rep, rules: rules, users: map[string]*User{}, questions: map[string]*Question{},
+		posts: map[string]post{}, wordIndex: map[string]map[string]bool{}, nextU: 1, nextQ: 1, nextA: 1}
+}
+
+func (s *QaService) AddListener(l Listener) { s.listeners = append(s.listeners, l) }
+
+func (s *QaService) Register(name string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id := fmt.Sprintf("U%d", s.nextU)
+	s.nextU++
+	u := &amp;User{ID: id, Name: name, topics: map[string]bool{}}
+	u.reputation.Store(1)
+	s.users[id] = u
+	return id
+}
+
+func (s *QaService) Subscribe(userID string, topics ...string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, err := s.user(userID)
+	if err != nil {
+		return err
+	}
+	for _, t := range topics {
+		u.topics[t] = true
+	}
+	return nil
+}
+
+func (s *QaService) Unsubscribe(userID, topic string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, err := s.user(userID)
+	if err != nil {
+		return err
+	}
+	delete(u.topics, topic)
+	return nil
+}
+
+// Bonus adds points, e.g. a sign-up bonus.
+func (s *QaService) Bonus(userID string, points int) error {
+	s.mu.Lock()
+	u, err := s.user(userID)
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	u.AddReputation(points)
+	return nil
+}
+
+func (s *QaService) Ask(userID, title, body string, tags ...string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, err := s.user(userID)
+	if err != nil {
+		return "", err
+	}
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return "", fail("title is empty")
+	}
+	if len(tags) == 0 {
+		return "", fail("a question needs at least one tag")
+	}
+	if err := s.allow(u, Ask, tags); err != nil { // check before taking an id
+		return "", err
+	}
+	s.clock++
+	q := &amp;Question{Post: Post{ID: fmt.Sprintf("Q%d", s.nextQ), Author: u, Body: body, CreatedAt: s.clock,
+		votes: map[string]VoteType{}}, Title: title, Tags: unique(tags), followers: map[string]bool{u.ID: true}}
+	s.nextQ++
+	s.questions[q.ID] = q
+	s.posts[q.ID] = q
+	for _, w := range words(q.Title + " " + q.Body) {
+		if s.wordIndex[w] == nil {
+			s.wordIndex[w] = map[string]bool{}
+		}
+		s.wordIndex[w][q.ID] = true
+	}
+	return q.ID, nil
+}
+
+func (s *QaService) Answer(userID, questionID, body string) (string, error) {
+	var events []event
+	s.mu.Lock()
+	u, err := s.user(userID)
+	var q *Question
+	if err == nil {
+		q, err = s.question(questionID)
+	}
+	if err == nil &amp;&amp; strings.TrimSpace(body) == "" {
+		err = fail("answer is empty")
+	}
+	if err == nil {
+		err = s.allow(u, AnswerIt, q.Tags)
+	}
+	if err != nil {
+		s.mu.Unlock()
+		return "", err
+	}
+	s.clock++
+	a := &amp;Answer{Post: Post{ID: fmt.Sprintf("A%d", s.nextA), Author: u, Body: strings.TrimSpace(body),
+		CreatedAt: s.clock, votes: map[string]VoteType{}}, Parent: q}
+	s.nextA++
+	s.posts[a.ID] = a
+	q.mu.Lock() // s.mu, then the post lock: the one lock order
+	q.answers = append(q.answers, a)
+	q.followers[u.ID] = true
+	for _, f := range sortedKeys(q.followers) { // sorted, so the output is always the same
+		if f != u.ID {
+			events = append(events, event{f, u.Name + " answered " + q.ID + ": " + q.Title})
+		}
+	}
+	q.mu.Unlock()
+	s.mu.Unlock()
+	s.fire(events) // after every unlock
+	return a.ID, nil
+}
+
+func (s *QaService) Comment(userID, postID, text string) error {
+	s.mu.Lock()
+	u, p, err := s.userAndPost(userID, postID)
+	if err == nil {
+		err = s.allow(u, CommentOn, p.thread().Tags)
+	}
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	b := p.base()
+	b.mu.Lock()
+	b.comments = append(b.comments, Comment{u, text})
+	b.mu.Unlock()
+	if b.Author != u {
+		s.fire([]event{{b.Author.ID, u.Name + " commented on " + b.ID}})
+	}
+	return nil
+}
+
+// Vote casts or changes a vote. The same vote twice is rejected; UP after DOWN undoes the old points first.
+func (s *QaService) Vote(userID, postID string, v VoteType) error {
+	s.mu.Lock() // only for the lookups and the permission check
+	u, p, err := s.userAndPost(userID, postID)
+	if err == nil &amp;&amp; p.base().Author == u {
+		err = fail("%s cannot vote on own post", u.Name)
+	}
+	if err == nil {
+		act := Upvote
+		if v == Down {
+			act = Downvote
+		}
+		err = s.allow(u, act, p.thread().Tags)
+	}
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	b := p.base()
+	b.mu.Lock() // read the old vote and write the new one as one step
+	defer b.mu.Unlock()
+	old, had := b.votes[u.ID]
+	if had &amp;&amp; old == v {
+		return fail("%s already voted %s on %s", u.Name, v, b.ID)
+	}
+	if had {
+		s.applyVote(u, p, old, -1) // undo the old vote's points
+	}
+	b.votes[u.ID] = v
+	s.applyVote(u, p, v, +1)
+	return nil
+}
+
+func (s *QaService) RetractVote(userID, postID string) error {
+	s.mu.Lock()
+	u, p, err := s.userAndPost(userID, postID)
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	b := p.base()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	old, had := b.votes[u.ID]
+	if !had {
+		return fail("%s has no vote on %s", u.Name, b.ID)
+	}
+	delete(b.votes, u.ID)
+	s.applyVote(u, p, old, -1)
+	return nil
+}
+
+// AcceptAnswer: only the asker accepts. Accepting another answer moves the +15 to the new answerer.
+func (s *QaService) AcceptAnswer(userID, answerID string) error {
+	s.mu.Lock()
+	u, p, err := s.userAndPost(userID, answerID)
+	var a *Answer
+	if err == nil {
+		var ok bool
+		if a, ok = p.(*Answer); !ok { // a type check: is this post an *Answer?
+			err = fail("%s is not an answer", answerID)
+		}
+	}
+	if err == nil &amp;&amp; a.Parent.Author != u {
+		err = fail("only %s can accept answers on %s", a.Parent.Author.Name, a.Parent.ID)
+	}
+	if err == nil {
+		err = s.allow(u, Accept, a.Parent.Tags)
+	}
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	q := a.Parent
+	var events []event
+	q.mu.Lock()
+	old := q.accepted
+	if old == a {
+		q.mu.Unlock()
+		return nil
+	}
+	oldPaid := old != nil &amp;&amp; old.Author != u // your own answer earns nothing
+	newPays := a.Author != u
+	if oldPaid {
+		old.Author.AddReputation(-s.reputation.ForAccepted())
+	}
+	u.AddReputation(s.reputation.ForAcceptor() * (b2i(newPays) - b2i(oldPaid)))
+	q.accepted = a
+	if newPays {
+		a.Author.AddReputation(s.reputation.ForAccepted())
+		events = append(events, event{a.Author.ID, "your answer " + a.ID + " was accepted on " + q.ID})
+	}
+	q.mu.Unlock()
+	s.fire(events) // after the lock is released
+	return nil
+}
+
+// Feed returns questions in my topics that pass the filter, newest first.
+func (s *QaService) Feed(userID string, filter Filter) ([]*Question, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, err := s.user(userID)
+	if err != nil {
+		return nil, err
+	}
+	mine := AnyTopic(sortedKeys(u.topics)...)
+	var out []*Question
+	for _, q := range s.questions {
+		if mine(q) &amp;&amp; filter(q) {
+			out = append(out, q)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt &gt; out[j].CreatedAt })
+	return out, nil
+}
+
+// Search returns questions that contain every word and pass the filter; best score first, then newest.
+func (s *QaService) Search(text string, filter Filter) []*Question {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var ids map[string]bool // nil = no word seen yet
+	for _, w := range words(text) {
+		hit := s.wordIndex[w]
+		if ids == nil {
+			ids = map[string]bool{}
+			for id := range hit {
+				ids[id] = true
+			}
+			continue
+		}
+		for id := range ids { // keep only ids that are in both
+			if !hit[id] {
+				delete(ids, id)
+			}
+		}
+	}
+	var out []*Question
+	for id, q := range s.questions {
+		if (ids == nil || ids[id]) &amp;&amp; filter(q) {
+			out = append(out, q)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		si, sj := out[i].Score(), out[j].Score()
+		if si != sj {
+			return si &gt; sj
+		}
+		return out[i].CreatedAt &gt; out[j].CreatedAt
+	})
+	return out
+}
+
+// Show returns the thread as text. Answer order: accepted first, then higher score, then older.
+func (s *QaService) Show(questionID string) (string, error) {
+	s.mu.Lock()
+	q, err := s.question(questionID)
+	s.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	q.mu.Lock()
+	ordered := append([]*Answer(nil), q.answers...) // a copy, so we can sort it without the lock
+	acc := q.accepted
+	q.mu.Unlock()
+	sort.SliceStable(ordered, func(i, j int) bool {
+		x, y := ordered[i], ordered[j]
+		if (x == acc) != (y == acc) {
+			return x == acc
+		}
+		if x.Score() != y.Score() {
+			return x.Score() &gt; y.Score()
+		}
+		return x.CreatedAt &lt; y.CreatedAt
+	})
+	var sb strings.Builder
+	fmt.Fprintf(&amp;sb, "%s [%d] %s %s by %s", q.ID, q.Score(), q.Title, list(q.Tags), q.Author.Name)
+	for _, a := range ordered {
+		mark := "  "
+		if a == acc {
+			mark = "* "
+		}
+		fmt.Fprintf(&amp;sb, "\n   %s%s [%d] %s - %s", mark, a.ID, a.Score(), a.Body, a.Author.Name)
+		a.mu.Lock()
+		for _, c := range a.comments {
+			fmt.Fprintf(&amp;sb, "\n        %s: %s", c.Author.Name, c.Text)
+		}
+		a.mu.Unlock()
+	}
+	return sb.String(), nil
+}
+
+func (s *QaService) ReputationOf(userID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.users[userID].Reputation()
+}
+
+func (s *QaService) ScoreOf(postID string) int {
+	s.mu.Lock()
+	p := s.posts[postID]
+	s.mu.Unlock()
+	return p.base().Score()
+}
+
+// ----- helpers -----
+
+// applyVote gives points (sign +1) and takes them back (sign -1), so the amounts always match.
+func (s *QaService) applyVote(voter *User, p post, v VoteType, sign int) {
+	p.base().Author.AddReputation(sign * s.reputation.ForAuthor(p.isQuestion(), v))
+	voter.AddReputation(sign * s.reputation.ForVoter(p.isQuestion(), v))
+}
+
+func (s *QaService) allow(u *User, a Action, tags []string) error {
+	for _, r := range s.rules {
+		if err := r.Check(u, a, tags); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *QaService) fire(events []event) { // called with no lock held
+	for _, e := range events {
+		s.mu.Lock()
+		name := s.users[e.userID].Name
+		s.mu.Unlock()
+		for _, l := range s.listeners {
+			l(name, e.message)
+		}
+	}
+}
+
+func (s *QaService) user(id string) (*User, error) {
+	u, ok := s.users[id]
+	if !ok {
+		return nil, fail("unknown user %s", id)
+	}
+	return u, nil
+}
+
+func (s *QaService) question(id string) (*Question, error) {
+	q, ok := s.questions[id]
+	if !ok {
+		return nil, fail("unknown question %s", id)
+	}
+	return q, nil
+}
+
+func (s *QaService) userAndPost(userID, postID string) (*User, post, error) {
+	u, err := s.user(userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	p, ok := s.posts[postID]
+	if !ok {
+		return nil, nil, fail("unknown post %s", postID)
+	}
+	return u, p, nil
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// service.h: QaService, the one class the driver talks to.
+#pragma once
+#include "model.h"
+
+// ---------- service (facade: the one class the driver talks to) ----------
+class QaService {
+public:
+    QaService(std::unique_ptr&lt;ReputationPolicy&gt; rep, std::vector&lt;std::unique_ptr&lt;PermissionRule&gt;&gt; rules)
+        : rep_(std::move(rep)), rules_(std::move(rules)) {}
+
+    void addListener(Listener l) { listeners_.push_back(std::move(l)); }
+
+    std::string registerUser(const std::string&amp; name) {
+        Guard g(mu_);
+        std::string id = "U" + std::to_string(nextU_++);
+        users_[id].reset(new User(id, name));
+        return id;
+    }
+    void subscribe(const std::string&amp; uid, std::initializer_list&lt;std::string&gt; topics) {
+        Guard g(mu_);
+        for (const auto&amp; t : topics) user(uid).topics.insert(t);
+    }
+    void unsubscribe(const std::string&amp; uid, const std::string&amp; topic) { Guard g(mu_); user(uid).topics.erase(topic); }
+    void bonus(const std::string&amp; uid, int points) { userRef(uid).addReputation(points); }  // e.g. a sign-up bonus
+
+    std::string ask(const std::string&amp; uid, const std::string&amp; title, const std::string&amp; body, std::set&lt;std::string&gt; tags) {
+        Guard g(mu_);
+        User&amp; u = user(uid);
+        if (title.empty()) throw QaError("title is empty");
+        if (tags.empty()) throw QaError("a question needs at least one tag");
+        allow(u, Action::ASK, tags);                                 // check before taking an id
+        std::string id = "Q" + std::to_string(nextQ_++);
+        Question* q = new Question(id, &amp;u, title, body, tags, ++clock_);
+        posts_[id].reset(q);                                         // posts_ owns (and later deletes) it
+        questions_[id] = q;
+        q-&gt;followers.insert(u.id);
+        for (const auto&amp; w : words(title + " " + body)) index_[w].insert(id);
+        return id;
+    }
+
+    std::string answer(const std::string&amp; uid, const std::string&amp; qid, const std::string&amp; body) {
+        Events events;
+        std::string id;
+        {
+            Guard g(mu_);
+            User&amp; u = user(uid);
+            Question&amp; q = question(qid);
+            if (body.empty()) throw QaError("answer is empty");
+            allow(u, Action::ANSWER, q.tags);
+            id = "A" + std::to_string(nextA_++);
+            Answer* a = new Answer(id, &amp;u, &amp;q, body, ++clock_);
+            posts_[id].reset(a);
+            Guard pg(q.mu);                                          // mu_, then the post lock: the one lock order
+            q.answers.push_back(a);
+            q.followers.insert(u.id);
+            for (const auto&amp; f : q.followers)                        // std::set is sorted: same output every run
+                if (f != u.id) events.push_back({f, u.name + " answered " + q.id + ": " + q.title});
+        }
+        fire(events);                                                // after every unlock
+        return id;
+    }
+
+    void comment(const std::string&amp; uid, const std::string&amp; pid, const std::string&amp; text) {
+        User* u; Post* p;
+        {
+            Guard g(mu_);
+            u = &amp;user(uid); p = &amp;post(pid);
+            allow(*u, Action::COMMENT, p-&gt;question()-&gt;tags);
+        }
+        { Guard g(p-&gt;mu); p-&gt;comments.push_back({u, text}); }
+        if (p-&gt;author != u) fire({{p-&gt;author-&gt;id, u-&gt;name + " commented on " + p-&gt;id}});
+    }
+
+    // Cast or change a vote. The same vote twice is rejected; UP after DOWN undoes the old points first.
+    void vote(const std::string&amp; uid, const std::string&amp; pid, VoteType v) {
+        User* u; Post* p;
+        {
+            Guard g(mu_);                                            // only for the lookups and the permission check
+            u = &amp;user(uid); p = &amp;post(pid);
+            if (p-&gt;author == u) throw QaError(u-&gt;name + " cannot vote on own post");
+            allow(*u, v == VoteType::UP ? Action::UPVOTE : Action::DOWNVOTE, p-&gt;question()-&gt;tags);
+        }
+        Guard g(p-&gt;mu);                                              // read the old vote and write the new one as one step
+        auto it = p-&gt;votes.find(u-&gt;id);
+        if (it != p-&gt;votes.end() &amp;&amp; it-&gt;second == v) throw QaError(u-&gt;name + " already voted " + name(v) + " on " + p-&gt;id);
+        if (it != p-&gt;votes.end()) applyVote(*u, *p, it-&gt;second, -1); // undo the old vote's points
+        p-&gt;votes[u-&gt;id] = v;
+        applyVote(*u, *p, v, +1);
+    }
+
+    void retractVote(const std::string&amp; uid, const std::string&amp; pid) {
+        User* u; Post* p;
+        { Guard g(mu_); u = &amp;user(uid); p = &amp;post(pid); }
+        Guard g(p-&gt;mu);
+        auto it = p-&gt;votes.find(u-&gt;id);
+        if (it == p-&gt;votes.end()) throw QaError(u-&gt;name + " has no vote on " + p-&gt;id);
+        VoteType old = it-&gt;second;
+        p-&gt;votes.erase(it);
+        applyVote(*u, *p, old, -1);
+    }
+
+    // Only the asker accepts. Accepting another answer moves the +15 to the new answerer.
+    void accept(const std::string&amp; uid, const std::string&amp; aid) {
+        User* u; Post* p;
+        { Guard g(mu_); u = &amp;user(uid); p = &amp;post(aid); }
+        if (p-&gt;isQuestion()) throw QaError(aid + " is not an answer");
+        Answer* a = static_cast&lt;Answer*&gt;(p);
+        Question* q = a-&gt;parent;
+        if (q-&gt;author != u) throw QaError("only " + q-&gt;author-&gt;name + " can accept answers on " + q-&gt;id);
+        { Guard g(mu_); allow(*u, Action::ACCEPT, q-&gt;tags); }
+        Events events;
+        {
+            Guard g(q-&gt;mu);                                          // the question's lock guards q-&gt;accepted
+            Answer* old = q-&gt;accepted;
+            if (old == a) return;
+            bool oldPaid = old != nullptr &amp;&amp; old-&gt;author != u;       // your own answer earns nothing
+            bool newPays = a-&gt;author != u;
+            if (oldPaid) old-&gt;author-&gt;addReputation(-rep_-&gt;forAccepted());
+            u-&gt;addReputation(rep_-&gt;forAcceptor() * ((newPays ? 1 : 0) - (oldPaid ? 1 : 0)));
+            q-&gt;accepted = a;
+            if (newPays) {
+                a-&gt;author-&gt;addReputation(rep_-&gt;forAccepted());
+                events.push_back({a-&gt;author-&gt;id, "your answer " + a-&gt;id + " was accepted on " + q-&gt;id});
+            }
+        }
+        fire(events);                                                // after the lock is released
+    }
+
+    // Questions in my topics that pass the filter, newest first.
+    std::vector&lt;const Question*&gt; feed(const std::string&amp; uid, const Filter&amp; filter) {
+        Guard g(mu_);
+        Filter mine = anyTopic(user(uid).topics);
+        std::vector&lt;const Question*&gt; out;
+        for (const auto&amp; kv : questions_) if (mine(*kv.second) &amp;&amp; filter(*kv.second)) out.push_back(kv.second);
+        std::sort(out.begin(), out.end(), [](const Question* x, const Question* y) { return x-&gt;createdAt &gt; y-&gt;createdAt; });
+        return out;
+    }
+
+    // Questions that contain every word and pass the filter; best score first, then newest.
+    std::vector&lt;const Question*&gt; search(const std::string&amp; text, const Filter&amp; filter) {
+        Guard g(mu_);
+        std::set&lt;std::string&gt; ids;
+        bool first = true;                                           // no word seen yet
+        for (const auto&amp; w : words(text)) {
+            const std::set&lt;std::string&gt;&amp; hit = index_[w];
+            if (first) { ids = hit; first = false; continue; }
+            std::set&lt;std::string&gt; common;                            // keep only ids that are in both
+            for (const auto&amp; id : ids) if (hit.count(id)) common.insert(id);
+            ids.swap(common);
+        }
+        std::vector&lt;const Question*&gt; out;
+        for (const auto&amp; kv : questions_)
+            if ((first || ids.count(kv.first)) &amp;&amp; filter(*kv.second)) out.push_back(kv.second);
+        std::sort(out.begin(), out.end(), [](const Question* x, const Question* y) {
+            if (x-&gt;score() != y-&gt;score()) return x-&gt;score() &gt; y-&gt;score();
+            return x-&gt;createdAt &gt; y-&gt;createdAt;
+        });
+        return out;
+    }
+
+    // The thread as text. Answer order: accepted first, then higher score, then older.
+    std::string show(const std::string&amp; qid) {
+        Question* q;
+        { Guard g(mu_); q = &amp;question(qid); }
+        std::vector&lt;Answer*&gt; ordered;
+        Answer* acc;
+        { Guard g(q-&gt;mu); ordered = q-&gt;answers; acc = q-&gt;accepted; }  // a copy, so we can sort it without the lock
+        std::stable_sort(ordered.begin(), ordered.end(), [acc](const Answer* x, const Answer* y) {
+            if ((x == acc) != (y == acc)) return x == acc;
+            if (x-&gt;score() != y-&gt;score()) return x-&gt;score() &gt; y-&gt;score();
+            return x-&gt;createdAt &lt; y-&gt;createdAt;
+        });
+        std::ostringstream os;
+        os &lt;&lt; q-&gt;id &lt;&lt; " [" &lt;&lt; q-&gt;score() &lt;&lt; "] " &lt;&lt; q-&gt;title &lt;&lt; " " &lt;&lt; list(q-&gt;tags) &lt;&lt; " by " &lt;&lt; q-&gt;author-&gt;name;
+        for (const Answer* a : ordered) {
+            os &lt;&lt; "\n   " &lt;&lt; (a == acc ? "* " : "  ") &lt;&lt; a-&gt;id &lt;&lt; " [" &lt;&lt; a-&gt;score() &lt;&lt; "] " &lt;&lt; a-&gt;body &lt;&lt; " - " &lt;&lt; a-&gt;author-&gt;name;
+            Guard g(a-&gt;mu);
+            for (const auto&amp; c : a-&gt;comments) os &lt;&lt; "\n        " &lt;&lt; c.author-&gt;name &lt;&lt; ": " &lt;&lt; c.text;
+        }
+        return os.str();
+    }
+
+    int reputationOf(const std::string&amp; uid) { return userRef(uid).reputation.load(); }
+    int scoreOf(const std::string&amp; pid) { Post* p; { Guard g(mu_); p = &amp;post(pid); } return p-&gt;score(); }
+
+private:
+    typedef std::vector&lt;std::pair&lt;std::string, std::string&gt;&gt; Events;  // (user id, message), sent after unlocking
+
+    // One method gives points (sign +1) and takes them back (sign -1), so the amounts always match.
+    void applyVote(User&amp; voter, Post&amp; p, VoteType v, int sign) {
+        p.author-&gt;addReputation(sign * rep_-&gt;forAuthor(p.isQuestion(), v));
+        voter.addReputation(sign * rep_-&gt;forVoter(p.isQuestion(), v));
+    }
+    void allow(const User&amp; u, Action a, const std::set&lt;std::string&gt;&amp; tags) {
+        for (const auto&amp; r : rules_) r-&gt;check(u, a, tags);
+    }
+    void fire(const Events&amp; events) {                                // called with no lock held
+        for (const auto&amp; e : events) {
+            std::string who = userRef(e.first).name;
+            for (auto&amp; l : listeners_) l(who, e.second);
+        }
+    }
+    User&amp; userRef(const std::string&amp; id) { Guard g(mu_); return user(id); }
+    User&amp; user(const std::string&amp; id) {
+        auto it = users_.find(id);
+        if (it == users_.end()) throw QaError("unknown user " + id);
+        return *it-&gt;second;
+    }
+    Question&amp; question(const std::string&amp; id) {
+        auto it = questions_.find(id);
+        if (it == questions_.end()) throw QaError("unknown question " + id);
+        return *it-&gt;second;
+    }
+    Post&amp; post(const std::string&amp; id) {
+        auto it = posts_.find(id);
+        if (it == posts_.end()) throw QaError("unknown post " + id);
+        return *it-&gt;second;
+    }
+
+    std::unique_ptr&lt;ReputationPolicy&gt; rep_;
+    std::vector&lt;std::unique_ptr&lt;PermissionRule&gt;&gt; rules_;
+    Mutex mu_;                                                       // guards everything below
+    std::map&lt;std::string, std::unique_ptr&lt;User&gt;&gt; users_;
+    std::map&lt;std::string, std::unique_ptr&lt;Post&gt;&gt; posts_;             // owns every question and answer
+    std::map&lt;std::string, Question*&gt; questions_;
+    std::map&lt;std::string, std::set&lt;std::string&gt;&gt; index_;             // word -&gt; question ids
+    std::vector&lt;Listener&gt; listeners_;
+    long clock_ = 0;                                                 // time as 1, 2, 3 ...
+    int nextU_ = 1, nextQ_ = 1, nextA_ = 1;
+};</code></pre>
+    </div>
+  </div>
+  

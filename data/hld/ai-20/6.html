@@ -1,0 +1,536 @@
+
+        <h2>Deep dives</h2>
+
+        <h3>Deep dive 1: token quotas and priority lanes (must know)</h3>
+        <p><b>Small example first.</b> A hotel puts a ₹5,000 hold on your card when you check in, because it does not yet know your minibar bill. At checkout it charges the real amount, say ₹1,200, and releases the other ₹3,800. An LLM quota works the same way: we do not know how long the answer will be, so we hold the worst case and give back the rest.</p>
+        <p><b>Why count tokens, not requests?</b> One call that sends a 100,000-token document costs hundreds of times more than a call that says "hi". A limit of "100 requests a minute" lets one team burn the whole provider capacity with a few huge calls. Providers themselves limit both <b>RPM</b> (requests per minute) and <b>TPM</b> (tokens per minute), and whichever runs out first applies. Our per-team quotas copy that.</p>
+        <p><b>The counting problem.</b> We know the input tokens when the call arrives, but the output tokens only at the end. OpenAI's rate-limit docs say they count the larger of <code>max_tokens</code> and an estimate from the request size. So the gateway does <b>reserve, then refund</b>:</p>
+        <ol>
+          <li>On arrival: need = input tokens + <code>max_tokens</code>. Take <code>need</code> from the team's <a href="{{BASE}}interview/glossary#token-bucket">token bucket</a> in one atomic Redis step (a small Lua script, so two pods cannot spend the same tokens).</li>
+          <li>Not enough? Return <code>429</code> with <code>Retry-After = missing tokens / refill speed</code>, rounded up.</li>
+          <li>At the end: give back <code>max_tokens - real output tokens</code>.</li>
+        </ol>
+        <p>The full token-bucket code (Java, Go, C++) is on <a href="{{BASE}}hld/hld-17#rate-limits">AI/LLM System Building Blocks: token-based rate limits</a>, and the general algorithm and its Redis + Lua version are on <a href="{{BASE}}hld/d02">Distributed Rate Limiter</a>. Here we use it, and add what a 200-team platform needs on top.</p>
+
+        <p>Click <b>Next</b> to follow one team's bucket. The team has 100,000 TPM, so it refills at 100,000 / 60 = about 1,667 tokens a second.</p>
+        <div class="stepper" data-stepper>
+          <svg viewBox="0 0 860 250" role="img" aria-label="A team token bucket of 100,000 tokens: a 4,000-token reservation, a refund of 750, then an empty bucket that returns 429 with Retry-After 2 seconds">
+            <rect class="box plain" x="40" y="70" width="600" height="50"/>
+            <text class="label small start" x="40" y="58">Team bucket (100,000 tokens max)</text>
+            <text class="label small" x="40" y="140">0</text>
+            <text class="label small" x="640" y="140">100,000</text>
+            <g data-step-only="1">
+              <rect class="box cache" x="40" y="70" width="600" height="50"/>
+              <text class="label" x="340" y="100">100,000 tokens</text>
+              <text class="label small start" x="40" y="180">Start of the minute: the bucket is full.</text>
+            </g>
+            <g data-step-only="2">
+              <rect class="box cache" x="40" y="70" width="576" height="50"/>
+              <rect class="box queue" x="616" y="70" width="24" height="50"/>
+              <text class="label" x="320" y="100">96,000 left</text>
+              <text class="label small start" x="40" y="180">Call arrives: 3,000 input + max_tokens 1,000 = reserve 4,000.</text>
+              <text class="label small start" x="40" y="200">100,000 - 4,000 = 96,000. The call runs.</text>
+              <text class="label small" x="740" y="100">4,000 held</text>
+            </g>
+            <g data-step-only="3">
+              <rect class="box cache" x="40" y="70" width="580" height="50"/>
+              <text class="label" x="320" y="100">96,750 left</text>
+              <text class="label small start" x="40" y="180">Answer ends after 250 output tokens. Real use: 3,000 + 250 = 3,250.</text>
+              <text class="label small start" x="40" y="200">Refund 1,000 - 250 = 750. 96,000 + 750 = 96,750.</text>
+              <text class="label small ok" x="740" y="100">+750 back</text>
+            </g>
+            <g data-step-only="4">
+              <rect class="box fail" x="40" y="70" width="6" height="50"/>
+              <text class="label" x="340" y="100">1,000 left</text>
+              <text class="label small start" x="40" y="180">A burst of calls drains the bucket to 1,000. The next call needs 4,000.</text>
+              <text class="label small start" x="40" y="200">Missing 3,000 / 1,667 per second = 1.8 s, round up: 429, Retry-After: 2.</text>
+              <text class="label small bad" x="740" y="100">429</text>
+            </g>
+            <g data-step-only="5">
+              <rect class="box cache" x="40" y="70" width="26" height="50"/>
+              <text class="label" x="340" y="100">4,334 left</text>
+              <text class="label small start" x="40" y="180">2 seconds later: 1,000 + 2 x 1,667 = 4,334. The retry fits and runs.</text>
+              <text class="label small start" x="40" y="200">Well-behaved clients wait for Retry-After instead of hammering the gateway.</text>
+              <text class="label small ok" x="740" y="100">runs</text>
+            </g>
+          </svg>
+          <ol class="stepper-captions">
+            <li>The team's bucket starts full at 100,000 tokens.</li>
+            <li>A call reserves input + max_tokens = 4,000 tokens.</li>
+            <li>The answer was short, so 750 unused tokens go back.</li>
+            <li>A burst empties the bucket; the next call gets 429 and "wait 2 s".</li>
+            <li>After 2 seconds of refill the retry fits.</li>
+          </ol>
+        </div>
+        <div class="callout warn"><p><b>Two traps.</b> (1) A team that sets <code>max_tokens</code> to 100,000 "just in case" reserves a huge amount per call and hits 429 early, even though its answers are short. Show teams their "reserved vs used" ratio on their dashboard. (2) If a call never settles (the pod crashed mid-stream), its reservation is never refunded. That is fine: the bucket refills by itself, so the loss is at most one call's worth for at most one minute. This "self-healing" is a big reason to use a refilling bucket instead of a plain counter.</p></div>
+
+        <h4>Splitting the provider capacity between 200 teams (worked example)</h4>
+        <p>Say our accounts for the premium model give us <b>20 million TPM</b> in total. How do we split it?</p>
+        <ol class="steps">
+          <li><strong>Equal split.</strong> 20,000,000 / 200 teams = <b>100,000 TPM each</b>. Simple, but wrong: usage is very uneven. A few teams need far more, most need far less.</li>
+          <li><strong>Size by need.</strong> 10 heavy teams get 1,000,000 TPM each: 10 x 1,000,000 = 10,000,000. The other 190 teams share the remaining 20,000,000 - 10,000,000 = 10,000,000: 10,000,000 / 190 = <b>about 52,600 TPM each</b>.</li>
+          <li><strong>Overbook a little.</strong> Teams rarely all peak in the same minute. If the sum of quotas is 1.3 x the real capacity (26M quotas on 20M capacity), almost every team gets what it asks for. The risk: on a very busy minute, the provider itself returns 429. That is why fallback (deep dive 2) and the lanes below exist.</li>
+          <li><strong>Leave headroom.</strong> Keep, say, 10% of real capacity (2M TPM) unassigned for retries, new teams and emergencies.</li>
+        </ol>
+        <!-- VISUAL: stacked horizontal bar of 20M TPM: 10 heavy teams (10M, 1M each), 190 small teams (10M, ~52.6k each), with a dashed outline showing 26M of quotas overbooked on 20M real capacity and a 2M headroom slice -->
+
+        <h4>Priority lanes: live traffic first</h4>
+        <p><b>Small example first.</b> A hospital has one X-ray machine. Emergency patients always go first. Routine check-ups fill the gaps, but the staff always keep one slot free in case an ambulance arrives.</p>
+        <p>Each team has two kinds of calls. <b>Interactive</b> calls have a user waiting (a chat answer, a search summary). <b>Batch</b> calls have nobody waiting (tag 2 million product descriptions overnight). If both share one bucket, the batch job empties it and the live product gets 429s. Three ways to fix it:</p>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Option</th><th>How</th><th>Good</th><th>Bad</th></tr></thead>
+            <tbody>
+              <tr><td>Two separate buckets</td><td>Interactive 70,000 TPM, batch 30,000 TPM</td><td>Very simple</td><td>At night, interactive is idle but batch cannot use its 70,000. Wasted capacity.</td></tr>
+              <tr><td>One bucket with a floor</td><td>Batch may spend only while the bucket stays above 30%; interactive may spend all</td><td>Batch uses idle capacity; interactive always has 30% ready</td><td>Batch can still take up to 70% at a busy moment</td></tr>
+              <tr><td>Batch goes through a queue</td><td>Batch calls enter a queue; a worker sends them only when spare capacity exists; provider batch APIs where possible</td><td>Batch never competes; provider batch APIs are often much cheaper</td><td>Higher latency for batch (minutes to hours); one more system</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>A good answer combines them: the floor rule inside each team's bucket, plus a <b>batch queue</b> for big offline jobs. Many providers offer a batch API that accepts a file of requests and returns results within a day at a discount (often around half price): perfect for overnight work. Here is the floor rule in code. Time is passed in as whole seconds so the output is the same every run.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// One team's token bucket with two lanes.
+// Interactive (production) calls may spend every token.
+// Batch calls may spend only while the bucket stays above a floor,
+// so a big batch job can never starve the live product.
+public class LaneBucket {
+    private final long capacity;   // tokens per minute (TPM); the bucket never holds more
+    private final long perSecond;  // refill speed = TPM / 60
+    private final long floor;      // tokens kept back for interactive calls
+    private long tokens;           // tokens in the bucket right now
+    private long lastRefill;       // time of the last refill, in seconds
+
+    LaneBucket(long tokensPerMinute, long floorPercent) {
+        capacity = tokensPerMinute;
+        perSecond = tokensPerMinute / 60;
+        floor = tokensPerMinute * floorPercent / 100;
+        tokens = tokensPerMinute;  // start full
+    }
+
+    private void refill(long now) {
+        tokens = Math.min(capacity, tokens + (now - lastRefill) * perSecond);
+        lastRefill = now;
+    }
+
+    // Returns true if the call may run now and takes its tokens.
+    boolean tryTake(String lane, long need, long now) {
+        refill(now);
+        long keep = lane.equals("batch") ? floor : 0; // batch must leave the floor untouched
+        if (tokens - need &gt;= keep) {
+            tokens -= need;
+            return true;
+        }
+        return false;
+    }
+
+    long left() { return tokens; }
+
+    static void ask(LaneBucket b, long t, String lane, long need) {
+        boolean ok = b.tryTake(lane, need, t);
+        System.out.println("t=" + t + " " + lane + " " + need + " -&gt; "
+                + (ok ? "run " : "wait") + " left " + b.left());
+    }
+
+    public static void main(String[] args) {
+        LaneBucket team = new LaneBucket(60000, 30); // 60,000 TPM, keep 30% for interactive
+        ask(team, 0, "batch", 30000);
+        ask(team, 0, "batch", 10000);
+        ask(team, 0, "batch", 5000);
+        ask(team, 0, "interactive", 15000);
+        ask(team, 0, "interactive", 8000);
+        ask(team, 3, "interactive", 8000);
+        ask(team, 10, "batch", 5000);
+        ask(team, 30, "batch", 5000);
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import "fmt"
+
+// LaneBucket is one team's token bucket with two lanes.
+// Interactive (production) calls may spend every token.
+// Batch calls may spend only while the bucket stays above a floor,
+// so a big batch job can never starve the live product.
+type LaneBucket struct {
+	capacity   int64 // tokens per minute (TPM); the bucket never holds more
+	perSecond  int64 // refill speed = TPM / 60
+	floor      int64 // tokens kept back for interactive calls
+	tokens     int64 // tokens in the bucket right now
+	lastRefill int64 // time of the last refill, in seconds
+}
+
+func NewLaneBucket(tokensPerMinute, floorPercent int64) *LaneBucket {
+	return &amp;LaneBucket{
+		capacity:  tokensPerMinute,
+		perSecond: tokensPerMinute / 60,
+		floor:     tokensPerMinute * floorPercent / 100,
+		tokens:    tokensPerMinute, // start full
+	}
+}
+
+func (b *LaneBucket) refill(now int64) {
+	b.tokens = min(b.capacity, b.tokens+(now-b.lastRefill)*b.perSecond)
+	b.lastRefill = now
+}
+
+// TryTake returns true if the call may run now and takes its tokens.
+func (b *LaneBucket) TryTake(lane string, need, now int64) bool {
+	b.refill(now)
+	var keep int64
+	if lane == "batch" {
+		keep = b.floor // batch must leave the floor untouched
+	}
+	if b.tokens-need &gt;= keep {
+		b.tokens -= need
+		return true
+	}
+	return false
+}
+
+func ask(b *LaneBucket, t int64, lane string, need int64) {
+	result := "wait"
+	if b.TryTake(lane, need, t) {
+		result = "run "
+	}
+	fmt.Printf("t=%d %s %d -&gt; %s left %d\n", t, lane, need, result, b.tokens)
+}
+
+func main() {
+	team := NewLaneBucket(60000, 30) // 60,000 TPM, keep 30% for interactive
+	ask(team, 0, "batch", 30000)
+	ask(team, 0, "batch", 10000)
+	ask(team, 0, "batch", 5000)
+	ask(team, 0, "interactive", 15000)
+	ask(team, 0, "interactive", 8000)
+	ask(team, 3, "interactive", 8000)
+	ask(team, 10, "batch", 5000)
+	ask(team, 30, "batch", 5000)
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;algorithm&gt;
+#include &lt;iostream&gt;
+#include &lt;string&gt;
+
+// One team's token bucket with two lanes.
+// Interactive (production) calls may spend every token.
+// Batch calls may spend only while the bucket stays above a floor,
+// so a big batch job can never starve the live product.
+class LaneBucket {
+    long long capacity;    // tokens per minute (TPM); the bucket never holds more
+    long long perSecond;   // refill speed = TPM / 60
+    long long floor_;      // tokens kept back for interactive calls
+    long long tokens;      // tokens in the bucket right now
+    long long lastRefill;  // time of the last refill, in seconds
+
+    void refill(long long now) {
+        tokens = std::min(capacity, tokens + (now - lastRefill) * perSecond);
+        lastRefill = now;
+    }
+
+public:
+    LaneBucket(long long tokensPerMinute, long long floorPercent)
+        : capacity(tokensPerMinute), perSecond(tokensPerMinute / 60),
+          floor_(tokensPerMinute * floorPercent / 100),
+          tokens(tokensPerMinute), lastRefill(0) {}  // start full
+
+    // Returns true if the call may run now and takes its tokens.
+    bool tryTake(const std::string&amp; lane, long long need, long long now) {
+        refill(now);
+        long long keep = (lane == "batch") ? floor_ : 0;  // batch must leave the floor untouched
+        if (tokens - need &gt;= keep) {
+            tokens -= need;
+            return true;
+        }
+        return false;
+    }
+
+    long long left() const { return tokens; }
+};
+
+void ask(LaneBucket&amp; b, long long t, const std::string&amp; lane, long long need) {
+    bool ok = b.tryTake(lane, need, t);
+    std::cout &lt;&lt; "t=" &lt;&lt; t &lt;&lt; " " &lt;&lt; lane &lt;&lt; " " &lt;&lt; need &lt;&lt; " -&gt; "
+              &lt;&lt; (ok ? "run " : "wait") &lt;&lt; " left " &lt;&lt; b.left() &lt;&lt; "\n";
+}
+
+int main() {
+    LaneBucket team(60000, 30);  // 60,000 TPM, keep 30% for interactive
+    ask(team, 0, "batch", 30000);
+    ask(team, 0, "batch", 10000);
+    ask(team, 0, "batch", 5000);
+    ask(team, 0, "interactive", 15000);
+    ask(team, 0, "interactive", 8000);
+    ask(team, 3, "interactive", 8000);
+    ask(team, 10, "batch", 5000);
+    ask(team, 30, "batch", 5000);
+    return 0;
+}</code></pre>
+  </div>
+</div>
+<pre class="terminal"><code>t=0 batch 30000 -&gt; run  left 30000
+t=0 batch 10000 -&gt; run  left 20000
+t=0 batch 5000 -&gt; wait left 20000
+t=0 interactive 15000 -&gt; run  left 5000
+t=0 interactive 8000 -&gt; wait left 5000
+t=3 interactive 8000 -&gt; run  left 0
+t=10 batch 5000 -&gt; wait left 7000
+t=30 batch 5000 -&gt; run  left 22000</code></pre>
+        <ul>
+          <li><code>floor = 60,000 x 30 / 100 = 18,000</code> tokens are kept back for interactive calls.</li>
+          <li>The third batch call fails: 20,000 - 5,000 = 15,000 would go below the floor of 18,000. It waits, even though the bucket still has 20,000.</li>
+          <li>The interactive call of 15,000 succeeds from the same 20,000: interactive may go all the way to zero.</li>
+          <li>At t=3, 3 seconds x 1,000 tokens a second = 3,000 refill, so 5,000 + 3,000 = 8,000 and the second interactive call fits.</li>
+          <li>At t=10 the bucket has only 7,000, below the floor, so batch still waits. At t=30 it has 27,000, and 27,000 - 5,000 = 22,000 stays above 18,000, so batch runs.</li>
+          <li>In production this logic lives inside the Redis Lua script, so all pods see one bucket.</li>
+          <li><b>A call that can never fit.</b> A batch call needs <code>tokens - need &gt;= floor</code>, so a batch call bigger than capacity - floor (60,000 - 18,000 = 42,000 here) would wait forever, and any call bigger than the whole capacity can never run. Check this first: reject it with a clear 400 ("too large for your quota"), or for batch, split it or send it to the provider's batch queue. The algorithm and this rule are on <a href="{{BASE}}hld/hld-17">AI/LLM System Building Blocks</a>.</li>
+          <li><b>Burst size.</b> A bucket of size TPM that also refills at TPM/60 per second allows up to ~2 x TPM in one minute (a full bucket plus 60 s of refill). If the provider counts strict per-minute windows, set the capacity lower, say TPM/4, so our overbooking plus this burst does not trip the provider's 429s.</li>
+        </ul>
+        <h4>Monthly budgets</h4>
+        <p>Quotas stop bursts; budgets stop slow leaks. After each call the gateway adds the call's cost to the team's spend counter in Redis (<code>INCRBYFLOAT spend:search:2026-12 0.0042</code>). Before each call it compares the counter with the budget:</p>
+        <ul>
+          <li><b>50% and 80%:</b> alert the team (email, chat message). No change in behaviour.</li>
+          <li><b>100%, batch lane:</b> stop. Batch can wait for next month or a budget raise.</li>
+          <li><b>100%, interactive lane:</b> by default, keep serving and page the team's owner; a hard stop would break a live product over a finance rule. Teams can choose "hard stop" for experiments and sandboxes.</li>
+        </ul>
+        <p>The Redis counter can drift a little (a pod may crash before adding a cost). Each night the warehouse's exact total overwrites it. Close enough for a stop rule; the bill always comes from the warehouse.</p>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>A prepaid phone plan has a data limit per day (the quota) and a money balance (the budget). Streaming a film eats the daily data fast, so the phone slows down until midnight. The money balance runs down slowly over the month, and the phone company texts you at 80% so you can top up before you are cut off. Two limits, two jobs.</p>
+        </div>
+
+        <h3>Deep dive 2: routing, fallback and circuit breakers (must know)</h3>
+        <p><b>Small example first.</b> You order food on an app. Your favourite restaurant is closed, so the app suggests the next best one that delivers to you. If a restaurant has cancelled your last five orders, the app stops showing it for a while instead of making you wait and get cancelled again.</p>
+        <p><b>The route table.</b> Each alias maps to an ordered list of <b>deployments</b>. A deployment is one concrete place to send a call: provider + model + region + account.</p>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Alias</th><th>Try 1</th><th>Try 2</th><th>Try 3</th><th>Rules</th></tr></thead>
+            <tbody>
+              <tr><td><code>chat-default</code></td><td>Provider A, model X, US-East, account 1</td><td>Provider A, model X, US-West, account 2</td><td>Provider B, model Y (similar quality)</td><td>Normal web traffic</td></tr>
+              <tr><td><code>chat-default</code> (EU teams)</td><td>Provider A, model X, EU region</td><td>Provider B, model Y, EU region</td><td>Self-hosted model, Frankfurt</td><td>Only EU endpoints, ever</td></tr>
+              <tr><td><code>chat-cheap</code></td><td>Small model, self-hosted</td><td>Provider B, small model</td><td>-</td><td>Classification, routing, tagging</td></tr>
+              <tr><td><code>embed-default</code></td><td>Provider A embeddings</td><td>-</td><td>-</td><td>No fallback: vectors from different models cannot be mixed</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Note the last row. An <b>embedding</b> is a list of numbers that stands for the meaning of a text. Embeddings from two different models live in different "spaces", so a search index built with model A gives nonsense for a query embedded with model B. Some aliases must <em>not</em> fall back to another model; at most to the same model in another region.</p>
+        <h4>What to do with each kind of error</h4>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>What happened</th><th>What the gateway does</th><th>Why</th></tr></thead>
+            <tbody>
+              <tr><td>Provider says <b>429</b> (our account is over its limit)</td><td>Try the next deployment at once (another account or region). Do not wait and retry the same one.</td><td>The same account will keep saying 429 for a while; another account has its own limit.</td></tr>
+              <tr><td><b>500, 502, 503, 504</b> or connection refused, before the first token</td><td>Try the next deployment once. Count a failure for this deployment's breaker.</td><td>Probably a provider problem; the user has seen nothing yet.</td></tr>
+              <tr><td>No first token after, say, 10 seconds</td><td>Cancel, try the next deployment.</td><td>A <b>timeout</b> (a time limit on waiting) turns "hanging" into a failure we can act on.</td></tr>
+              <tr><td><b>400</b> bad request (for example, the prompt is too long for the model)</td><td>Return it to the caller. Optionally, if the team allows it, route to a model with a bigger <b>context window</b> (the most tokens a model can read at once).</td><td>It is the caller's bug; sending it elsewhere usually fails the same way.</td></tr>
+              <tr><td>The provider refuses for safety or content policy</td><td>Return it to the caller. Never try another provider.</td><td>Shopping around for a provider that says yes would defeat the policy.</td></tr>
+              <tr><td>Failure <b>after</b> tokens were already streamed</td><td>Send an error event in the stream and close it. Do not switch silently.</td><td>The user already saw half an answer; a new provider would start a different answer.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p><b>Retry budget.</b> Retries multiply load exactly when a provider is already struggling. Cap them: retries may be at most 10% of calls per deployment over the last minute. With 460 calls a second, that is at most 46 extra calls a second, not 460. Add <b><a href="{{BASE}}interview/glossary#backoff">exponential backoff with jitter</a></b> (wait 100 ms, 200 ms, 400 ms..., each with a random part so callers do not all retry at the same moment) for retries to the <em>same</em> place. See <a href="{{BASE}}hld/hld-11#retries">Resilience patterns: retries</a>.</p>
+        <h4>The circuit breaker</h4>
+        <p>A <a href="{{BASE}}interview/glossary#circuit-breaker">circuit breaker</a> watches each deployment and has three states:</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 860 260" role="img" aria-label="Circuit breaker states: closed, open and half-open, with the rules that move between them">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <rect class="box ok" x="40" y="110" width="180" height="70"/>
+            <text class="label" x="130" y="138">CLOSED</text>
+            <text class="label small" x="130" y="160">calls flow normally</text>
+            <rect class="box fail" x="340" y="110" width="180" height="70"/>
+            <text class="label" x="430" y="138">OPEN</text>
+            <text class="label small" x="430" y="160">skip this deployment</text>
+            <rect class="box queue" x="640" y="110" width="180" height="70"/>
+            <text class="label" x="730" y="138">HALF-OPEN</text>
+            <text class="label small" x="730" y="160">let 3 test calls in</text>
+            <path class="arrow bad" d="M220 140 L334 140"/>
+            <text class="label small" x="277" y="88">50%+ of the last</text>
+            <text class="label small" x="277" y="104">20 calls failed</text>
+            <path class="arrow" d="M520 140 L634 140"/>
+            <text class="label small" x="577" y="128">after 30 s</text>
+            <path class="arrow bad dashed" d="M680 180 C 640 230, 480 230, 450 186"/>
+            <text class="label small" x="560" y="248">a test call fails</text>
+            <path class="arrow ok" d="M760 110 C 720 20, 170 20, 140 104"/>
+            <text class="label small ok" x="450" y="30">all 3 test calls succeed</text>
+          </svg>
+          <figcaption>A breaker opens when a deployment keeps failing, skips it for 30 seconds, then lets a few test calls through to decide whether to close again.</figcaption>
+        </figure>
+        <p><b>Worked example.</b> Provider A in US-East gets 200 of our calls a second. At 10:00:00 it starts failing 70% of calls.</p>
+        <ol class="steps">
+          <li><strong>Trip.</strong> The rule: open when at least 50% of the last 20 calls failed. The breaker lives in each pod, so count per pod: 200 calls/s / 6 pods = about 33 calls/s, so 20 calls take 20 / 33 = about 0.6 s. Each pod's breaker opens within about half a second.</li>
+          <li><strong>Without a breaker.</strong> Fast failures (5xx, connection refused) just add one retry each. The danger is hangs: if the failures give no first token, each waits for a timeout of, say, 10 s before falling back. 200 calls/s x 70% = 140 calls/s stuck for 10 s each = 140 x 10 = 1,400 calls hanging at once, all holding a connection and a user waiting. That is most of our 2,000-stream capacity gone.</li>
+          <li><strong>With a breaker.</strong> Calls skip A at once and go to try 2 (US-West). Users see no error; only the calls in each pod's first ~0.6 s needed a fallback.</li>
+          <li><strong>Check capacity.</strong> Try 2 must take 200 more calls a second. At 2,300 tokens each: 200 x 2,300 x 60 = 27.6 million TPM. If account 2 allows only 10M TPM, it will 429 within seconds, and calls move to try 3 (Provider B). Plan fallback capacity <em>before</em> the outage: an untested fallback is not a fallback.</li>
+          <li><strong>Recover.</strong> After 30 s the breaker goes half-open and lets 3 test calls through. If all 3 succeed, it closes and traffic returns.</li>
+        </ol>
+        <div class="callout tip"><p><b>Per pod or shared?</b> Each pod can keep its own breaker in memory: simple, no extra network call, and with 200 calls a second every pod sees enough calls to decide quickly. A shared breaker (state in Redis) reacts as one, but adds a dependency on the hot path. Start per pod. See <a href="{{BASE}}hld/hld-11#circuit-breaker">Resilience patterns: circuit breaker</a> and <a href="{{BASE}}hld/hld-11#central-breaker">central breakers</a>.</p></div>
+        <p><b>Choosing among healthy deployments.</b> Simple weights (70/30) work for most aliases. Smarter routers pick by measured TTFT over the last minute, by price, or by "least open calls". The router can also choose a <b>cheaper model for easy calls</b> (a <b>model cascade</b>: try the small model first, use the big model only when needed). That is a cost lever covered on <a href="{{BASE}}hld/ai-14">LLM Cost, Latency &amp; Reliability</a>. The load-balancing choices themselves (round robin, least connections, health checks) are the same as in <a href="{{BASE}}hld/d56">Design a Load Balancer</a>.</p>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>The fuse box at home is a circuit breaker. When a faulty heater keeps shorting, the fuse trips and cuts that one circuit, so the house does not catch fire and the other rooms keep their lights. After fixing the heater, you flip the switch back and test it. Our breaker does the same for one provider: cut it off fast, try it again carefully.</p>
+        </div>
+
+        <h3>Deep dive 3: streaming through the gateway (good to know)</h3>
+        <p><b>Small example first.</b> A translator at a meeting speaks sentence by sentence while the speaker talks. If the translator waited for the full speech and then translated it all, the audience would sit in silence for ten minutes. A gateway that collects the whole answer before forwarding it is that slow translator.</p>
+        <ul>
+          <li><b>Pass chunks straight through.</b> Read a chunk from the provider, write it to the caller, <b>flush</b> (push it onto the network now, not when a buffer fills). Turn off response buffering in every proxy on the path (load balancer, ingress, the gateway's own HTTP server). One buffering proxy turns a 300 ms TTFT into a 10-second wait.</li>
+          <li><b>Count output tokens from the stream.</b> Ask the provider to include usage in the final chunk (OpenAI has a <code>stream_options: {"include_usage": true}</code> setting for this), or count tokens yourself as chunks pass. Settle the bucket from that number.</li>
+          <li><b>Caller hangs up.</b> If the user closes the tab, cancel the provider call at once. Otherwise we pay for an answer nobody reads. Bill only the tokens generated before the cancel (providers bill what they produced).</li>
+          <li><b>Long calls and deploys.</b> Calls last seconds to minutes. When a pod is replaced during a deploy, it must stop taking new calls and let open streams finish (graceful shutdown, see the Kubernetes section).</li>
+          <li><b>Redaction and streaming</b> (see deep dive 5). If we must put names back into the answer, a placeholder like <code>&lt;PERSON_1&gt;</code> can arrive split across two chunks: <code>&lt;PER</code> then <code>SON_1&gt;</code>. Hold back any text after a <code>&lt;</code> until the closing <code>&gt;</code> arrives (or 20 characters pass), then restore and send. This costs a few milliseconds, not seconds.</li>
+        </ul>
+        <figure class="diagram">
+          <svg viewBox="0 0 900 330" role="img" aria-label="Streaming sequence with three lanes: team app, gateway, provider. The app sends a request, the gateway reserves tokens and calls the provider. Before the first token the gateway may fall back to another provider. After the first token arrives, chunks pass straight through with a flush, and fallback is no longer allowed. The final usage chunk lets the gateway settle the bucket.">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <rect class="box client" x="60" y="15" width="140" height="36"/><text class="label small" x="130" y="38">Team app</text>
+            <rect class="box svc" x="380" y="15" width="140" height="36"/><text class="label small" x="450" y="38">Gateway</text>
+            <rect class="box plain" x="700" y="15" width="140" height="36"/><text class="label small" x="770" y="38">Provider</text>
+            <path class="arrow none dashed" d="M130 51 L130 320"/>
+            <path class="arrow none dashed" d="M450 51 L450 320"/>
+            <path class="arrow none dashed" d="M770 51 L770 320"/>
+            <path class="arrow" d="M130 75 L444 75"/><text class="label small" x="290" y="68">request</text>
+            <text class="label small left" x="460" y="96">reserve tokens</text>
+            <path class="arrow" d="M450 110 L764 110"/><text class="label small" x="610" y="103">call</text>
+            <text class="label small ok left" x="460" y="132">fails here? try the next provider</text>
+            <path class="arrow none bad" d="M60 150 L840 150"/>
+            <text class="label small bad" x="290" y="145">first token: no fallback after this line</text>
+            <path class="arrow" d="M770 175 L456 175"/><path class="arrow" d="M450 175 L136 175"/><text class="label small" x="610" y="168">chunk 1</text><text class="label small" x="290" y="168">flush at once</text>
+            <path class="arrow" d="M770 205 L456 205"/><path class="arrow" d="M450 205 L136 205"/><text class="label small" x="610" y="198">chunk 2</text>
+            <path class="arrow" d="M770 235 L456 235"/><path class="arrow" d="M450 235 L136 235"/><text class="label small" x="610" y="228">... chunk n</text>
+            <path class="arrow" d="M770 265 L456 265"/><text class="label small" x="610" y="258">final chunk + usage</text>
+            <text class="label small left" x="460" y="292">settle: refund unused tokens</text>
+            <text class="label small muted left" x="460" y="312">then send the usage event to Kafka</text>
+          </svg>
+          <figcaption>Before the first token the caller has seen nothing, so the gateway may quietly switch provider. After it, the user is already reading, so a failure must end the stream with an error instead.</figcaption>
+        </figure>
+
+        <h3>Deep dive 4: caching at the gateway (good to know)</h3>
+        <p><b>Small example first.</b> A teacher gets asked "when is the exam?" 40 times a week. She writes the answer on the board once. That is a cache. But she would never write one pupil's marks on the board for everyone: some answers are private.</p>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Kind</th><th>How it works</th><th>Saves</th><th>Risk</th></tr></thead>
+            <tbody>
+              <tr><td><b>Exact cache</b> (in the gateway)</td><td>Key = hash of team + alias + prompt version + messages + parameters. Same key, same saved answer.</td><td>The whole call</td><td>Only useful when calls repeat exactly and answers should not vary (temperature 0).</td></tr>
+              <tr><td><b>Semantic cache</b> (in the gateway)</td><td>Embed the question; if a saved question is very similar (for example cosine similarity 0.95 or more), return its answer.</td><td>The whole call, for reworded questions</td><td>Wrong answers: "cancel my order" and "do not cancel my order" can look similar. Opt-in, per use case, with checks.</td></tr>
+              <tr><td><b>Provider prompt caching</b> (at the provider)</td><td>The provider reuses work for a long prefix it saw recently (a shared system prompt or document).</td><td>Most of the price of the cached input tokens, and some latency</td><td>Low. Works only when the start of the prompt is identical: put fixed text first, changing text last.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p><b>Isolation rule:</b> the team id (and for multi-tenant products, the end customer id) is always part of the cache key. Without it, team A's cached answer, built from team A's private documents, could be served to team B. This is the single most important caching rule on a shared platform.</p>
+        <p><b>Worked example: what provider prompt caching saves.</b> The support team's bot sends the same 2,000-token system prompt (rules + product facts) on every call, 1 million calls a month.</p>
+        <ol class="steps">
+          <li><strong>Without caching.</strong> 1,000,000 calls x 2,000 tokens = 2,000 million = 2 billion tokens. At $1 per million: 2,000 x $1 = <b>$2,000 a month</b> for the system prompt alone.</li>
+          <li><strong>With caching.</strong> Say cached tokens cost 10% of the normal price (a common discount; check your provider, as rules and prices differ, and some charge extra to write the cache). 2,000 million x $0.10 per million = <b>$200 a month</b>.</li>
+          <li><strong>Saving.</strong> $2,000 - $200 = $1,800 a month for one team, from one rule: "static text first". Multiply across 200 teams and it pays for the whole gateway.</li>
+        </ol>
+        <p>More on caches for LLMs: <a href="{{BASE}}hld/hld-17#caching">AI/LLM System Building Blocks: caching</a>.</p>
+
+        <h3>Deep dive 5: PII redaction and content safety (must know for senior)</h3>
+        <p><b>Small example first.</b> A hospital sends a blood sample to an outside lab. The tube does not carry your name, only a number like "S-1042". The lab does its work on the sample and sends back results for S-1042. Only the hospital can match the number back to you. Redaction does this to prompts.</p>
+        <p><b>Why it matters.</b> When a prompt goes to an outside provider, its text leaves the company. In 2023 Samsung staff pasted internal source code into ChatGPT, and the company then restricted staff use of such tools. Customer names, phone numbers and card numbers in prompts are a privacy risk and, in many countries, a legal one. The gateway is the one place every prompt passes, so it is the right place to protect them.</p>
+        <p><b>Worked example.</b> A support agent's tool sends:</p>
+<pre class="terminal"><code>Before: Refund order 5521 for Priya Sharma, phone 98201 12345, card 4111 1111 1111 1111.
+After:  Refund order 5521 for &lt;PERSON_1&gt;, phone &lt;PHONE_1&gt;, card &lt;CARD_LAST4_1111&gt;.
+Model:  I have started the refund for &lt;PERSON_1&gt; on order 5521.
+User sees: I have started the refund for Priya Sharma on order 5521.</code></pre>
+        <figure class="diagram">
+          <svg viewBox="0 0 900 200" role="img" aria-label="Redaction round trip: the prompt with a name and phone goes into the gateway, which swaps them for placeholders and keeps a private map. The provider sees only placeholders. On the way back the gateway puts the real name into the answer.">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <rect class="box client" x="10" y="40" width="190" height="56"/><text class="label small" x="105" y="63">Call Asha on</text><text class="label small" x="105" y="81">98201 12345</text>
+            <rect class="box svc" x="250" y="40" width="190" height="56"/><text class="label small" x="345" y="63">Gateway redacts</text><text class="label small" x="345" y="81">keeps the map</text>
+            <rect class="box plain" x="490" y="40" width="190" height="56"/><text class="label small" x="585" y="63">Call &lt;PERSON_1&gt;</text><text class="label small" x="585" y="81">on &lt;PHONE_1&gt;</text>
+            <rect class="box db" x="730" y="40" width="160" height="56"/><text class="label small" x="810" y="73">Provider</text>
+            <path class="arrow" d="M200 68 L244 68"/>
+            <path class="arrow" d="M440 68 L484 68"/>
+            <path class="arrow" d="M680 68 L724 68"/>
+            <rect class="box ok" x="250" y="130" width="190" height="50"/><text class="label small" x="345" y="160">names put back</text>
+            <rect class="box client" x="10" y="130" width="190" height="50"/><text class="label small" x="105" y="160">User sees "Asha"</text>
+            <path class="arrow" d="M810 96 L810 155 L446 155"/>
+            <text class="label small muted" x="620" y="148">answer with &lt;PERSON_1&gt;</text>
+            <path class="arrow" d="M250 155 L206 155"/>
+          </svg>
+          <figcaption>The provider never sees the real name or phone number. Only the gateway holds the map, for this one call, and uses it to restore names on the way back.</figcaption>
+        </figure>
+        <ul>
+          <li>The mapping <code>PERSON_1 = Priya Sharma</code> lives only in the gateway's memory for this one call. It is never logged and never sent out.</li>
+          <li>The card number is not restored. Policy for cards: keep only the last 4 digits, always. (4111 1111 1111 1111 is a well-known test card number.)</li>
+          <li>The order number stays: it is not personal, and the model needs it.</li>
+        </ul>
+        <p><b>How detection works, from cheap to costly:</b></p>
+        <ol>
+          <li><b>Patterns</b> (regular expressions) for emails, phone numbers, card numbers (plus the <b>Luhn check</b>, a simple checksum every card number passes, to cut false alarms), national ID formats. Fast: 1-3 ms for a normal prompt.</li>
+          <li><b>A named-entity model</b> (<b>NER</b>, named-entity recognition: a small model that finds names of people, places and companies in text). Catches "Priya Sharma", which no pattern can. Slower: about 10-30 ms on a CPU. Open-source tools such as Microsoft Presidio combine both.</li>
+          <li><b>Team policy</b> decides what to do with what was found: redact, block the call, or allow (for example when the model is self-hosted inside our own network, or the provider contract allows it).</li>
+        </ol>
+        <div class="callout warn"><p><b>Redaction is not free.</b> False positives hurt answers: a product called "Jordan" or a city in an address may be masked when the model needed it. False negatives leak data. So measure both on a labelled sample per team, let teams pick a policy, and log <em>what kind</em> of PII was found (counts), never the PII itself. The full privacy picture (tokenisation, erasure requests, retention) is on <a href="{{BASE}}hld/hld-25">Privacy, PII &amp; Compliance in System Design</a>.</p></div>
+        <p><b>Content safety</b> runs at the same step: block prompts that try to make the model ignore its rules (<b>prompt injection</b>), and check answers for harmful content before they reach users. Run input checks before the call and output checks on the stream. More on guardrails and evaluation: <a href="{{BASE}}hld/ai-13">LLM Evaluation, Guardrails &amp; Observability</a>.</p>
+        <!-- VISUAL: flow diagram: prompt -> regex scan + NER -> placeholder map (kept in gateway memory only, lock icon) -> redacted prompt to provider -> answer with placeholders -> restore step -> user; card numbers shown as never restored -->
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>When you post a parcel abroad, the customs form lists what is inside, but you do not write your bank PIN on the box. A careful post office clerk would also stop you if you tried. The gateway is that clerk: it checks what leaves the building and removes what should never leave.</p>
+        </div>
+
+        <h3>Deep dive 6: data-residency routing (senior)</h3>
+        <p><b>Small example first.</b> Some school records must stay in the school office. A teacher may take a copy to a meeting in the same building, but never home. The rule is not about speed; it is about where the paper may go.</p>
+        <p><b>Data residency</b> means some data must be stored and processed only inside one region. Example: <b>GDPR</b> (the General Data Protection Regulation, the European Union's privacy law) does not forbid every transfer outside the EU, but transfers need legal safeguards, and many companies simply promise customers "your data stays in the EU". India's DPDP Act (Digital Personal Data Protection Act, 2023) and banking regulators have their own rules. The gateway is where that promise is kept for AI calls.</p>
+        <ol>
+          <li>Each team (and each key) has a <code>data_region</code>: EU, US, IN, or ANY.</li>
+          <li>The router filters the alias's deployment list to endpoints in that region <b>before</b> health and weights are considered. Cloud providers offer models in many regions for this reason; a self-hosted model in our own EU data centre is another option.</li>
+          <li>If every in-region endpoint is down, the call <b>fails closed</b>: <code>503 "no healthy EU endpoint"</code>. It never "helpfully" falls back to a US endpoint. Availability loses to compliance, by design.</li>
+          <li>Logs, cache entries and usage records for EU teams are stored in an EU gateway cluster and an EU warehouse. Run separate gateway clusters per region; an EU app calls the EU gateway URL.</li>
+          <li>Audit: a daily job checks the usage table for any EU-team call that went to a non-EU deployment. The expected count is zero; anything else pages someone.</li>
+        </ol>
+        <p><b>Worked example.</b> EU teams make 25% of all calls: 460 calls/s x 0.25 = 115 calls/s at peak in the EU. The EU route list has 2 deployments of Provider A (two EU regions) and a self-hosted model. If both Provider A regions fail, the self-hosted cluster must take all 115 calls/s. At 2,300 tokens per call: 115 x 2,300 = 264,500 tokens per second. If one GPU server handles about 5,000 tokens a second for our model size (an assumption; it depends on the model and the batch size), we need 264,500 / 5,000 = about 53 servers to carry the full EU load. That is expensive to keep idle, so most companies size the self-hosted fallback for interactive traffic only (say 40%: about 21 servers) and pause EU batch work during such an outage.</p>
+        <!-- VISUAL: map-like diagram with an EU zone and a US zone; EU team -> EU gateway -> EU endpoints (Provider A EU-1, EU-2, self-hosted Frankfurt); a red crossed-out arrow from the EU gateway to a US endpoint labelled "never, fail closed" -->
+
+        <h3>Deep dive 7: the chargeback pipeline (good to know)</h3>
+        <p><b>Small example first.</b> A company credit card gives one statement, but finance splits it by department using the tag on each expense. Without tags, the bill is one big number nobody owns.</p>
+        <p><b>The pipeline:</b></p>
+        <ol>
+          <li><b>Tag every call.</b> The virtual key gives team, app and environment; the request adds feature tags in <code>metadata</code>. No tag, no key.</li>
+          <li><b>Price at the gateway.</b> At settle time: cost = uncached input tokens x input price + cached input tokens x cached price + output tokens x output price, using the price table version in force at that time. Save the price version in the event, so a later price change does not rewrite history.</li>
+          <li><b>Send to Kafka.</b> Topic <code>llm-usage</code>, keyed by team_id, so one team's events stay in order in one <a href="{{BASE}}interview/glossary#partition">partition</a>. The write is asynchronous: if Kafka is slow, the event waits in a small local buffer (and on disk if the buffer fills), and the user's call is never delayed. Each event has the request_id, so the warehouse can drop duplicates.</li>
+          <li><b>Aggregate.</b> A stream job (for example <a href="{{BASE}}interview/glossary#flink">Flink</a>) adds up tokens and cost per team, app, model and hour. These small rollups feed dashboards within a minute or two. The raw events go to the warehouse for exact bills and investigations.</li>
+          <li><b>Reconcile.</b> Each month, compare our totals per provider account with the provider's invoice. A gap above 1% means a bug (lost events, wrong price table, a team calling the provider directly). This check is how you find shadow usage.</li>
+          <li><b>Bill.</b> Each team's cost centre is charged its share. Shared fixed costs (the gateway pods, idle self-hosted GPUs, unused reserved capacity) are split by each team's share of tokens.</li>
+        </ol>
+        <p><b>Worked example: one team's monthly bill</b> (illustrative prices: input $1, cached input $0.10, output $4, per million tokens).</p>
+        <ol class="steps">
+          <li><strong>Usage.</strong> The search team used 2.4 billion input tokens, of which 1.0 billion were cached prompt prefix, and 0.6 billion output tokens.</li>
+          <li><strong>Input.</strong> Uncached: 2.4 - 1.0 = 1.4 billion = 1,400 million x $1 = $1,400. Cached: 1,000 million x $0.10 = $100.</li>
+          <li><strong>Output.</strong> 600 million x $4 = $2,400.</li>
+          <li><strong>Model cost.</strong> $1,400 + $100 + $2,400 = <b>$3,900</b>. Without caching it would have been 2,400 x $1 + $2,400 = $4,800, so caching saved $900 (about 19%).</li>
+          <li><strong>Shared cost.</strong> The platform's fixed cost is $30,000 a month. All teams used 690 billion tokens (23 billion a day x 30). Search used 2.4 + 0.6 = 3.0 billion: 3.0 / 690 = 0.43% of tokens. 0.0043 x $30,000 = <b>about $130</b>.</li>
+          <li><strong>Bill.</strong> $3,900 + $130 = <b>$4,030</b> for the month, with a breakdown by app and model so the team can see what to optimise.</li>
+        </ol>
+        <!-- VISUAL: pipeline diagram: gateway pods -> Kafka topic llm-usage (partitions keyed by team) -> Flink hourly rollups -> dashboards + budget counters; raw events -> warehouse -> monthly invoice + reconciliation against provider invoices -->
+        <p>The same "events first, totals later" ingestion pattern, with batching and back-pressure, is on <a href="{{BASE}}hld/p11">Pattern: High-Throughput Ingestion</a>.</p>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>A shared flat has one electricity meter, but each flatmate has a plug-in meter on their heater. At the end of the month, each pays for their own heater, and the fridge and lights (shared costs) are split evenly. Nobody argues, because everyone can see the numbers.</p>
+        </div>
+
+        <h3>Deep dive 8: prompt registry, evaluation and the tool registry (senior)</h3>
+        <p><b>Small example first.</b> A restaurant chain keeps its recipes in a binder with version numbers. When a new recipe for dal is tried, a few branches cook it first. If customers complain, the branches go back to the old page. Nobody rewrites the recipe on a napkin in the kitchen.</p>
+        <p>Prompts change behaviour as much as code does, so treat them like code:</p>
+        <ul>
+          <li><b>Versions.</b> Each prompt has a name (<code>support-reply</code>) and numbered versions. A version holds the template, the model alias and the parameters (temperature, <code>max_tokens</code>). Versions never change after they are saved.</li>
+          <li><b>Labels.</b> A label like <code>prod</code> or <code>canary</code> points to one version. The app asks for <code>support-reply@prod</code>. Releasing = moving the label. <b>Rollback</b> = moving it back, which takes effect within seconds, with no deploy.</li>
+          <li><b>Canary.</b> A <b>canary</b> release sends a small share of traffic (say 10%) to the new version first. The usage events carry the prompt version, so dashboards compare cost, latency, error rate and user feedback between v6 and v7.</li>
+          <li><b>Evaluation gate.</b> Before a label moves to a new version, the eval service runs it on a fixed test set (say 200 real, redacted cases with expected answers or a grading rubric). If the score drops by more than an agreed margin, the move is blocked. More on evals: <a href="{{BASE}}hld/ai-13">LLM Evaluation, Guardrails &amp; Observability</a>.</li>
+        </ul>
+        <!-- VISUAL: timeline of prompt "support-reply": versions v5, v6, v7 as boxes; label "prod" arrow on v6, "canary 10%" arrow on v7; eval gate check mark between v7 and prod; a rollback arrow from v7 back to v6 -->
+        <p><b>Tool registry.</b> AI agents call tools (search orders, issue refunds, read a wiki). <b>MCP</b> (Model Context Protocol: an open standard, published by Anthropic in late 2024, for how an AI app finds and calls tools and data sources) lets teams publish tools as MCP servers. A platform keeps a registry of approved MCP servers: owner, what data they touch, which teams may use them. Tool calls carry the calling team's identity, so the tool can check permissions, and every call is logged like an LLM call. More: <a href="{{BASE}}hld/ai-12">MCP &amp; A2A</a>.</p>
+
+        <h3>Deep dive 9: keys, secrets and isolation (must know)</h3>
+        <p><b>Small example first.</b> A hotel gives each guest a key card for one room and one stay. The master key stays with the manager. If a guest loses a card, the hotel cancels that one card; it does not change every lock in the building.</p>
+        <ul>
+          <li><b>Provider keys</b> live in a <a href="{{BASE}}interview/glossary#secret">secrets manager</a>, are loaded into gateway memory, and are rotated on a schedule. No team ever sees them. If one leaks, the platform team rotates it in one place.</li>
+          <li><b>Virtual keys</b>: one per team per app per environment (<code>search-answers-prod</code>). Stored as a hash. Each has scopes: allowed aliases, lanes, a <code>max_tokens</code> ceiling, an expiry date. A leaked key from a test app cannot call the premium model in the production lane.</li>
+          <li><b>Better than keys:</b> services inside the company can prove who they are with their workload identity (for example <a href="{{BASE}}interview/glossary#mtls">mTLS</a> certificates from a service mesh, or cloud identity tokens) instead of a long-lived key. Use keys for the outside cases.</li>
+          <li><b>Block the side door.</b> Firewall rules (egress rules) stop company networks from reaching provider APIs directly, except from the gateway. Otherwise teams quietly bypass the gateway and its quotas, bills and redaction. The monthly invoice check in deep dive 7 is the backup.</li>
+        </ul>
+      

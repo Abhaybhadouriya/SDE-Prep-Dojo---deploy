@@ -1,0 +1,379 @@
+
+        <h2>Data model: an ordered list of events</h2>
+        <p><b>Everyday example first.</b> A bank passbook never rubs out a line. If the bank made a mistake, it adds a new line: "reversal of entry 14". Your balance is the sum of all lines. Anyone can check how the balance came to be. We store a match exactly like a passbook.</p>
+        <p>This idea has a name: <a href="{{BASE}}interview/glossary#event-sourcing"><b>event sourcing</b></a> (store every change as an event in an <a href="{{BASE}}interview/glossary#append-only-log">append-only log</a>, a list you only add to; the current state is worked out from the events).</p>
+<pre><code class="language-sql">CREATE TABLE matches (
+  id        BIGINT PRIMARY KEY,
+  title     TEXT NOT NULL,             -- "IND vs AUS, Final"
+  format    TEXT NOT NULL,             -- T20, ODI, TEST
+  status    TEXT NOT NULL,             -- UPCOMING, LIVE, DONE
+  last_seq  INT  NOT NULL DEFAULT 0    -- the per-match sequence counter
+);
+CREATE TABLE events (
+  match_id   BIGINT   NOT NULL REFERENCES matches (id),
+  seq        INT      NOT NULL,        -- 1, 2, 3 ... inside one match
+  type       TEXT     NOT NULL,        -- BALL, VOID, TEXT, INNINGS_END ...
+  over_no    SMALLINT,
+  ball_no    SMALLINT,
+  runs       SMALLINT,
+  extra      TEXT,                     -- WIDE, NO_BALL, BYE, LEG_BYE or NULL
+  wicket     TEXT,                     -- BOWLED, CAUGHT ... or NULL
+  ref_seq    INT,                      -- for VOID: which event it cancels
+  body       TEXT,                     -- the commentary line
+  version    INT      NOT NULL DEFAULT 1,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (match_id, seq)          -- "newest 30 of match 42" = one index range read
+);
+CREATE TABLE write_requests (          -- remembers idempotency keys
+  match_id BIGINT, request_key TEXT, seq INT,
+  PRIMARY KEY (match_id, request_key)
+);
+
+-- Write path: key, seq and event commit together, in ONE transaction
+BEGIN;
+INSERT INTO write_requests (match_id, request_key) VALUES (42, '9f1c-18.4')
+  ON CONFLICT DO NOTHING RETURNING request_key;
+-- no row returned = a retry: SELECT seq FROM write_requests
+--   WHERE match_id = 42 AND request_key = '9f1c-18.4'; return that seq; ROLLBACK
+WITH s AS (UPDATE matches SET last_seq = last_seq + 1 WHERE id = 42 RETURNING last_seq)
+INSERT INTO events (match_id, seq, type, over_no, ball_no, runs, body)
+SELECT 42, last_seq, 'BALL', 18, 4, 4, 'FOUR, driven through the covers' FROM s;
+UPDATE write_requests SET seq = (SELECT last_seq FROM matches WHERE id = 42)
+  WHERE match_id = 42 AND request_key = '9f1c-18.4';
+COMMIT;</code></pre>
+        <p><b>Key, seq and event commit together.</b> If the key were saved in a separate step, a crash between the two steps would let the scorer's retry add the same ball twice, which is the exact bug the key is meant to stop.</p>
+        <ul>
+          <li><b>Why <code>UPDATE ... RETURNING</code>?</b> The <code>UPDATE</code> locks the match row, so two scorers posting at the same moment get 187 and 188, never both 187. Because it is one <a href="{{BASE}}interview/glossary#transaction">transaction</a> (all-or-nothing), a crash never leaves a seq with no event.</li>
+          <li><b>Why a per-match seq?</b> It gives a total order inside a match, lets a phone ask "anything after 186?", and lets a reconnecting phone resume exactly where it stopped. A global counter across all matches would be a needless <b>bottleneck</b> (the one slow part that limits everything).</li>
+          <li><b>Gap check.</b> A phone that sees seq 187 and then 189 knows it missed 188, and fetches <code>/latest</code> again. The seq is a free "did I miss something?" alarm.</li>
+          <li><b>The score is derived.</b> Runs, wickets, overs and the scorecard are computed from the events by a small <b>score builder</b> and kept as a ready-made JSON in <a href="{{BASE}}interview/glossary#redis">Redis</a> (a fast in-memory store). The events table is the truth; the JSON is a copy we can rebuild.</li>
+        </ul>
+
+        <h3>Corrections: append, never rub out</h3>
+        <p><b>Everyday example first.</b> A shopkeeper rings up a pen twice. She does not tear the receipt; she adds "-1 pen" at the bottom. The total is right, and the history is honest.</p>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Mistake</th><th>What we do</th><th>Why</th></tr></thead>
+            <tbody>
+              <tr><td>Typo in the commentary text</td><td>Append <code>TEXT_EDIT ref_seq=187</code> as a new event (seq 190). Row 187 also gets the new text and <code>version</code> 2.</td><td>The score does not change. If we only edited row 187 in place, push servers (keyed by seq), resuming phones (Last-Event-ID) and the gap check would never notice; only fans who re-fetch an old page would. A new seq makes the fix travel on every channel.</td></tr>
+              <tr><td>Wrong runs (4 should be 2), wrong batter, umpire review overturns a decision</td><td>Append <code>VOID ref_seq=187</code> as seq 188, then append the right ball as seq 189</td><td>History stays honest; every phone sees the fix as a new event in order; the score builder replays and gets the right total.</td></tr>
+              <tr><td>The scorer's app retries the VOID after a timeout</td><td>Same Idempotency-Key, so the server returns seq 188 again</td><td>A double "undo" would cancel the wrong thing. The key makes the undo safe to repeat.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>The program below is the write path in miniature: post balls, cancel one safely (even when the request is retried), fix a typo, and rebuild the score from the events each time.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.*;
+
+// Write path of one match: every ball is an event with a per-match sequence number (seq).
+// The score is never stored by hand: it is rebuilt from the events.
+public class ScoreFeed {
+    static class Event {
+        int seq;          // 1, 2, 3 ... inside one match
+        String type;      // "BALL", "VOID" (cancels an earlier ball) or "TEXT_EDIT" (new text for an earlier line)
+        String over;      // "0.2" = over 0, ball 2
+        int runs;
+        boolean wicket;
+        String text;
+        int refSeq;       // for VOID / TEXT_EDIT: which earlier event it is about
+        int version = 1;  // goes up when the text of this line is edited
+        Event(int seq, String type, String over, int runs, boolean wicket, String text, int refSeq) {
+            this.seq = seq; this.type = type; this.over = over; this.runs = runs;
+            this.wicket = wicket; this.text = text; this.refSeq = refSeq;
+        }
+    }
+
+    int lastSeq = 0;                                  // like matches.last_seq in the database
+    List&lt;Event&gt; events = new ArrayList&lt;&gt;();
+    Map&lt;String, Integer&gt; doneRequests = new HashMap&lt;&gt;();  // request key -&gt; seq it created
+
+    // One writer at a time per match, so seq numbers never repeat or skip.
+    synchronized int postBall(String over, int runs, boolean wicket, String text) {
+        lastSeq++;
+        events.add(new Event(lastSeq, "BALL", over, runs, wicket, text, 0));
+        return lastSeq;
+    }
+
+    // Fix a typo: the fix is a NEW event (next seq), so it travels on every channel
+    // (push, replay, gap check). The old row also gets the new text and version + 1
+    // for page reads. The score does not change.
+    synchronized int editText(int refSeq, String text) {
+        Event old = events.get(refSeq - 1);
+        old.text = text;
+        old.version++;
+        lastSeq++;
+        events.add(new Event(lastSeq, "TEXT_EDIT", "", 0, false, text, refSeq));
+        return lastSeq;
+    }
+
+    // Cancel a ball. Safe to retry: the same request key returns the first answer.
+    synchronized int voidBall(int seq, String requestKey) {
+        if (doneRequests.containsKey(requestKey)) return doneRequests.get(requestKey);
+        lastSeq++;
+        events.add(new Event(lastSeq, "VOID", "", 0, false, "Correction: ball #" + seq + " cancelled", seq));
+        doneRequests.put(requestKey, lastSeq);
+        return lastSeq;
+    }
+
+    // Rebuild the score from all events (a "replay").
+    String score() {
+        Set&lt;Integer&gt; voided = new HashSet&lt;&gt;();
+        for (Event e : events) if (e.type.equals("VOID")) voided.add(e.refSeq);
+        int runs = 0, wickets = 0, legalBalls = 0;
+        for (Event e : events) {
+            if (!e.type.equals("BALL") || voided.contains(e.seq)) continue;
+            runs += e.runs;
+            if (e.wicket) wickets++;
+            legalBalls++;
+        }
+        return runs + "/" + wickets + " (" + (legalBalls / 6) + "." + (legalBalls % 6) + " ov)";
+    }
+
+    public static void main(String[] args) {
+        ScoreFeed m = new ScoreFeed();
+        m.postBall("0.1", 1, false, "Pushed to cover, one run.");
+        m.postBall("0.2", 4, false, "FOUR, driven through the covers!");
+        m.postBall("0.3", 0, true, "OUT! Bowled him.");
+        m.postBall("0.4", 6, false, "SIX over long-on!");
+        System.out.println("after 4 balls:      " + m.score() + ", last seq " + m.lastSeq);
+
+        // The scorer sees ball 0.2 was really 2 runs: cancel #2, then post the right ball.
+        int v1 = m.voidBall(2, "fix-0.2");
+        int v2 = m.voidBall(2, "fix-0.2");      // network retry: no second VOID
+        m.postBall("0.2", 2, false, "Correction: two runs, not four.");
+        System.out.println("void #2 -&gt; seq " + v1 + ", retry -&gt; seq " + v2);
+        System.out.println("after correction:   " + m.score() + ", last seq " + m.lastSeq);
+
+        int t = m.editText(3, "OUT! Clean bowled, middle stump.");
+        Event e3 = m.events.get(2);
+        System.out.println("edit #3 -&gt; TEXT_EDIT seq " + t + "; row #3 version " + e3.version + ": " + e3.text);
+        System.out.println("score unchanged:    " + m.score() + ", last seq " + m.lastSeq);
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"strconv"
+	"sync"
+)
+
+// Event is one thing that happened in a match. Every event gets the next per-match seq.
+type Event struct {
+	Seq     int    // 1, 2, 3 ... inside one match
+	Type    string // "BALL", "VOID" (cancels an earlier ball) or "TEXT_EDIT" (new text for an earlier line)
+	Over    string // "0.2" = over 0, ball 2
+	Runs    int
+	Wicket  bool
+	Text    string
+	RefSeq  int // for VOID / TEXT_EDIT: which earlier event it is about
+	Version int // goes up when the text of this line is edited
+}
+
+// ScoreFeed is the write path of one match. The score is rebuilt from the events.
+type ScoreFeed struct {
+	mu           sync.Mutex // one writer at a time per match
+	LastSeq      int        // like matches.last_seq in the database
+	Events       []Event
+	doneRequests map[string]int // request key -&gt; seq it created
+}
+
+func NewScoreFeed() *ScoreFeed {
+	return &amp;ScoreFeed{doneRequests: map[string]int{}}
+}
+
+func (m *ScoreFeed) PostBall(over string, runs int, wicket bool, text string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.LastSeq++
+	m.Events = append(m.Events, Event{Seq: m.LastSeq, Type: "BALL", Over: over, Runs: runs, Wicket: wicket, Text: text, Version: 1})
+	return m.LastSeq
+}
+
+// EditText fixes a typo. The fix is a NEW event (next seq), so it travels on every
+// channel (push, replay, gap check). The old row also gets the new text and
+// version + 1 for page reads. The score does not change.
+func (m *ScoreFeed) EditText(refSeq int, text string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	old := &amp;m.Events[refSeq-1]
+	old.Text = text
+	old.Version++
+	m.LastSeq++
+	m.Events = append(m.Events, Event{Seq: m.LastSeq, Type: "TEXT_EDIT", Text: text, RefSeq: refSeq, Version: 1})
+	return m.LastSeq
+}
+
+// VoidBall cancels a ball. Safe to retry: the same request key returns the first answer.
+func (m *ScoreFeed) VoidBall(seq int, requestKey string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if done, ok := m.doneRequests[requestKey]; ok {
+		return done
+	}
+	m.LastSeq++
+	m.Events = append(m.Events, Event{Seq: m.LastSeq, Type: "VOID",
+		Text: "Correction: ball #" + strconv.Itoa(seq) + " cancelled", RefSeq: seq, Version: 1})
+	m.doneRequests[requestKey] = m.LastSeq
+	return m.LastSeq
+}
+
+// Score rebuilds the score from all events (a "replay").
+func (m *ScoreFeed) Score() string {
+	voided := map[int]bool{}
+	for _, e := range m.Events {
+		if e.Type == "VOID" {
+			voided[e.RefSeq] = true
+		}
+	}
+	runs, wickets, legalBalls := 0, 0, 0
+	for _, e := range m.Events {
+		if e.Type != "BALL" || voided[e.Seq] {
+			continue
+		}
+		runs += e.Runs
+		if e.Wicket {
+			wickets++
+		}
+		legalBalls++
+	}
+	return fmt.Sprintf("%d/%d (%d.%d ov)", runs, wickets, legalBalls/6, legalBalls%6)
+}
+
+func main() {
+	m := NewScoreFeed()
+	m.PostBall("0.1", 1, false, "Pushed to cover, one run.")
+	m.PostBall("0.2", 4, false, "FOUR, driven through the covers!")
+	m.PostBall("0.3", 0, true, "OUT! Bowled him.")
+	m.PostBall("0.4", 6, false, "SIX over long-on!")
+	fmt.Printf("after 4 balls:      %s, last seq %d\n", m.Score(), m.LastSeq)
+
+	// The scorer sees ball 0.2 was really 2 runs: cancel #2, then post the right ball.
+	v1 := m.VoidBall(2, "fix-0.2")
+	v2 := m.VoidBall(2, "fix-0.2") // network retry: no second VOID
+	m.PostBall("0.2", 2, false, "Correction: two runs, not four.")
+	fmt.Printf("void #2 -&gt; seq %d, retry -&gt; seq %d\n", v1, v2)
+	fmt.Printf("after correction:   %s, last seq %d\n", m.Score(), m.LastSeq)
+
+	t := m.EditText(3, "OUT! Clean bowled, middle stump.")
+	e3 := m.Events[2]
+	fmt.Printf("edit #3 -&gt; TEXT_EDIT seq %d; row #3 version %d: %s\n", t, e3.Version, e3.Text)
+	fmt.Printf("score unchanged:    %s, last seq %d\n", m.Score(), m.LastSeq)
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Write path of one match: every ball is an event with a per-match sequence number (seq).
+// The score is never stored by hand: it is rebuilt from the events.
+// Build: g++ -std=c++14 -Wall scorefeed.cpp -o scorefeed
+#include &lt;cstdio&gt;
+#include &lt;map&gt;
+#include &lt;set&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+
+struct Event {
+    int seq;            // 1, 2, 3 ... inside one match
+    std::string type;   // "BALL", "VOID" (cancels an earlier ball) or "TEXT_EDIT"
+    std::string over;   // "0.2" = over 0, ball 2
+    int runs;
+    bool wicket;
+    std::string text;
+    int refSeq;         // for VOID / TEXT_EDIT: which earlier event it is about
+    int version;        // goes up when the text of this line is edited
+};
+
+class ScoreFeed {
+public:
+    int lastSeq = 0;                          // like matches.last_seq in the database
+    std::vector&lt;Event&gt; events;
+    std::map&lt;std::string, int&gt; doneRequests;  // request key -&gt; seq it created
+
+    // In a real server one writer per match (or a lock) keeps seq numbers unique.
+    int postBall(const std::string&amp; over, int runs, bool wicket, const std::string&amp; text) {
+        lastSeq++;
+        events.push_back(Event{lastSeq, "BALL", over, runs, wicket, text, 0, 1});
+        return lastSeq;
+    }
+
+    // Fix a typo: the fix is a NEW event (next seq), so it travels on every channel
+    // (push, replay, gap check). The old row also gets the new text and version + 1
+    // for page reads. The score does not change.
+    int editText(int refSeq, const std::string&amp; text) {
+        Event&amp; old = events[refSeq - 1];
+        old.text = text;
+        old.version++;
+        lastSeq++;
+        events.push_back(Event{lastSeq, "TEXT_EDIT", "", 0, false, text, refSeq, 1});
+        return lastSeq;
+    }
+
+    // Cancel a ball. Safe to retry: the same request key returns the first answer.
+    int voidBall(int seq, const std::string&amp; requestKey) {
+        auto it = doneRequests.find(requestKey);
+        if (it != doneRequests.end()) return it-&gt;second;
+        lastSeq++;
+        events.push_back(Event{lastSeq, "VOID", "", 0, false,
+                               "Correction: ball #" + std::to_string(seq) + " cancelled", seq, 1});
+        doneRequests[requestKey] = lastSeq;
+        return lastSeq;
+    }
+
+    // Rebuild the score from all events (a "replay").
+    std::string score() const {
+        std::set&lt;int&gt; voided;
+        for (const Event&amp; e : events) if (e.type == "VOID") voided.insert(e.refSeq);
+        int runs = 0, wickets = 0, legalBalls = 0;
+        for (const Event&amp; e : events) {
+            if (e.type != "BALL" || voided.count(e.seq)) continue;
+            runs += e.runs;
+            if (e.wicket) wickets++;
+            legalBalls++;
+        }
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "%d/%d (%d.%d ov)", runs, wickets, legalBalls / 6, legalBalls % 6);
+        return buf;
+    }
+};
+
+int main() {
+    ScoreFeed m;
+    m.postBall("0.1", 1, false, "Pushed to cover, one run.");
+    m.postBall("0.2", 4, false, "FOUR, driven through the covers!");
+    m.postBall("0.3", 0, true, "OUT! Bowled him.");
+    m.postBall("0.4", 6, false, "SIX over long-on!");
+    std::printf("after 4 balls:      %s, last seq %d\n", m.score().c_str(), m.lastSeq);
+
+    // The scorer sees ball 0.2 was really 2 runs: cancel #2, then post the right ball.
+    int v1 = m.voidBall(2, "fix-0.2");
+    int v2 = m.voidBall(2, "fix-0.2");      // network retry: no second VOID
+    m.postBall("0.2", 2, false, "Correction: two runs, not four.");
+    std::printf("void #2 -&gt; seq %d, retry -&gt; seq %d\n", v1, v2);
+    std::printf("after correction:   %s, last seq %d\n", m.score().c_str(), m.lastSeq);
+
+    int t = m.editText(3, "OUT! Clean bowled, middle stump.");
+    const Event&amp; e3 = m.events[2];
+    std::printf("edit #3 -&gt; TEXT_EDIT seq %d; row #3 version %d: %s\n", t, e3.version, e3.text.c_str());
+    std::printf("score unchanged:    %s, last seq %d\n", m.score().c_str(), m.lastSeq);
+    return 0;
+}</code></pre>
+  </div>
+</div>
+<pre class="terminal"><code>after 4 balls:      11/1 (0.4 ov), last seq 4
+void #2 -&gt; seq 5, retry -&gt; seq 5
+after correction:   9/1 (0.4 ov), last seq 6
+edit #3 -&gt; TEXT_EDIT seq 7; row #3 version 2: OUT! Clean bowled, middle stump.
+score unchanged:    9/1 (0.4 ov), last seq 7</code></pre>
+        <ul>
+          <li><code>postBall</code> takes the next seq under a lock (<code>synchronized</code> in Java, <code>sync.Mutex</code> in Go). A <b>lock</b> lets only one thread at a time change the match. In the database, the row lock of <code>UPDATE ... RETURNING</code> does the same job.</li>
+          <li><code>voidBall</code> first looks up the request key. The retry returns seq 5 again, so there is only one VOID.</li>
+          <li><code>score()</code> replays every event and skips cancelled balls: 11/1 becomes 9/1 after the fix, and the over count stays 0.4 because the cancelled ball is replaced.</li>
+          <li><code>editText</code> appends a <code>TEXT_EDIT</code> event as seq 7, so push servers, replays and the gap check all see the fix like any other event. Row 3 also gets the new text and version 2, so a page fetched later shows the fixed line. The score does not change.</li>
+        </ul>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>A school attendance register is written in pen. If a teacher marks a child absent by mistake, she does not use correction fluid; she writes a dated note next to it. At the end of the term, anyone can see what happened and when. That honesty is exactly what we want when an umpire's review changes a ball 30 seconds later.</p>
+        </div>
+      

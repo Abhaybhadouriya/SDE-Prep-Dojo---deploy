@@ -1,0 +1,400 @@
+
+        <h2>Inside an SSTable</h2>
+        <p><b>A tiny example first.</b> A printed phone book is sorted by name. At the top of each page it prints the first name on that page. To find "Mehta", you do not read every name: you flip using the page headers, open one page, and scan it. An SSTable works the same way. The page headers are its <b>sparse index</b>.</p>
+        <p>An SSTable is one immutable (never changed) file. A typical layout, as in LevelDB and RocksDB:</p>
+        <ul>
+          <li><b>Data blocks</b> of a few KB each (RocksDB's default block size is 4 KB). Each block holds sorted key-value pairs, usually compressed.</li>
+          <li><b>Index block</b> (the sparse index): one entry per data block, "first key (or last key) of the block, and its byte offset". It is small enough to keep in memory.</li>
+          <li><b>Filter block</b>: a Bloom filter over all keys in the file, so a reader can skip the file for a key it does not hold.</li>
+          <li><b>Footer</b>: a fixed-size end piece that says where the index and filter blocks start. A reader opens the file from the end.</li>
+        </ul>
+        <figure class="diagram">
+          <svg viewBox="0 0 820 250" role="img" aria-label="SSTable anatomy: data blocks, an index block, a Bloom filter block and a footer that points to both">
+            <text class="label title" x="410" y="22">One SSTable file (read from the end)</text>
+            <rect class="box svc" x="20" y="44" width="130" height="64"/>
+            <text class="label small" x="85" y="68">data block 0</text>
+            <text class="label small" x="85" y="88">apple .. cherry</text>
+            <rect class="box svc" x="156" y="44" width="130" height="64"/>
+            <text class="label small" x="221" y="68">data block 1</text>
+            <text class="label small" x="221" y="88">date .. grape</text>
+            <rect class="box svc" x="292" y="44" width="130" height="64"/>
+            <text class="label small" x="357" y="68">data block 2</text>
+            <text class="label small" x="357" y="88">kiwi .. mango</text>
+            <rect class="box ghost" x="428" y="44" width="60" height="64"/>
+            <text class="label small" x="458" y="80">...</text>
+            <rect class="box cache" x="494" y="44" width="110" height="64"/>
+            <text class="label small" x="549" y="68">index block</text>
+            <text class="label small" x="549" y="88">sparse index</text>
+            <rect class="box hot" x="610" y="44" width="110" height="64"/>
+            <text class="label small" x="665" y="68">filter block</text>
+            <text class="label small" x="665" y="88">Bloom filter</text>
+            <rect class="box plain" x="726" y="44" width="74" height="64"/>
+            <text class="label small" x="763" y="80">footer</text>
+            <path class="arrow" d="M763 108 C 763 150, 560 150, 552 112"/>
+            <path class="arrow" d="M780 108 C 780 140, 680 140, 668 112"/>
+            <text class="label small" x="630" y="166">footer says where the index and filter start</text>
+            <rect class="box plain" x="20" y="182" width="540" height="56"/>
+            <text class="label small left" x="34" y="202">sparse index: "apple" -&gt; byte 0, "date" -&gt; byte 34, "kiwi" -&gt; byte 60</text>
+            <text class="label small left" x="34" y="224">GET "fig": binary search -&gt; "date" &lt;= fig &lt; "kiwi" -&gt; read block 1 only</text>
+            <path class="arrow dashed" d="M300 182 L230 112"/>
+          </svg>
+          <figcaption>Data blocks hold the sorted keys; the footer points to the sparse index and Bloom filter, which let a reader open one block instead of the whole file.</figcaption>
+        </figure>
+        <h3>Worked example: why a sparse index and not a full index?</h3>
+        <p>Take one SSTable of 256 MB with 100-byte records and 4 KB blocks.</p>
+        <ul>
+          <li>Records in the file: 256 MB / 100 bytes = 268,435,456 / 100 = about <b>2.7 million keys</b>.</li>
+          <li>A <b>dense index</b> (one entry per key, about 32 bytes: a 24-byte key + an 8-byte offset): 2.7 million x 32 bytes = about <b>86 MB</b>. Too big to keep in RAM for hundreds of files.</li>
+          <li>Blocks in the file: 256 MB / 4 KB = 268,435,456 / 4,096 = <b>65,536 blocks</b>.</li>
+          <li>A <b>sparse index</b> (one entry per block): 65,536 x 32 bytes = about <b>2 MB</b>. That fits in RAM easily.</li>
+          <li>The cost: after the index finds the block, the reader scans up to 4 KB (about 40 records) in memory. That takes microseconds, while the disk read itself takes about 0.1 ms on an SSD.</li>
+        </ul>
+        <p>The trick only works because the file is sorted: if "date" starts block 1 and "kiwi" starts block 2, then "fig" can only be in block 1.</p>
+        <h3>Code: a memtable that flushes to an SSTable with a sparse index</h3>
+        <p>A small, runnable version. The memtable is sorted; <code>flush</code> writes <code>key TAB +value</code> lines (<code>-</code> means tombstone) and records every third key with its byte offset; <code>sstGet</code> uses that index to jump to one block. Real engines add blocks, compression, checksums and a Bloom filter.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.ConcurrentSkipListMap;
+
+public class Memtable {
+    // A skip list: always sorted by key, safe for many writer threads.
+    // Optional.empty() means "deleted" (a tombstone).
+    private final ConcurrentSkipListMap&lt;String, Optional&lt;String&gt;&gt; map =
+            new ConcurrentSkipListMap&lt;&gt;();
+    private long size = 0;
+    private final long limit;
+
+    public Memtable(long limit) { this.limit = limit; }
+
+    // Returns true when the memtable is full and should be flushed.
+    public boolean put(String key, String value) {
+        map.put(key, Optional.of(value));
+        size += key.length() + value.length();
+        return size &gt;= limit;
+    }
+
+    public boolean delete(String key) {          // a delete is just a write
+        map.put(key, Optional.empty());
+        size += key.length();
+        return size &gt;= limit;
+    }
+
+    // Writes one sorted file (an SSTable). Every `every`-th key goes into
+    // the sparse index as (first key of the block, byte offset).
+    public List&lt;Map.Entry&lt;String, Long&gt;&gt; flush(String path, int every) throws IOException {
+        List&lt;Map.Entry&lt;String, Long&gt;&gt; index = new ArrayList&lt;&gt;();
+        try (FileOutputStream out = new FileOutputStream(path)) {
+            long offset = 0;
+            int i = 0;
+            // the skip list is already sorted, so one straight pass writes a sorted file
+            for (Map.Entry&lt;String, Optional&lt;String&gt;&gt; e : map.entrySet()) {
+                if (i % every == 0) {
+                    index.add(new AbstractMap.SimpleEntry&lt;&gt;(e.getKey(), offset));
+                }
+                i++;
+                String v = e.getValue().isPresent() ? "+" + e.getValue().get() : "-";
+                byte[] line = (e.getKey() + "\t" + v + "\n").getBytes(StandardCharsets.US_ASCII);
+                out.write(line);
+                offset += line.length;
+            }
+            out.getFD().sync();                    // fsync: now the WAL segment can go
+        }
+        return index;
+    }
+
+    // Reads one key from the SSTable using the sparse index.
+    static String sstGet(String path, List&lt;Map.Entry&lt;String, Long&gt;&gt; index, String key)
+            throws IOException {
+        int lo = 0, hi = index.size() - 1, block = -1;
+        // binary search: the last block whose first key &lt;= key
+        while (lo &lt;= hi) {
+            int mid = (lo + hi) / 2;
+            if (index.get(mid).getKey().compareTo(key) &lt;= 0) { block = mid; lo = mid + 1; }
+            else hi = mid - 1;
+        }
+        if (block &lt; 0) return "not found (before the first key, no disk read)";
+        try (RandomAccessFile f = new RandomAccessFile(path, "r")) {
+            f.seek(index.get(block).getValue());   // jump straight to that block
+            String line;
+            while ((line = f.readLine()) != null) {
+                String[] kv = line.split("\t");
+                int c = kv[0].compareTo(key);
+                if (c == 0) {
+                    return kv[1].equals("-") ? "deleted (tombstone)" : "found " + kv[1].substring(1);
+                }
+                if (c &gt; 0) break;                  // passed where it would be
+            }
+        }
+        return "not found";
+    }
+
+    public static void main(String[] args) throws IOException {
+        Memtable m = new Memtable(64);
+        String[][] rows = {{"mango", "90"}, {"apple", "120"}, {"kiwi", "60"}, {"date", "300"},
+                           {"fig", "150"}, {"banana", "40"}, {"cherry", "200"}, {"grape", "80"}};
+        for (String[] r : rows) m.put(r[0], r[1]);
+        m.put("apple", "110");                     // overwrite in memory: free
+        boolean full = m.delete("date");          // tombstone
+        System.out.println("memtable full: " + full + ", flushing");
+        List&lt;Map.Entry&lt;String, Long&gt;&gt; idx = m.flush("sst-1.txt", 3);
+        System.out.println("sparse index: " + idx);
+        for (String k : new String[]{"apple", "fig", "date", "lemon", "aaa"})
+            System.out.println("GET " + k + " -&gt; " + sstGet("sst-1.txt", idx, k));
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+)
+
+// Entry is one value in the memtable. Dead = true means a tombstone.
+type Entry struct {
+	Val  string
+	Dead bool
+}
+
+// IndexEntry is one sparse-index row: first key of a block and its byte offset.
+type IndexEntry struct {
+	Key    string
+	Offset int64
+}
+
+// Memtable: Go has no skip list in the standard library, so we use a map
+// and sort the keys once at flush time. Real engines keep a skip list.
+type Memtable struct {
+	data        map[string]Entry
+	size, limit int
+}
+
+func NewMemtable(limit int) *Memtable {
+	return &amp;Memtable{data: map[string]Entry{}, limit: limit}
+}
+
+// Put returns true when the memtable is full and should be flushed.
+func (m *Memtable) Put(key, val string) bool {
+	m.data[key] = Entry{Val: val}
+	m.size += len(key) + len(val)
+	return m.size &gt;= m.limit
+}
+
+// Delete is just a write of a tombstone.
+func (m *Memtable) Delete(key string) bool {
+	m.data[key] = Entry{Dead: true}
+	m.size += len(key)
+	return m.size &gt;= m.limit
+}
+
+// Flush writes one sorted file (an SSTable) and returns its sparse index.
+func (m *Memtable) Flush(path string, every int) ([]IndexEntry, error) {
+	keys := make([]string, 0, len(m.data))
+	for k := range m.data {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	f, err := os.Create(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	w := bufio.NewWriter(f)
+	var index []IndexEntry
+	var offset int64
+	for i, k := range keys {
+		if i%every == 0 {
+			index = append(index, IndexEntry{k, offset})
+		}
+		v := "-"
+		if e := m.data[k]; !e.Dead {
+			v = "+" + e.Val
+		}
+		n, _ := w.WriteString(k + "\t" + v + "\n")
+		offset += int64(n)
+	}
+	if err := w.Flush(); err != nil {
+		return nil, err
+	}
+	return index, f.Sync() // fsync: now the WAL segment can go
+}
+
+// SstGet reads one key from the SSTable using the sparse index.
+func SstGet(path string, index []IndexEntry, key string) (string, error) {
+	block := -1
+	lo, hi := 0, len(index)-1
+	for lo &lt;= hi { // last block whose first key &lt;= key
+		mid := (lo + hi) / 2
+		if index[mid].Key &lt;= key {
+			block, lo = mid, mid+1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if block &lt; 0 {
+		return "not found (before the first key, no disk read)", nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	if _, err := f.Seek(index[block].Offset, 0); err != nil { // jump to that block
+		return "", err
+	}
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		kv := strings.SplitN(sc.Text(), "\t", 2)
+		if kv[0] == key {
+			if kv[1] == "-" {
+				return "deleted (tombstone)", nil
+			}
+			return "found " + kv[1][1:], nil
+		}
+		if kv[0] &gt; key {
+			break // passed where it would be
+		}
+	}
+	return "not found", nil
+}
+
+func main() {
+	m := NewMemtable(64)
+	rows := [][2]string{{"mango", "90"}, {"apple", "120"}, {"kiwi", "60"}, {"date", "300"},
+		{"fig", "150"}, {"banana", "40"}, {"cherry", "200"}, {"grape", "80"}}
+	for _, r := range rows {
+		m.Put(r[0], r[1])
+	}
+	m.Put("apple", "110")     // overwrite in memory: free
+	full := m.Delete("date") // tombstone
+	fmt.Printf("memtable full: %v, flushing\n", full)
+	idx, err := m.Flush("sst-1.txt", 3)
+	if err != nil {
+		panic(err)
+	}
+	parts := []string{}
+	for _, e := range idx {
+		parts = append(parts, fmt.Sprintf("%s=%d", e.Key, e.Offset))
+	}
+	fmt.Println("sparse index: [" + strings.Join(parts, ", ") + "]")
+	for _, k := range []string{"apple", "fig", "date", "lemon", "aaa"} {
+		res, _ := SstGet("sst-1.txt", idx, k)
+		fmt.Println("GET " + k + " -&gt; " + res)
+	}
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;fstream&gt;
+#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;string&gt;
+#include &lt;utility&gt;
+#include &lt;vector&gt;
+
+// One value in the memtable. dead = true means a tombstone.
+struct Entry {
+    std::string val;
+    bool dead;
+};
+typedef std::pair&lt;std::string, long&gt; IndexEntry;   // (first key of block, byte offset)
+
+class Memtable {
+    std::map&lt;std::string, Entry&gt; data_;   // a sorted tree; real engines use a skip list
+    size_t size_ = 0, limit_;
+public:
+    explicit Memtable(size_t limit) : limit_(limit) {}
+
+    // Returns true when the memtable is full and should be flushed.
+    bool put(const std::string&amp; key, const std::string&amp; val) {
+        data_[key] = Entry{val, false};
+        size_ += key.size() + val.size();
+        return size_ &gt;= limit_;
+    }
+    bool del(const std::string&amp; key) {    // a delete is just a write
+        data_[key] = Entry{"", true};
+        size_ += key.size();
+        return size_ &gt;= limit_;
+    }
+
+    // Writes one sorted file (an SSTable) and returns its sparse index.
+    std::vector&lt;IndexEntry&gt; flush(const std::string&amp; path, int every) const {
+        std::vector&lt;IndexEntry&gt; index;
+        std::ofstream out(path.c_str(), std::ios::binary);
+        long offset = 0;
+        int i = 0;
+        for (const auto&amp; kv : data_) {     // std::map is already sorted
+            if (i++ % every == 0) index.push_back(IndexEntry(kv.first, offset));
+            std::string line = kv.first + "\t" + (kv.second.dead ? "-" : "+" + kv.second.val) + "\n";
+            out &lt;&lt; line;
+            offset += (long)line.size();
+        }
+        out.flush();   // a real engine calls fsync() here, then deletes the WAL segment
+        return index;
+    }
+};
+
+// Reads one key from the SSTable using the sparse index.
+std::string sstGet(const std::string&amp; path, const std::vector&lt;IndexEntry&gt;&amp; index,
+                   const std::string&amp; key) {
+    int lo = 0, hi = (int)index.size() - 1, block = -1;
+    while (lo &lt;= hi) {                    // last block whose first key &lt;= key
+        int mid = (lo + hi) / 2;
+        if (index[mid].first &lt;= key) { block = mid; lo = mid + 1; }
+        else hi = mid - 1;
+    }
+    if (block &lt; 0) return "not found (before the first key, no disk read)";
+    std::ifstream in(path.c_str(), std::ios::binary);
+    in.seekg(index[block].second);        // jump straight to that block
+    std::string line;
+    while (std::getline(in, line)) {
+        size_t tab = line.find('\t');
+        std::string k = line.substr(0, tab), v = line.substr(tab + 1);
+        if (k == key) return v == "-" ? "deleted (tombstone)" : "found " + v.substr(1);
+        if (k &gt; key) break;               // passed where it would be
+    }
+    return "not found";
+}
+
+int main() {
+    Memtable m(64);
+    const char* rows[][2] = {{"mango", "90"}, {"apple", "120"}, {"kiwi", "60"}, {"date", "300"},
+                             {"fig", "150"}, {"banana", "40"}, {"cherry", "200"}, {"grape", "80"}};
+    for (auto&amp; r : rows) m.put(r[0], r[1]);
+    m.put("apple", "110");                // overwrite in memory: free
+    bool full = m.del("date");            // tombstone
+    std::cout &lt;&lt; "memtable full: " &lt;&lt; (full ? "true" : "false") &lt;&lt; ", flushing\n";
+    std::vector&lt;IndexEntry&gt; idx = m.flush("sst-1.txt", 3);
+    std::cout &lt;&lt; "sparse index: [";
+    for (size_t i = 0; i &lt; idx.size(); i++)
+        std::cout &lt;&lt; (i ? ", " : "") &lt;&lt; idx[i].first &lt;&lt; "=" &lt;&lt; idx[i].second;
+    std::cout &lt;&lt; "]\n";
+    const char* keys[] = {"apple", "fig", "date", "lemon", "aaa"};
+    for (auto k : keys) {
+        std::cout &lt;&lt; "GET " &lt;&lt; k &lt;&lt; " -&gt; " &lt;&lt; sstGet("sst-1.txt", idx, k) &lt;&lt; "\n";
+    }
+}</code></pre>
+  </div>
+</div>
+        <p>Output (the same in all three languages; Java 21, Go, g++ -std=c++14):</p>
+<pre><code class="language-text">memtable full: true, flushing
+sparse index: [apple=0, date=34, kiwi=60]
+GET apple -&gt; found 110
+GET fig -&gt; found 150
+GET date -&gt; deleted (tombstone)
+GET lemon -&gt; not found
+GET aaa -&gt; not found (before the first key, no disk read)</code></pre>
+        <ul>
+          <li><b>Overwrite is free:</b> <code>put("apple", "110")</code> replaces the value in memory. Only the newest value reaches disk.</li>
+          <li><b>Delete is a write:</b> <code>delete("date")</code> stores a tombstone (<code>Optional.empty()</code> in Java, <code>Dead: true</code> in Go and C++), which is flushed as <code>date&#9;-</code>.</li>
+          <li><b>Flush is one sorted pass:</b> the skip list (Java) or <code>std::map</code> (C++) is already sorted; Go sorts the map keys once.</li>
+          <li><b>Sparse index:</b> every 3rd key with its byte offset: <code>apple=0, date=34, kiwi=60</code>. The GET binary-searches it, seeks to one offset and scans a few lines.</li>
+          <li><b>"aaa"</b> sorts before the first key, so the answer comes from the index alone, with no file read.</li>
+        </ul>
+      

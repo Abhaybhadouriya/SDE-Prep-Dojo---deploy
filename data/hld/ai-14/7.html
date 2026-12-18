@@ -1,0 +1,411 @@
+
+        <h2>Code: a thread-safe bucket that charges tokens</h2>
+        <p><b>Why tokens and not requests?</b> Providers limit both requests per minute (RPM) and tokens per minute (TPM). One request with a 100,000-token document and one "hi" are both one request, but the first uses 100,000 times more of your TPM. So a client that wants to avoid 429s must count <b>tokens</b>, and it must count them <b>before</b> the call, when the output length is still unknown. The usual answer: charge an estimate (input characters / 4 + <code>max_tokens</code>), then refund what the answer did not use.</p>
+        <p><b>Why thread-safe?</b> A server handles many requests at the same time on different <b>threads</b> (independent paths of execution inside one program). If two threads read "1,000 tokens left" at the same moment and both spend 800, we overshoot. A <b>lock</b> (also called a mutex: only one thread may hold it at a time) makes "check and spend" one step that cannot be interleaved. This is the classic <b>race condition</b> (a bug where the result depends on which thread runs first).</p>
+        <p>The program below: a 60,000 TPM bucket (1,000 tokens a second) charges one request, refunds the unused part, then four threads race for a 12,000 TPM bucket. Time comes from a fake clock so the output is the same on every run. Counting in "parts" (1 token = 60,000 parts, one per millisecond of a minute) makes the refill exact with whole numbers, so all three languages print the same digits.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
+
+// A thread-safe token bucket that charges LLM tokens, not requests.
+// It protects a TPM limit (tokens per minute) shared by many threads.
+// To avoid rounding errors we count in "parts": 1 token = 60,000 parts.
+// Then refill is exact: every millisecond adds tokensPerMinute parts.
+public class TokenBucket {
+    private static final long PARTS = 60_000; // milliseconds in a minute
+    private final long tpm;           // the limit: tokens per minute
+    private final long maxParts;      // a full bucket = one minute of tokens
+    private final LongSupplier clock; // "now" in milliseconds (a fake clock in tests)
+    private long parts;               // what is in the bucket right now
+    private long last;                // time of the last refill
+
+    public TokenBucket(long tokensPerMinute, LongSupplier clock) {
+        this.tpm = tokensPerMinute;
+        this.maxParts = tokensPerMinute * PARTS;
+        this.clock = clock;
+        this.parts = maxParts;        // start full
+        this.last = clock.getAsLong();
+    }
+
+    // Rough count before calling the model: about 4 characters per token,
+    // plus the most the answer may use (max_tokens).
+    public static long estimate(String prompt, long maxOutput) {
+        return (prompt.length() + 3) / 4 + maxOutput;
+    }
+
+    // Only called while holding the lock.
+    private void refill() {
+        long now = clock.getAsLong();
+        parts = Math.min(maxParts, parts + (now - last) * tpm);
+        last = now;
+    }
+
+    // Take n tokens if they are there. "synchronized" lets one thread in at a time,
+    // so two threads can never both spend the same tokens.
+    public synchronized boolean tryAcquire(long n) {
+        refill();
+        if (parts &gt;= n * PARTS) {
+            parts -= n * PARTS;
+            return true;
+        }
+        return false;
+    }
+
+    // How many milliseconds until n tokens fit: the Retry-After value.
+    public synchronized long waitMillis(long n) {
+        refill();
+        long missing = n * PARTS - parts;
+        if (missing &lt;= 0) return 0;
+        return (missing + tpm - 1) / tpm; // round up
+    }
+
+    // Give back what the answer did not use (max_tokens - real output tokens).
+    public synchronized void refund(long n) {
+        refill();
+        parts = Math.min(maxParts, parts + n * PARTS);
+    }
+
+    public synchronized long available() {
+        refill();
+        return parts / PARTS;
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        AtomicLong now = new AtomicLong(0); // fake clock: time moves only when we say so
+        TokenBucket b = new TokenBucket(60_000, now::get); // 60,000 TPM = 1,000 tokens a second
+
+        // 1. A 6,000-character prompt with max_tokens 500.
+        long need = estimate("x".repeat(6_000), 500);
+        System.out.println("estimate = " + need);
+        System.out.println("call ok = " + b.tryAcquire(need));
+        System.out.println("left = " + b.available());
+
+        // 2. The answer used only 120 output tokens: refund 500 - 120 = 380.
+        b.refund(500 - 120);
+        System.out.println("after refund = " + b.available());
+
+        // 3. Four threads race for a 12,000 TPM bucket (200 tokens a second).
+        //    The clock is frozen, so nothing refills during the race.
+        TokenBucket shared = new TokenBucket(12_000, now::get);
+        AtomicLong granted = new AtomicLong();
+        List&lt;Thread&gt; workers = new ArrayList&lt;&gt;();
+        for (int w = 0; w &lt; 4; w++) {
+            Thread t = new Thread(() -&gt; {
+                for (int i = 0; i &lt; 10; i++) {
+                    if (shared.tryAcquire(350)) granted.incrementAndGet();
+                }
+            });
+            workers.add(t);
+            t.start();
+        }
+        for (Thread t : workers) t.join();
+        System.out.println("granted = " + granted.get() + " of 40, left = " + shared.available());
+
+        // 4. The next 350-token call does not fit. Retry-After?
+        System.out.println("wait ms = " + shared.waitMillis(350));
+        now.addAndGet(1_000); // one second passes: +200 tokens
+        System.out.println("after 1 s left = " + shared.available()
+                + ", call ok = " + shared.tryAcquire(350));
+        now.addAndGet(250); // 250 ms more: the full Retry-After has passed
+        System.out.println("after 1.25 s call ok = " + shared.tryAcquire(350));
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+// TokenBucket is a thread-safe bucket that charges LLM tokens, not requests.
+// It protects a TPM limit (tokens per minute) shared by many goroutines.
+// To avoid rounding errors we count in "parts": 1 token = 60,000 parts.
+// Then refill is exact: every millisecond adds tpm parts.
+const parts = 60_000 // milliseconds in a minute
+
+type TokenBucket struct {
+	mu       sync.Mutex   // one goroutine at a time inside the bucket
+	tpm      int64        // the limit: tokens per minute
+	maxParts int64        // a full bucket = one minute of tokens
+	clock    func() int64 // "now" in milliseconds (a fake clock in tests)
+	have     int64        // what is in the bucket right now, in parts
+	last     int64        // time of the last refill
+}
+
+func NewTokenBucket(tokensPerMinute int64, clock func() int64) *TokenBucket {
+	return &amp;TokenBucket{tpm: tokensPerMinute, maxParts: tokensPerMinute * parts,
+		clock: clock, have: tokensPerMinute * parts, last: clock()} // start full
+}
+
+// Estimate is a rough count before calling the model: about 4 characters
+// per token, plus the most the answer may use (max_tokens).
+func Estimate(prompt string, maxOutput int64) int64 {
+	return int64(len(prompt)+3)/4 + maxOutput
+}
+
+// refill must be called while holding mu.
+func (b *TokenBucket) refill() {
+	now := b.clock()
+	b.have = min(b.maxParts, b.have+(now-b.last)*b.tpm)
+	b.last = now
+}
+
+// TryAcquire takes n tokens if they are there.
+func (b *TokenBucket) TryAcquire(n int64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.refill()
+	if b.have &gt;= n*parts {
+		b.have -= n * parts
+		return true
+	}
+	return false
+}
+
+// WaitMillis says how long until n tokens fit: the Retry-After value.
+func (b *TokenBucket) WaitMillis(n int64) int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.refill()
+	missing := n*parts - b.have
+	if missing &lt;= 0 {
+		return 0
+	}
+	return (missing + b.tpm - 1) / b.tpm // round up
+}
+
+// Refund gives back what the answer did not use (max_tokens - real output tokens).
+func (b *TokenBucket) Refund(n int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.refill()
+	b.have = min(b.maxParts, b.have+n*parts)
+}
+
+func (b *TokenBucket) Available() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.refill()
+	return b.have / parts
+}
+
+func main() {
+	var now atomic.Int64 // fake clock: time moves only when we say so
+	clock := func() int64 { return now.Load() }
+	b := NewTokenBucket(60_000, clock) // 60,000 TPM = 1,000 tokens a second
+
+	// 1. A 6,000-character prompt with max_tokens 500.
+	need := Estimate(strings.Repeat("x", 6_000), 500)
+	fmt.Println("estimate =", need)
+	fmt.Println("call ok =", b.TryAcquire(need))
+	fmt.Println("left =", b.Available())
+
+	// 2. The answer used only 120 output tokens: refund 500 - 120 = 380.
+	b.Refund(500 - 120)
+	fmt.Println("after refund =", b.Available())
+
+	// 3. Four goroutines race for a 12,000 TPM bucket (200 tokens a second).
+	//    The clock is frozen, so nothing refills during the race.
+	shared := NewTokenBucket(12_000, clock)
+	var granted atomic.Int64
+	var wg sync.WaitGroup
+	for w := 0; w &lt; 4; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i &lt; 10; i++ {
+				if shared.TryAcquire(350) {
+					granted.Add(1)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	fmt.Printf("granted = %d of 40, left = %d\n", granted.Load(), shared.Available())
+
+	// 4. The next 350-token call does not fit. Retry-After?
+	fmt.Println("wait ms =", shared.WaitMillis(350))
+	now.Add(1_000) // one second passes: +200 tokens
+	fmt.Printf("after 1 s left = %d, call ok = %v\n", shared.Available(), shared.TryAcquire(350))
+	now.Add(250) // 250 ms more: the full Retry-After has passed
+	fmt.Println("after 1.25 s call ok =", shared.TryAcquire(350))
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// A thread-safe token bucket that charges LLM tokens, not requests.
+// It protects a TPM limit (tokens per minute) shared by many threads.
+// Build: g++ -std=c++14 -Wall token_bucket.cpp   (add -pthread on Linux)
+// The lock and threads turn on by themselves (HAVE_STD_MUTEX below). Only an
+// old MinGW g++ with win32 threads (no std::thread) falls back: there the four
+// workers run one after another; the output is the same.
+#include &lt;algorithm&gt;
+#include &lt;functional&gt;
+#include &lt;iostream&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+// Turn the lock on unless this is a MinGW build without thread support.
+#if !defined(HAVE_STD_MUTEX) &amp;&amp; (!defined(__MINGW32__) || defined(_GLIBCXX_HAS_GTHREADS))
+#define HAVE_STD_MUTEX
+#endif
+#ifdef HAVE_STD_MUTEX
+#include &lt;atomic&gt;
+#include &lt;mutex&gt;
+#include &lt;thread&gt;
+#endif
+
+// To avoid rounding errors we count in "parts": 1 token = 60,000 parts.
+// Then refill is exact: every millisecond adds tpm parts.
+const long long PARTS = 60000; // milliseconds in a minute
+
+class TokenBucket {
+public:
+    TokenBucket(long long tokensPerMinute, std::function&lt;long long()&gt; clock)
+        : tpm_(tokensPerMinute), maxParts_(tokensPerMinute * PARTS), clock_(clock),
+          have_(tokensPerMinute * PARTS), last_(clock()) {} // start full
+
+    // Rough count before calling the model: about 4 characters per token,
+    // plus the most the answer may use (max_tokens).
+    static long long estimate(const std::string&amp; prompt, long long maxOutput) {
+        return (static_cast&lt;long long&gt;(prompt.size()) + 3) / 4 + maxOutput;
+    }
+
+    // Take n tokens if they are there.
+    bool tryAcquire(long long n) {
+#ifdef HAVE_STD_MUTEX
+        std::lock_guard&lt;std::mutex&gt; lock(mu_); // one thread at a time
+#endif
+        refill();
+        if (have_ &gt;= n * PARTS) {
+            have_ -= n * PARTS;
+            return true;
+        }
+        return false;
+    }
+
+    // How many milliseconds until n tokens fit: the Retry-After value.
+    long long waitMillis(long long n) {
+#ifdef HAVE_STD_MUTEX
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+#endif
+        refill();
+        long long missing = n * PARTS - have_;
+        if (missing &lt;= 0) return 0;
+        return (missing + tpm_ - 1) / tpm_; // round up
+    }
+
+    // Give back what the answer did not use (max_tokens - real output tokens).
+    void refund(long long n) {
+#ifdef HAVE_STD_MUTEX
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+#endif
+        refill();
+        have_ = std::min(maxParts_, have_ + n * PARTS);
+    }
+
+    long long available() {
+#ifdef HAVE_STD_MUTEX
+        std::lock_guard&lt;std::mutex&gt; lock(mu_);
+#endif
+        refill();
+        return have_ / PARTS;
+    }
+
+private:
+    // Only called while holding the lock.
+    void refill() {
+        long long now = clock_();
+        have_ = std::min(maxParts_, have_ + (now - last_) * tpm_);
+        last_ = now;
+    }
+
+    long long tpm_;                     // the limit: tokens per minute
+    long long maxParts_;                // a full bucket = one minute of tokens
+    std::function&lt;long long()&gt; clock_;  // "now" in milliseconds (a fake clock in tests)
+    long long have_;                    // what is in the bucket right now, in parts
+    long long last_;                    // time of the last refill
+#ifdef HAVE_STD_MUTEX
+    std::mutex mu_;
+#endif
+};
+
+int main() {
+#ifdef HAVE_STD_MUTEX
+    std::atomic&lt;long long&gt; now(0); // fake clock: time moves only when we say so
+    std::function&lt;long long()&gt; clock = [&amp;now]() { return now.load(); };
+#else
+    long long now = 0;
+    std::function&lt;long long()&gt; clock = [&amp;now]() { return now; };
+#endif
+    TokenBucket b(60000, clock); // 60,000 TPM = 1,000 tokens a second
+
+    // 1. A 6,000-character prompt with max_tokens 500.
+    long long need = TokenBucket::estimate(std::string(6000, 'x'), 500);
+    std::cout &lt;&lt; std::boolalpha;
+    std::cout &lt;&lt; "estimate = " &lt;&lt; need &lt;&lt; "\n";
+    std::cout &lt;&lt; "call ok = " &lt;&lt; b.tryAcquire(need) &lt;&lt; "\n";
+    std::cout &lt;&lt; "left = " &lt;&lt; b.available() &lt;&lt; "\n";
+
+    // 2. The answer used only 120 output tokens: refund 500 - 120 = 380.
+    b.refund(500 - 120);
+    std::cout &lt;&lt; "after refund = " &lt;&lt; b.available() &lt;&lt; "\n";
+
+    // 3. Four threads race for a 12,000 TPM bucket (200 tokens a second).
+    //    The clock is frozen, so nothing refills during the race.
+    TokenBucket shared(12000, clock);
+#ifdef HAVE_STD_MUTEX
+    std::atomic&lt;long long&gt; granted(0);
+    std::vector&lt;std::thread&gt; workers;
+    for (int w = 0; w &lt; 4; w++) {
+        workers.emplace_back([&amp;shared, &amp;granted]() {
+            for (int i = 0; i &lt; 10; i++)
+                if (shared.tryAcquire(350)) granted++;
+        });
+    }
+    for (auto&amp; t : workers) t.join();
+    long long grantedCount = granted.load();
+#else
+    long long grantedCount = 0;
+    for (int w = 0; w &lt; 4; w++)
+        for (int i = 0; i &lt; 10; i++)
+            if (shared.tryAcquire(350)) grantedCount++;
+#endif
+    std::cout &lt;&lt; "granted = " &lt;&lt; grantedCount &lt;&lt; " of 40, left = " &lt;&lt; shared.available() &lt;&lt; "\n";
+
+    // 4. The next 350-token call does not fit. Retry-After?
+    std::cout &lt;&lt; "wait ms = " &lt;&lt; shared.waitMillis(350) &lt;&lt; "\n";
+    now += 1000; // one second passes: +200 tokens
+    long long left = shared.available();
+    bool ok = shared.tryAcquire(350);
+    std::cout &lt;&lt; "after 1 s left = " &lt;&lt; left &lt;&lt; ", call ok = " &lt;&lt; ok &lt;&lt; "\n";
+    now += 250; // 250 ms more: the full Retry-After has passed
+    std::cout &lt;&lt; "after 1.25 s call ok = " &lt;&lt; shared.tryAcquire(350) &lt;&lt; "\n";
+    return 0;
+}</code></pre>
+  </div>
+</div>
+        <p>Output (the same in all three; Java 21, Go 1.27, and C++14 built both with old MinGW g++ 6.3 and with Linux g++ <code>-std=c++14 -pthread</code>, where the lock turns on by itself):</p>
+<pre><code class="language-text">estimate = 2000
+call ok = true
+left = 58000
+after refund = 58380
+granted = 34 of 40, left = 100
+wait ms = 1250
+after 1 s left = 300, call ok = false
+after 1.25 s call ok = true</code></pre>
+        <ul>
+          <li><code>estimate</code>: 6,000 characters / 4 = 1,500 input tokens, plus <code>max_tokens</code> 500 = 2,000. We charge the worst case up front.</li>
+          <li><code>refund(500 - 120)</code>: the answer used only 120 output tokens, so 380 go back: 58,000 + 380 = 58,380.</li>
+          <li>The race: 40 calls x 350 tokens = 14,000 wanted from a 12,000 bucket. 12,000 / 350 = 34 calls fit (34 x 350 = 11,900) and 100 tokens stay. With the lock this is <b>always exactly 34</b>, whichever thread wins; without it, two threads could both see "350 left" and both spend it.</li>
+          <li><code>waitMillis</code>: 350 - 100 = 250 tokens missing at 200 tokens a second = 1.25 s = 1,250 ms. That is the <code>Retry-After</code> to send back.</li>
+          <li>After only 1 s there are 300 tokens, not enough, so the call still fails; after the full 1.25 s it fits. Clients that retry early just waste a round trip.</li>
+          <li>Go has no classes: the bucket is a struct with methods and a <code>sync.Mutex</code> field. Java uses <code>synchronized</code> methods. C++ uses <code>std::lock_guard</code>, which unlocks automatically when the function returns.</li>
+        </ul>
+        <div class="callout note"><p><b>One process vs many.</b> This bucket protects one server process. If 20 servers share one provider account, each needs a share of the limit (TPM / 20) or a shared bucket in Redis updated atomically. The shared version, with reserve-then-refund per team and priority lanes, is designed on <a href="{{BASE}}hld/ai-20">LLM Gateway / Internal AI Platform</a>; the general algorithm is on <a href="{{BASE}}hld/d02">Distributed Rate Limiter</a> and <a href="{{BASE}}hld/hld-17#rate-limits">AI/LLM Building Blocks: token-based rate limits</a>.</p></div>
+      

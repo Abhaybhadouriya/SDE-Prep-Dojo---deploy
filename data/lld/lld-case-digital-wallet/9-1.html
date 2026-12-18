@@ -1,0 +1,1015 @@
+<h3 id="code-part-2">Part 2: the service</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// ================= the service (the Facade) =================
+final class WalletService {
+    static final String BANK = "SYS_BANK";            // the outside world: money comes in from here and goes out to here
+    private final Map&lt;String, Wallet&gt; wallets = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Transaction&gt; byKey = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Transaction&gt; byId = new ConcurrentHashMap&lt;&gt;();
+    private final List&lt;LedgerEntry&gt; ledger = new ArrayList&lt;&gt;();   // guarded by its own lock (synchronized (ledger))
+    private final AtomicLong txnIds = new AtomicLong();
+    private long seq;                                              // guarded by the ledger lock
+    private final GatewayRouter router;
+
+    WalletService(GatewayRouter router) {
+        this.router = router;
+        wallets.put(BANK, new Wallet(BANK, "system", true));
+    }
+    Wallet createWallet(String userId) {
+        Wallet w = new Wallet("W_" + userId, userId, false);
+        if (wallets.putIfAbsent(w.id, w) != null) throw new WalletException("wallet exists for " + userId);
+        return w;
+    }
+    Wallet wallet(String id) {
+        Wallet w = wallets.get(id);
+        if (w == null) throw new WalletException("no wallet " + id);
+        return w;
+    }
+
+    // Idempotency: the first request with a key creates the transaction; repeats get the same object back.
+    private Transaction begin(String key, TxnType type, String from, String to, long amount, String reversalOf) {
+        if (amount &lt;= 0) throw new WalletException("amount must be positive");
+        Transaction prev = byKey.get(key);              // quick path for a plain retry
+        Transaction fresh = null;
+        if (prev == null) {
+            fresh = new Transaction("T" + txnIds.incrementAndGet(), key, type, from, to, amount, reversalOf);
+            prev = byKey.putIfAbsent(key, fresh);       // atomic: only one request can win the key
+        }
+        if (prev != null) {
+            if (!prev.samePayload(type, from, to, amount)) throw new IdempotencyConflict(key);
+            return prev;                                // repeat: no second charge, no second posting
+        }
+        byId.put(fresh.id, fresh);
+        return fresh;
+    }
+
+    Transaction deposit(String key, String walletId, long amount, PaymentMethod method, String source) {
+        wallet(walletId);                               // fail early if the wallet does not exist
+        Transaction t = begin(key, TxnType.DEPOSIT, BANK, walletId, amount, null);
+        synchronized (t) {                              // a duplicate request waits here, then sees the result
+            if (t.status != TxnStatus.PENDING) return t;
+            ChargeResult r;
+            try { r = router.pick(method, amount).charge(source, amount, key); }
+            catch (WalletException e) { r = ChargeResult.failed(e.getMessage()); }
+            if (r.unknown) { t.failureReason = "outcome unknown: " + r.reason + "; retry with the same key"; return t; }  // stays PENDING
+            if (!r.ok) { t.failureReason = r.reason; t.status = TxnStatus.FAILED; return t; }
+            t.failureReason = null;
+            t.gatewayRef = r.ref;
+            post(t, BANK, walletId, amount);            // money from outside: BANK -&gt; user
+            return t;
+        }
+    }
+    Transaction withdraw(String key, String walletId, long amount) {
+        wallet(walletId);
+        Transaction t = begin(key, TxnType.WITHDRAW, walletId, BANK, amount, null);
+        synchronized (t) {
+            if (t.status != TxnStatus.PENDING) return t;
+            post(t, walletId, BANK, amount);
+            return t;
+        }
+    }
+    Transaction transfer(String key, String fromId, String toId, long amount) {
+        if (fromId.equals(toId)) throw new WalletException("cannot transfer to self");
+        wallet(fromId); wallet(toId);
+        Transaction t = begin(key, TxnType.TRANSFER, fromId, toId, amount, null);
+        synchronized (t) {
+            if (t.status != TxnStatus.PENDING) return t;
+            post(t, fromId, toId, amount);
+            return t;
+        }
+    }
+    // Undo a successful transfer by posting the opposite lines. Asking twice gives the same reversal.
+    Transaction reverse(String txnId) {
+        Transaction orig = byId.get(txnId);
+        if (orig == null || orig.type != TxnType.TRANSFER) throw new WalletException("only transfers can be reversed");
+        Transaction t = begin("reverse:" + txnId, TxnType.REVERSAL, orig.to, orig.from, orig.amount, txnId);
+        synchronized (t) {
+            if (t.status != TxnStatus.PENDING) return t;
+            synchronized (orig) {
+                if (orig.status != TxnStatus.SUCCESS) { t.failureReason = "original is " + orig.status; t.status = TxnStatus.FAILED; return t; }
+                post(t, orig.to, orig.from, orig.amount);
+                if (t.status == TxnStatus.SUCCESS) orig.status = TxnStatus.REVERSED;
+            }
+            return t;
+        }
+    }
+
+    // The heart: take money from one wallet and give it to another as one step.
+    // Locks the two wallets in id order, so two opposite transfers can never deadlock.
+    private void post(Transaction t, String fromId, String toId, long amount) {
+        Wallet from = wallet(fromId), to = wallet(toId);
+        Wallet first = from.id.compareTo(to.id) &lt; 0 ? from : to;
+        Wallet second = (first == from) ? to : from;
+        synchronized (first) {
+            synchronized (second) {
+                if (!from.apply(Direction.DEBIT, amount)) {          // the only step that can fail
+                    t.failureReason = "insufficient funds"; t.status = TxnStatus.FAILED; return;
+                }
+                to.apply(Direction.CREDIT, amount);                  // cannot fail
+                synchronized (ledger) {
+                    ledger.add(new LedgerEntry(++seq, t.id, from.id, Direction.DEBIT, amount, from.balance()));
+                    ledger.add(new LedgerEntry(++seq, t.id, to.id, Direction.CREDIT, amount, to.balance()));
+                }
+                t.status = TxnStatus.SUCCESS;
+            }
+        }
+    }
+
+    List&lt;LedgerEntry&gt; statement(String walletId, Predicate&lt;LedgerEntry&gt; keep, Comparator&lt;LedgerEntry&gt; order) {
+        List&lt;LedgerEntry&gt; out = new ArrayList&lt;&gt;();
+        synchronized (ledger) {
+            for (LedgerEntry e : ledger) if (e.walletId.equals(walletId) &amp;&amp; keep.test(e)) out.add(e);
+        }
+        out.sort(order);
+        return out;
+    }
+    // Rebuild a balance from the ledger alone: add every credit, subtract every debit.
+    long ledgerBalance(String walletId) {
+        long s = 0;
+        synchronized (ledger) {
+            for (LedgerEntry e : ledger) if (e.walletId.equals(walletId)) s += (e.dir == Direction.CREDIT) ? e.amount : -e.amount;
+        }
+        return s;
+    }
+    long sumOfAllBalances() { long s = 0; for (Wallet w : wallets.values()) s += w.balance(); return s; }
+    int ledgerSize() { synchronized (ledger) { return ledger.size(); } }
+    Collection&lt;Wallet&gt; wallets() { return wallets.values(); }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// ================= the service (the Facade) =================
+
+const Bank = "SYS_BANK" // the outside world: money comes in from here and goes out to here
+
+type WalletService struct {
+	mu      sync.Mutex // guards wallets, byKey, byID, txnIDs
+	wallets map[string]*Wallet
+	byKey   map[string]*Transaction
+	byID    map[string]*Transaction
+	txnIDs  int
+
+	ledgerMu sync.Mutex // guards ledger and seq
+	ledger   []LedgerEntry
+	seq      int64
+
+	router *GatewayRouter
+}
+
+func NewWalletService(router *GatewayRouter) *WalletService {
+	s := &amp;WalletService{wallets: map[string]*Wallet{}, byKey: map[string]*Transaction{},
+		byID: map[string]*Transaction{}, router: router}
+	s.wallets[Bank] = &amp;Wallet{ID: Bank, Owner: "system", System: true}
+	return s
+}
+
+func (s *WalletService) CreateWallet(userID string) (*Wallet, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id := "W_" + userID
+	if _, ok := s.wallets[id]; ok {
+		return nil, fmt.Errorf("wallet exists for %s", userID)
+	}
+	w := &amp;Wallet{ID: id, Owner: userID}
+	s.wallets[id] = w
+	return w, nil
+}
+
+func (s *WalletService) Wallet(id string) (*Wallet, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w, ok := s.wallets[id]
+	if !ok {
+		return nil, fmt.Errorf("no wallet %s", id)
+	}
+	return w, nil
+}
+
+// begin: the first request with a key creates the transaction; repeats get the same object back.
+// Look-up and insert happen under one lock, so only one request can win the key.
+func (s *WalletService) begin(key string, ty TxnType, from, to string, amount int64, reversalOf string) (*Transaction, error) {
+	if amount &lt;= 0 {
+		return nil, errors.New("amount must be positive")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if prev, ok := s.byKey[key]; ok {
+		if !prev.samePayload(ty, from, to, amount) {
+			return nil, &amp;IdempotencyConflict{Key: key}
+		}
+		return prev, nil // repeat: no second charge, no second posting
+	}
+	s.txnIDs++
+	t := &amp;Transaction{ID: fmt.Sprintf("T%d", s.txnIDs), Key: key, Type: ty, From: from, To: to,
+		Amount: amount, ReversalOf: reversalOf}
+	s.byKey[key] = t
+	s.byID[t.ID] = t
+	return t, nil
+}
+
+func (s *WalletService) Deposit(key, walletID string, amount int64, m PaymentMethod, source string) (*Transaction, error) {
+	if _, err := s.Wallet(walletID); err != nil { // fail early if the wallet does not exist
+		return nil, err
+	}
+	t, err := s.begin(key, Deposit, Bank, walletID, amount, "")
+	if err != nil {
+		return nil, err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.Status != Pending {
+		return t, nil
+	}
+	var r ChargeResult
+	if g, err := s.router.Pick(m, amount); err != nil {
+		r = ChargeResult{Reason: err.Error()}
+	} else {
+		r = g.Charge(source, amount, key)
+	}
+	if r.Unknown { // stays PENDING
+		t.FailureReason = "outcome unknown: " + r.Reason + "; retry with the same key"
+		return t, nil
+	}
+	if !r.OK {
+		t.FailureReason, t.Status = r.Reason, Failed
+		return t, nil
+	}
+	t.FailureReason, t.GatewayRef = "", r.Ref
+	s.post(t, Bank, walletID, amount) // money from outside: BANK -&gt; user
+	return t, nil
+}
+
+func (s *WalletService) Withdraw(key, walletID string, amount int64) (*Transaction, error) {
+	if _, err := s.Wallet(walletID); err != nil {
+		return nil, err
+	}
+	t, err := s.begin(key, Withdraw, walletID, Bank, amount, "")
+	if err != nil {
+		return nil, err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.Status == Pending {
+		s.post(t, walletID, Bank, amount)
+	}
+	return t, nil
+}
+
+func (s *WalletService) Transfer(key, fromID, toID string, amount int64) (*Transaction, error) {
+	if fromID == toID {
+		return nil, errors.New("cannot transfer to self")
+	}
+	if _, err := s.Wallet(fromID); err != nil {
+		return nil, err
+	}
+	if _, err := s.Wallet(toID); err != nil {
+		return nil, err
+	}
+	t, err := s.begin(key, Transfer, fromID, toID, amount, "")
+	if err != nil {
+		return nil, err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.Status == Pending {
+		s.post(t, fromID, toID, amount)
+	}
+	return t, nil
+}
+
+// Reverse undoes a successful transfer by posting the opposite lines. Asking twice gives the same reversal.
+func (s *WalletService) Reverse(txnID string) (*Transaction, error) {
+	s.mu.Lock()
+	orig, ok := s.byID[txnID]
+	s.mu.Unlock()
+	if !ok || orig.Type != Transfer {
+		return nil, errors.New("only transfers can be reversed")
+	}
+	t, err := s.begin("reverse:"+txnID, Reversal, orig.To, orig.From, orig.Amount, txnID)
+	if err != nil {
+		return nil, err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.Status != Pending {
+		return t, nil
+	}
+	orig.mu.Lock()
+	defer orig.mu.Unlock()
+	if orig.Status != Success {
+		t.FailureReason, t.Status = "original is "+orig.Status.String(), Failed
+		return t, nil
+	}
+	s.post(t, orig.To, orig.From, orig.Amount)
+	if t.Status == Success {
+		orig.Status = Reversed
+	}
+	return t, nil
+}
+
+// post is the heart: take money from one wallet and give it to another as one step.
+// It locks the two wallets in id order, so two opposite transfers can never deadlock.
+// Callers checked that both wallets exist.
+func (s *WalletService) post(t *Transaction, fromID, toID string, amount int64) {
+	from, _ := s.Wallet(fromID)
+	to, _ := s.Wallet(toID)
+	first, second := from, to
+	if to.ID &lt; from.ID {
+		first, second = to, from
+	}
+	first.mu.Lock()
+	defer first.mu.Unlock()
+	second.mu.Lock()
+	defer second.mu.Unlock()
+	if !from.apply(Debit, amount) { // the only step that can fail
+		t.FailureReason, t.Status = "insufficient funds", Failed
+		return
+	}
+	to.apply(Credit, amount) // cannot fail
+	s.ledgerMu.Lock()
+	s.seq++
+	s.ledger = append(s.ledger, LedgerEntry{s.seq, t.ID, from.ID, Debit, amount, from.balance})
+	s.seq++
+	s.ledger = append(s.ledger, LedgerEntry{s.seq, t.ID, to.ID, Credit, amount, to.balance})
+	s.ledgerMu.Unlock()
+	t.Status = Success
+}
+
+func (s *WalletService) Statement(walletID string, keep func(LedgerEntry) bool, less func(a, b LedgerEntry) bool) []LedgerEntry {
+	var out []LedgerEntry
+	s.ledgerMu.Lock()
+	for _, e := range s.ledger {
+		if e.WalletID == walletID &amp;&amp; keep(e) {
+			out = append(out, e)
+		}
+	}
+	s.ledgerMu.Unlock()
+	sort.SliceStable(out, func(i, j int) bool { return less(out[i], out[j]) })
+	return out
+}
+
+// LedgerBalance rebuilds a balance from the ledger alone: add every credit, subtract every debit.
+func (s *WalletService) LedgerBalance(walletID string) int64 {
+	s.ledgerMu.Lock()
+	defer s.ledgerMu.Unlock()
+	var sum int64
+	for _, e := range s.ledger {
+		if e.WalletID == walletID {
+			if e.Dir == Credit {
+				sum += e.Amount
+			} else {
+				sum -= e.Amount
+			}
+		}
+	}
+	return sum
+}
+
+func (s *WalletService) Wallets() []*Wallet {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*Wallet, 0, len(s.wallets))
+	for _, w := range s.wallets {
+		out = append(out, w)
+	}
+	return out
+}
+
+func (s *WalletService) SumOfAllBalances() int64 {
+	var sum int64
+	for _, w := range s.Wallets() {
+		sum += w.Balance()
+	}
+	return sum
+}
+
+func (s *WalletService) LedgerSize() int {
+	s.ledgerMu.Lock()
+	defer s.ledgerMu.Unlock()
+	return len(s.ledger)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// ================= the service (the Facade) =================
+class WalletService {
+    Mutex mu_;                                            // guards wallets_, byKey_, byId_, txnIds_
+    std::map&lt;std::string, std::unique_ptr&lt;Wallet&gt;&gt; wallets_;
+    std::map&lt;std::string, TxnPtr&gt; byKey_, byId_;
+    long long txnIds_ = 0;
+    Mutex ledgerMu_;                                      // guards ledger_ and seq_
+    std::vector&lt;LedgerEntry&gt; ledger_;
+    long long seq_ = 0;
+    GatewayRouter&amp; router_;
+
+public:
+    static constexpr const char* BANK = "SYS_BANK";      // the outside world: money comes in from here, goes out to here
+    explicit WalletService(GatewayRouter&amp; router) : router_(router) {
+        wallets_[BANK] = std::unique_ptr&lt;Wallet&gt;(new Wallet(BANK, "system", true));
+    }
+    Wallet&amp; createWallet(const std::string&amp; userId) {
+        LockGuard g(mu_);
+        std::string id = "W_" + userId;
+        if (wallets_.count(id)) throw WalletError("wallet exists for " + userId);
+        wallets_[id] = std::unique_ptr&lt;Wallet&gt;(new Wallet(id, userId, false));
+        return *wallets_[id];
+    }
+    Wallet&amp; wallet(const std::string&amp; id) {
+        LockGuard g(mu_);
+        auto it = wallets_.find(id);
+        if (it == wallets_.end()) throw WalletError("no wallet " + id);
+        return *it-&gt;second;
+    }
+
+private:
+    // Idempotency: the first request with a key creates the transaction; repeats get the same object back.
+    // Look-up and insert happen under one lock, so only one request can win the key.
+    TxnPtr begin(const std::string&amp; key, TxnType type, const std::string&amp; from, const std::string&amp; to,
+                 long long amount, const std::string&amp; reversalOf) {
+        if (amount &lt;= 0) throw WalletError("amount must be positive");
+        LockGuard g(mu_);
+        auto it = byKey_.find(key);
+        if (it != byKey_.end()) {
+            if (!it-&gt;second-&gt;samePayload(type, from, to, amount)) throw IdempotencyConflict(key);
+            return it-&gt;second;                            // repeat: no second charge, no second posting
+        }
+        TxnPtr t = std::make_shared&lt;Transaction&gt;("T" + std::to_string(++txnIds_), key, type, from, to, amount, reversalOf);
+        byKey_[key] = t;
+        byId_[t-&gt;id] = t;
+        return t;
+    }
+
+    // The heart: take money from one wallet and give it to another as one step.
+    // Locks the two wallets in id order, so two opposite transfers can never deadlock.
+    void post(Transaction&amp; t, const std::string&amp; fromId, const std::string&amp; toId, long long amount) {
+        Wallet&amp; from = wallet(fromId);
+        Wallet&amp; to = wallet(toId);
+        Wallet&amp; first = from.id &lt; to.id ? from : to;
+        Wallet&amp; second = (&amp;first == &amp;from) ? to : from;
+        LockGuard g1(first.mu);
+        LockGuard g2(second.mu);
+        if (!from.apply(Direction::DEBIT, amount)) {      // the only step that can fail
+            t.failureReason = "insufficient funds"; t.status = TxnStatus::FAILED; return;
+        }
+        to.apply(Direction::CREDIT, amount);              // cannot fail
+        {
+            LockGuard g3(ledgerMu_);
+            ledger_.push_back(LedgerEntry{++seq_, t.id, from.id, Direction::DEBIT, amount, from.balance});
+            ledger_.push_back(LedgerEntry{++seq_, t.id, to.id, Direction::CREDIT, amount, to.balance});
+        }
+        t.status = TxnStatus::SUCCESS;
+    }
+
+public:
+    TxnPtr deposit(const std::string&amp; key, const std::string&amp; walletId, long long amount, PaymentMethod method,
+                   const std::string&amp; source) {
+        wallet(walletId);                                 // fail early if the wallet does not exist
+        TxnPtr t = begin(key, TxnType::DEPOSIT, BANK, walletId, amount, "");
+        LockGuard g(t-&gt;mu);                               // a duplicate request waits here, then sees the result
+        if (t-&gt;status != TxnStatus::PENDING) return t;
+        ChargeResult r;
+        try { r = router_.pick(method, amount).charge(source, amount, key); }
+        catch (const WalletError&amp; e) { r = ChargeResult::failed(e.what()); }
+        if (r.unknown) { t-&gt;failureReason = "outcome unknown: " + r.reason + "; retry with the same key"; return t; }  // stays PENDING
+        if (!r.ok) { t-&gt;failureReason = r.reason; t-&gt;status = TxnStatus::FAILED; return t; }
+        t-&gt;failureReason = "";
+        t-&gt;gatewayRef = r.ref;
+        post(*t, BANK, walletId, amount);                 // money from outside: BANK -&gt; user
+        return t;
+    }
+    TxnPtr withdraw(const std::string&amp; key, const std::string&amp; walletId, long long amount) {
+        wallet(walletId);
+        TxnPtr t = begin(key, TxnType::WITHDRAW, walletId, BANK, amount, "");
+        LockGuard g(t-&gt;mu);
+        if (t-&gt;status == TxnStatus::PENDING) post(*t, walletId, BANK, amount);
+        return t;
+    }
+    TxnPtr transfer(const std::string&amp; key, const std::string&amp; fromId, const std::string&amp; toId, long long amount) {
+        if (fromId == toId) throw WalletError("cannot transfer to self");
+        wallet(fromId); wallet(toId);
+        TxnPtr t = begin(key, TxnType::TRANSFER, fromId, toId, amount, "");
+        LockGuard g(t-&gt;mu);
+        if (t-&gt;status == TxnStatus::PENDING) post(*t, fromId, toId, amount);
+        return t;
+    }
+    // Undo a successful transfer by posting the opposite lines. Asking twice gives the same reversal.
+    TxnPtr reverse(const std::string&amp; txnId) {
+        TxnPtr orig;
+        {
+            LockGuard g(mu_);
+            auto it = byId_.find(txnId);
+            if (it != byId_.end()) orig = it-&gt;second;
+        }
+        if (!orig || orig-&gt;type != TxnType::TRANSFER) throw WalletError("only transfers can be reversed");
+        TxnPtr t = begin("reverse:" + txnId, TxnType::REVERSAL, orig-&gt;to, orig-&gt;from, orig-&gt;amount, txnId);
+        LockGuard g(t-&gt;mu);
+        if (t-&gt;status != TxnStatus::PENDING) return t;
+        LockGuard g2(orig-&gt;mu);
+        if (orig-&gt;status != TxnStatus::SUCCESS) {
+            t-&gt;failureReason = std::string("original is ") + str(orig-&gt;status); t-&gt;status = TxnStatus::FAILED; return t;
+        }
+        post(*t, orig-&gt;to, orig-&gt;from, orig-&gt;amount);
+        if (t-&gt;status == TxnStatus::SUCCESS) orig-&gt;status = TxnStatus::REVERSED;
+        return t;
+    }
+
+    std::vector&lt;LedgerEntry&gt; statement(const std::string&amp; walletId, std::function&lt;bool(const LedgerEntry&amp;)&gt; keep,
+                                       std::function&lt;bool(const LedgerEntry&amp;, const LedgerEntry&amp;)&gt; less) {
+        std::vector&lt;LedgerEntry&gt; out;
+        {
+            LockGuard g(ledgerMu_);
+            for (const LedgerEntry&amp; e : ledger_) if (e.walletId == walletId &amp;&amp; keep(e)) out.push_back(e);
+        }
+        std::stable_sort(out.begin(), out.end(), less);
+        return out;
+    }
+    // Rebuild a balance from the ledger alone: add every credit, subtract every debit.
+    long long ledgerBalance(const std::string&amp; walletId) {
+        LockGuard g(ledgerMu_);
+        long long s = 0;
+        for (const LedgerEntry&amp; e : ledger_)
+            if (e.walletId == walletId) s += (e.dir == Direction::CREDIT) ? e.amount : -e.amount;
+        return s;
+    }
+    std::vector&lt;Wallet*&gt; wallets() {
+        LockGuard g(mu_);
+        std::vector&lt;Wallet*&gt; out;
+        for (auto&amp; kv : wallets_) out.push_back(kv.second.get());
+        return out;
+    }
+    long long sumOfAllBalances() { long long s = 0; for (Wallet* w : wallets()) s += w-&gt;getBalance(); return s; }
+    int ledgerSize() { LockGuard g(ledgerMu_); return (int)ledger_.size(); }
+};</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li><code>deposit</code> claims the key, asks the gateway, and only on success posts from <code>SYS_BANK</code> to the user. <code>withdraw</code> and <code>transfer</code> post straight away.</li>
+    <li><code>reverse</code> posts the opposite lines and marks the original REVERSED.</li>
+    <li><code>statement</code> keeps the lines you ask for and sorts them; <code>ledgerBalance</code> rebuilds a balance from the ledger lines alone, so the checks can compare it with the stored balance.</li>
+  </ul>
+  <h3 id="code-part-3">Part 3: the demo and its checks</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// ================= demo + checks =================
+public class Main {
+    static int checks = 0;
+    static void check(boolean ok, String what) { if (!ok) throw new AssertionError("FAILED: " + what); checks++; }
+    static long rs(long rupees) { return rupees * 100; }
+
+    public static void main(String[] args) throws Exception {
+        FakeUpiSdk upi = new FakeUpiSdk();
+        GatewayRouter router = new GatewayRouter()
+                .register(PaymentMethod.UPI, new UpiAdapter(upi), rs(100_000))
+                .register(PaymentMethod.CARD, new CardAdapter(new FakeCardSdk()), rs(200_000));
+        WalletService svc = new WalletService(router);
+        Wallet asha = svc.createWallet("asha"), bala = svc.createWallet("bala");
+
+        System.out.println("== 1. deposit via UPI; the retry with the same key is a no-op ==");
+        Transaction d1 = svc.deposit("k-dep-1", asha.id, rs(1000), PaymentMethod.UPI, "asha@okbank");
+        Transaction d1again = svc.deposit("k-dep-1", asha.id, rs(1000), PaymentMethod.UPI, "asha@okbank");
+        System.out.println(d1 + " | retry returns " + d1again.id);
+        check(d1 == d1again &amp;&amp; asha.balance() == rs(1000), "charged and credited once");
+
+        System.out.println("== 2. card declined, UPI over limit, bad VPA ==");
+        Transaction d2 = svc.deposit("k-dep-2", asha.id, rs(500), PaymentMethod.CARD, "tok_declined");
+        Transaction d3 = svc.deposit("k-dep-3", asha.id, rs(150_000), PaymentMethod.UPI, "asha@okbank");
+        Transaction d4 = svc.deposit("k-dep-4", asha.id, rs(10), PaymentMethod.UPI, "no-at-sign");
+        System.out.println(d2); System.out.println(d3); System.out.println(d4);
+        check(d2.status == TxnStatus.FAILED &amp;&amp; d3.status == TxnStatus.FAILED &amp;&amp; d4.status == TxnStatus.FAILED, "all failed");
+        check(asha.balance() == rs(1000), "failed deposits post nothing");
+        Transaction d5 = svc.deposit("k-dep-5", asha.id, rs(250), PaymentMethod.CARD, "tok_visa");
+        check(d5.status == TxnStatus.SUCCESS &amp;&amp; asha.balance() == rs(1250), "card deposit ok");
+
+        System.out.println("== 3. transfers ==");
+        Transaction t1 = svc.transfer("k-tr-1", asha.id, bala.id, rs(300));
+        Transaction t2 = svc.transfer("k-tr-2", bala.id, asha.id, rs(5000));
+        System.out.println(t1); System.out.println(t2);
+        check(t1.status == TxnStatus.SUCCESS &amp;&amp; t2.status == TxnStatus.FAILED, "second transfer lacks funds");
+        check(asha.balance() == rs(950) &amp;&amp; bala.balance() == rs(300), "balances after transfer");
+
+        System.out.println("== 4. reverse a transfer, twice ==");
+        Transaction r1 = svc.reverse(t1.id), r2 = svc.reverse(t1.id);
+        System.out.println(r1 + " | original now " + t1.status);
+        check(r1 == r2 &amp;&amp; t1.status == TxnStatus.REVERSED, "reversal is idempotent");
+        check(asha.balance() == rs(1250) &amp;&amp; bala.balance() == 0, "money back");
+
+        System.out.println("== 5. same key, different request ==");
+        try { svc.transfer("k-tr-1", asha.id, bala.id, rs(1)); check(false, "conflict expected"); }
+        catch (IdempotencyConflict e) { System.out.println("rejected: " + e.getMessage()); checks++; }
+
+        System.out.println("== 6. withdraw and statement (newest first, credits only) ==");
+        svc.withdraw("k-wd-1", asha.id, rs(200));
+        List&lt;LedgerEntry&gt; credits = svc.statement(asha.id,
+                e -&gt; e.dir == Direction.CREDIT,              // keep: only money coming in
+                (x, y) -&gt; Long.compare(y.seq, x.seq));       // order: newest (largest seq) first
+        for (LedgerEntry e : credits) System.out.println("  " + e);
+        check(svc.ledgerBalance(asha.id) == asha.balance(), "ledger replays to the balance");
+
+        System.out.println("== 7. 8 threads, 20 000 transfers, 25% duplicate keys ==");
+        List&lt;Wallet&gt; ws = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; 5; i++) {
+            Wallet w = svc.createWallet("u" + i);
+            ws.add(w);
+            svc.deposit("seed" + i, w.id, rs(10_000), PaymentMethod.CARD, "tok_ok");
+        }
+        int ledgerBefore = svc.ledgerSize();
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        AtomicInteger succeeded = new AtomicInteger();
+        Set&lt;String&gt; successKeys = ConcurrentHashMap.newKeySet();
+        for (int th = 0; th &lt; 8; th++) {
+            final int seed = th;
+            pool.submit(() -&gt; {
+                Random r = new Random(seed);
+                for (int i = 0; i &lt; 2500; i++) {
+                    int a = r.nextInt(5), b = (a + 1 + r.nextInt(4)) % 5;      // two different wallets
+                    // 1 in 4 keys is shared between threads, so the same request arrives more than once
+                    String key = r.nextInt(4) == 0 ? "dup-" + a + "-" + b + "-" + (i % 50) : "t" + seed + "-" + i;
+                    long amt = rs(1 + r.nextInt(500));
+                    try {
+                        Transaction t = svc.transfer(key, ws.get(a).id, ws.get(b).id, amt);
+                        if (t.status == TxnStatus.SUCCESS &amp;&amp; successKeys.add(key)) succeeded.incrementAndGet();
+                    } catch (IdempotencyConflict e) { /* same key, other amount: correctly refused */ }
+                }
+            });
+        }
+        pool.shutdown();
+        check(pool.awaitTermination(60, TimeUnit.SECONDS), "threads done");
+        check(svc.sumOfAllBalances() == 0, "double entry: all balances incl. system sum to zero");
+        for (Wallet w : svc.wallets()) {
+            check(w.system || w.balance() &gt;= 0, "no user wallet negative");
+            check(svc.ledgerBalance(w.id) == w.balance(), "ledger matches balance for " + w.id);
+        }
+        check(svc.ledgerSize() - ledgerBefore == 2 * succeeded.get(), "each successful key posted exactly once");
+        System.out.println("each successful key posted once: true; sum of all balances = " + Money.fmt(svc.sumOfAllBalances()));
+
+        System.out.println("== 8. the gateway times out: outcome unknown, then the same-key retry resolves it ==");
+        long before = asha.balance();
+        int ledgerAtStart = svc.ledgerSize(), chargesAtStart = upi.charges();
+        upi.timeoutNextReply();
+        Transaction d6 = svc.deposit("k-dep-6", asha.id, rs(100), PaymentMethod.UPI, "asha@okbank");
+        System.out.println("first call:  " + d6.status + " (" + d6.failureReason + ")");
+        check(d6.status == TxnStatus.PENDING &amp;&amp; asha.balance() == before &amp;&amp; svc.ledgerSize() == ledgerAtStart,
+              "unknown outcome: PENDING, nothing posted");
+        Transaction d6again = svc.deposit("k-dep-6", asha.id, rs(100), PaymentMethod.UPI, "asha@okbank");
+        System.out.println("same-key retry: " + d6again.status + " | gateway charges for this key: " + (upi.charges() - chargesAtStart)
+                           + ", ledger lines added: " + (svc.ledgerSize() - ledgerAtStart));
+        check(d6again == d6 &amp;&amp; d6.status == TxnStatus.SUCCESS &amp;&amp; upi.charges() - chargesAtStart == 1
+              &amp;&amp; svc.ledgerSize() - ledgerAtStart == 2 &amp;&amp; asha.balance() == before + rs(100), "one charge, one posting");
+        System.out.println("All " + checks + " checks passed");
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// ================= demo + checks =================
+
+var checks = 0
+
+func check(ok bool, what string) {
+	if !ok {
+		panic("FAILED: " + what)
+	}
+	checks++
+}
+
+func rs(rupees int64) int64 { return rupees * 100 }
+
+// must: the demo stops if a call returns an unexpected error.
+func must(t *Transaction, err error) *Transaction {
+	if err != nil {
+		panic(err)
+	}
+	return t
+}
+
+func main() {
+	upi := NewFakeUpiSdk()
+	router := NewGatewayRouter().
+		Register(UPI, UpiAdapter{upi}, rs(100_000)).
+		Register(Card, CardAdapter{FakeCardSdk{}}, rs(200_000))
+	svc := NewWalletService(router)
+	asha, _ := svc.CreateWallet("asha")
+	bala, _ := svc.CreateWallet("bala")
+
+	fmt.Println("== 1. deposit via UPI; the retry with the same key is a no-op ==")
+	d1 := must(svc.Deposit("k-dep-1", asha.ID, rs(1000), UPI, "asha@okbank"))
+	d1again := must(svc.Deposit("k-dep-1", asha.ID, rs(1000), UPI, "asha@okbank"))
+	fmt.Println(d1.String() + " | retry returns " + d1again.ID)
+	check(d1 == d1again &amp;&amp; asha.Balance() == rs(1000), "charged and credited once")
+
+	fmt.Println("== 2. card declined, UPI over limit, bad VPA ==")
+	d2 := must(svc.Deposit("k-dep-2", asha.ID, rs(500), Card, "tok_declined"))
+	d3 := must(svc.Deposit("k-dep-3", asha.ID, rs(150_000), UPI, "asha@okbank"))
+	d4 := must(svc.Deposit("k-dep-4", asha.ID, rs(10), UPI, "no-at-sign"))
+	fmt.Println(d2)
+	fmt.Println(d3)
+	fmt.Println(d4)
+	check(d2.Status == Failed &amp;&amp; d3.Status == Failed &amp;&amp; d4.Status == Failed, "all failed")
+	check(asha.Balance() == rs(1000), "failed deposits post nothing")
+	d5 := must(svc.Deposit("k-dep-5", asha.ID, rs(250), Card, "tok_visa"))
+	check(d5.Status == Success &amp;&amp; asha.Balance() == rs(1250), "card deposit ok")
+
+	fmt.Println("== 3. transfers ==")
+	t1 := must(svc.Transfer("k-tr-1", asha.ID, bala.ID, rs(300)))
+	t2 := must(svc.Transfer("k-tr-2", bala.ID, asha.ID, rs(5000)))
+	fmt.Println(t1)
+	fmt.Println(t2)
+	check(t1.Status == Success &amp;&amp; t2.Status == Failed, "second transfer lacks funds")
+	check(asha.Balance() == rs(950) &amp;&amp; bala.Balance() == rs(300), "balances after transfer")
+
+	fmt.Println("== 4. reverse a transfer, twice ==")
+	r1 := must(svc.Reverse(t1.ID))
+	r2 := must(svc.Reverse(t1.ID))
+	fmt.Println(r1.String() + " | original now " + t1.Status.String())
+	check(r1 == r2 &amp;&amp; t1.Status == Reversed, "reversal is idempotent")
+	check(asha.Balance() == rs(1250) &amp;&amp; bala.Balance() == 0, "money back")
+
+	fmt.Println("== 5. same key, different request ==")
+	_, err := svc.Transfer("k-tr-1", asha.ID, bala.ID, rs(1))
+	var conflict *IdempotencyConflict
+	check(errors.As(err, &amp;conflict), "conflict expected")
+	fmt.Println("rejected: " + err.Error())
+
+	fmt.Println("== 6. withdraw and statement (newest first, credits only) ==")
+	must(svc.Withdraw("k-wd-1", asha.ID, rs(200)))
+	credits := svc.Statement(asha.ID,
+		func(e LedgerEntry) bool { return e.Dir == Credit },  // keep: only money coming in
+		func(x, y LedgerEntry) bool { return x.Seq &gt; y.Seq }) // order: newest (largest seq) first
+	for _, e := range credits {
+		fmt.Println("  " + e.String())
+	}
+	check(svc.LedgerBalance(asha.ID) == asha.Balance(), "ledger replays to the balance")
+
+	fmt.Println("== 7. 8 threads, 20 000 transfers, 25% duplicate keys ==")
+	var ws []*Wallet
+	for i := 0; i &lt; 5; i++ {
+		w, _ := svc.CreateWallet(fmt.Sprintf("u%d", i))
+		ws = append(ws, w)
+		must(svc.Deposit(fmt.Sprintf("seed%d", i), w.ID, rs(10_000), Card, "tok_ok"))
+	}
+	ledgerBefore := svc.LedgerSize()
+	var wg sync.WaitGroup
+	var keysMu sync.Mutex
+	successKeys := map[string]bool{}
+	for th := 0; th &lt; 8; th++ {
+		wg.Add(1)
+		go func(seed int) { // a goroutine is Go's light thread
+			defer wg.Done()
+			r := rand.New(rand.NewSource(int64(seed)))
+			for i := 0; i &lt; 2500; i++ {
+				a := r.Intn(5)
+				b := (a + 1 + r.Intn(4)) % 5 // two different wallets
+				// 1 in 4 keys is shared between threads, so the same request arrives more than once
+				key := fmt.Sprintf("t%d-%d", seed, i)
+				if r.Intn(4) == 0 {
+					key = fmt.Sprintf("dup-%d-%d-%d", a, b, i%50)
+				}
+				amt := rs(int64(1 + r.Intn(500)))
+				t, err := svc.Transfer(key, ws[a].ID, ws[b].ID, amt)
+				if err != nil {
+					continue // same key, other amount: correctly refused
+				}
+				if t.Status == Success {
+					keysMu.Lock()
+					successKeys[key] = true
+					keysMu.Unlock()
+				}
+			}
+		}(th)
+	}
+	wg.Wait()
+	check(true, "threads done")
+	check(svc.SumOfAllBalances() == 0, "double entry: all balances incl. system sum to zero")
+	for _, w := range svc.Wallets() {
+		check(w.System || w.Balance() &gt;= 0, "no user wallet negative")
+		check(svc.LedgerBalance(w.ID) == w.Balance(), "ledger matches balance for "+w.ID)
+	}
+	check(svc.LedgerSize()-ledgerBefore == 2*len(successKeys), "each successful key posted exactly once")
+	fmt.Println("each successful key posted once: true; sum of all balances = " + Fmt(svc.SumOfAllBalances()))
+
+	fmt.Println("== 8. the gateway times out: outcome unknown, then the same-key retry resolves it ==")
+	before := asha.Balance()
+	ledgerAtStart, chargesAtStart := svc.LedgerSize(), upi.Charges()
+	upi.TimeoutNextReply()
+	d6 := must(svc.Deposit("k-dep-6", asha.ID, rs(100), UPI, "asha@okbank"))
+	fmt.Println("first call:  " + d6.Status.String() + " (" + d6.FailureReason + ")")
+	check(d6.Status == Pending &amp;&amp; asha.Balance() == before &amp;&amp; svc.LedgerSize() == ledgerAtStart,
+		"unknown outcome: PENDING, nothing posted")
+	d6again := must(svc.Deposit("k-dep-6", asha.ID, rs(100), UPI, "asha@okbank"))
+	fmt.Printf("same-key retry: %s | gateway charges for this key: %d, ledger lines added: %d\n",
+		d6again.Status, upi.Charges()-chargesAtStart, svc.LedgerSize()-ledgerAtStart)
+	check(d6again == d6 &amp;&amp; d6.Status == Success &amp;&amp; upi.Charges()-chargesAtStart == 1 &amp;&amp;
+		svc.LedgerSize()-ledgerAtStart == 2 &amp;&amp; asha.Balance() == before+rs(100), "one charge, one posting")
+	fmt.Printf("All %d checks passed\n", checks)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// ================= demo + checks =================
+int checks = 0;
+void check(bool ok, const std::string&amp; what) {
+    if (!ok) { std::printf("FAILED: %s\n", what.c_str()); std::exit(1); }
+    checks++;
+}
+long long rs(long long rupees) { return rupees * 100; }
+
+// One worker of step 7: 2500 random transfers between the 5 wallets.
+void worker(WalletService&amp; svc, const std::vector&lt;Wallet*&gt;&amp; ws, int seed, Mutex&amp; keysMu, std::set&lt;std::string&gt;&amp; successKeys) {
+    std::mt19937 r(seed);
+    auto pick = [&amp;r](int n) { return (int)(r() % n); };       // a number from 0 to n-1
+    for (int i = 0; i &lt; 2500; i++) {
+        int a = pick(5), b = (a + 1 + pick(4)) % 5;            // two different wallets
+        // 1 in 4 keys is shared between workers, so the same request arrives more than once
+        std::string key = "t" + std::to_string(seed) + "-" + std::to_string(i);
+        if (pick(4) == 0) key = "dup-" + std::to_string(a) + "-" + std::to_string(b) + "-" + std::to_string(i % 50);
+        long long amt = rs(1 + pick(500));
+        try {
+            TxnPtr t = svc.transfer(key, ws[a]-&gt;id, ws[b]-&gt;id, amt);
+            if (t-&gt;status == TxnStatus::SUCCESS) { LockGuard g(keysMu); successKeys.insert(key); }
+        } catch (const IdempotencyConflict&amp;) { /* same key, other amount: correctly refused */ }
+    }
+}
+
+int main() {
+    FakeUpiSdk upi;
+    GatewayRouter router;
+    router.add(PaymentMethod::UPI, std::make_shared&lt;UpiAdapter&gt;(upi), rs(100000))
+          .add(PaymentMethod::CARD, std::make_shared&lt;CardAdapter&gt;(), rs(200000));
+    WalletService svc(router);
+    Wallet&amp; asha = svc.createWallet("asha");
+    Wallet&amp; bala = svc.createWallet("bala");
+
+    std::printf("== 1. deposit via UPI; the retry with the same key is a no-op ==\n");
+    TxnPtr d1 = svc.deposit("k-dep-1", asha.id, rs(1000), PaymentMethod::UPI, "asha@okbank");
+    TxnPtr d1again = svc.deposit("k-dep-1", asha.id, rs(1000), PaymentMethod::UPI, "asha@okbank");
+    std::printf("%s | retry returns %s\n", d1-&gt;toString().c_str(), d1again-&gt;id.c_str());
+    check(d1 == d1again &amp;&amp; asha.getBalance() == rs(1000), "charged and credited once");
+
+    std::printf("== 2. card declined, UPI over limit, bad VPA ==\n");
+    TxnPtr d2 = svc.deposit("k-dep-2", asha.id, rs(500), PaymentMethod::CARD, "tok_declined");
+    TxnPtr d3 = svc.deposit("k-dep-3", asha.id, rs(150000), PaymentMethod::UPI, "asha@okbank");
+    TxnPtr d4 = svc.deposit("k-dep-4", asha.id, rs(10), PaymentMethod::UPI, "no-at-sign");
+    std::printf("%s\n%s\n%s\n", d2-&gt;toString().c_str(), d3-&gt;toString().c_str(), d4-&gt;toString().c_str());
+    check(d2-&gt;status == TxnStatus::FAILED &amp;&amp; d3-&gt;status == TxnStatus::FAILED &amp;&amp; d4-&gt;status == TxnStatus::FAILED, "all failed");
+    check(asha.getBalance() == rs(1000), "failed deposits post nothing");
+    TxnPtr d5 = svc.deposit("k-dep-5", asha.id, rs(250), PaymentMethod::CARD, "tok_visa");
+    check(d5-&gt;status == TxnStatus::SUCCESS &amp;&amp; asha.getBalance() == rs(1250), "card deposit ok");
+
+    std::printf("== 3. transfers ==\n");
+    TxnPtr t1 = svc.transfer("k-tr-1", asha.id, bala.id, rs(300));
+    TxnPtr t2 = svc.transfer("k-tr-2", bala.id, asha.id, rs(5000));
+    std::printf("%s\n%s\n", t1-&gt;toString().c_str(), t2-&gt;toString().c_str());
+    check(t1-&gt;status == TxnStatus::SUCCESS &amp;&amp; t2-&gt;status == TxnStatus::FAILED, "second transfer lacks funds");
+    check(asha.getBalance() == rs(950) &amp;&amp; bala.getBalance() == rs(300), "balances after transfer");
+
+    std::printf("== 4. reverse a transfer, twice ==\n");
+    TxnPtr r1 = svc.reverse(t1-&gt;id), r2 = svc.reverse(t1-&gt;id);
+    std::printf("%s | original now %s\n", r1-&gt;toString().c_str(), str(t1-&gt;status));
+    check(r1 == r2 &amp;&amp; t1-&gt;status == TxnStatus::REVERSED, "reversal is idempotent");
+    check(asha.getBalance() == rs(1250) &amp;&amp; bala.getBalance() == 0, "money back");
+
+    std::printf("== 5. same key, different request ==\n");
+    try { svc.transfer("k-tr-1", asha.id, bala.id, rs(1)); check(false, "conflict expected"); }
+    catch (const IdempotencyConflict&amp; e) { std::printf("rejected: %s\n", e.what()); checks++; }
+
+    std::printf("== 6. withdraw and statement (newest first, credits only) ==\n");
+    svc.withdraw("k-wd-1", asha.id, rs(200));
+    std::vector&lt;LedgerEntry&gt; credits = svc.statement(asha.id,
+        [](const LedgerEntry&amp; e) { return e.dir == Direction::CREDIT; },                   // keep: only money coming in
+        [](const LedgerEntry&amp; x, const LedgerEntry&amp; y) { return x.seq &gt; y.seq; });         // order: newest first
+    for (const LedgerEntry&amp; e : credits) std::printf("  %s\n", e.toString().c_str());
+    check(svc.ledgerBalance(asha.id) == asha.getBalance(), "ledger replays to the balance");
+
+    std::printf("== 7. 8 threads, 20 000 transfers, 25%% duplicate keys ==\n");
+    std::vector&lt;Wallet*&gt; ws;
+    for (int i = 0; i &lt; 5; i++) {
+        Wallet&amp; w = svc.createWallet("u" + std::to_string(i));
+        ws.push_back(&amp;w);
+        svc.deposit("seed" + std::to_string(i), w.id, rs(10000), PaymentMethod::CARD, "tok_ok");
+    }
+    int ledgerBefore = svc.ledgerSize();
+    Mutex keysMu;
+    std::set&lt;std::string&gt; successKeys;
+#ifdef HAVE_STD_MUTEX
+    std::vector&lt;std::thread&gt; pool;
+    for (int th = 0; th &lt; 8; th++) pool.emplace_back(worker, std::ref(svc), std::cref(ws), th, std::ref(keysMu), std::ref(successKeys));
+    for (std::thread&amp; t : pool) t.join();
+#else
+    for (int th = 0; th &lt; 8; th++) worker(svc, ws, th, keysMu, successKeys);   // no threads here: one after another
+#endif
+    check(true, "threads done");
+    check(svc.sumOfAllBalances() == 0, "double entry: all balances incl. system sum to zero");
+    for (Wallet* w : svc.wallets()) {
+        check(w-&gt;system || w-&gt;getBalance() &gt;= 0, "no user wallet negative");
+        check(svc.ledgerBalance(w-&gt;id) == w-&gt;getBalance(), "ledger matches balance for " + w-&gt;id);
+    }
+    check(svc.ledgerSize() - ledgerBefore == 2 * (int)successKeys.size(), "each successful key posted exactly once");
+    std::printf("each successful key posted once: true; sum of all balances = %s\n", fmt(svc.sumOfAllBalances()).c_str());
+
+    std::printf("== 8. the gateway times out: outcome unknown, then the same-key retry resolves it ==\n");
+    long long before = asha.getBalance();
+    int ledgerAtStart = svc.ledgerSize(), chargesAtStart = upi.charges();
+    upi.timeoutNextReply();
+    TxnPtr d6 = svc.deposit("k-dep-6", asha.id, rs(100), PaymentMethod::UPI, "asha@okbank");
+    std::printf("first call:  %s (%s)\n", str(d6-&gt;status), d6-&gt;failureReason.c_str());
+    check(d6-&gt;status == TxnStatus::PENDING &amp;&amp; asha.getBalance() == before &amp;&amp; svc.ledgerSize() == ledgerAtStart,
+          "unknown outcome: PENDING, nothing posted");
+    TxnPtr d6again = svc.deposit("k-dep-6", asha.id, rs(100), PaymentMethod::UPI, "asha@okbank");
+    std::printf("same-key retry: %s | gateway charges for this key: %d, ledger lines added: %d\n",
+                str(d6again-&gt;status), upi.charges() - chargesAtStart, svc.ledgerSize() - ledgerAtStart);
+    check(d6again == d6 &amp;&amp; d6-&gt;status == TxnStatus::SUCCESS &amp;&amp; upi.charges() - chargesAtStart == 1
+          &amp;&amp; svc.ledgerSize() - ledgerAtStart == 2 &amp;&amp; asha.getBalance() == before + rs(100), "one charge, one posting");
+    std::printf("All %d checks passed\n", checks);
+    return 0;
+}</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li><code>main</code> runs 8 numbered steps and 31 checks. If any check fails, the program stops with "FAILED".</li>
+    <li>Step 7 starts 8 workers. Each one makes 2500 random transfers between 5 wallets, and 1 key in 4 is shared, so the same request arrives several times. Then the checks add up every balance and rebuild each one from the ledger.</li>
+    <li>Step 8 tells the fake UPI SDK to lose its next reply, then sends the same deposit twice.</li>
+  </ul>
+  <h3>How to build and run</h3>
+  <p>C++ note: this machine has g++ 6.3 (MinGW, for Windows), which has no <code>std::mutex</code> or <code>std::thread</code>. So by default the file uses a do-nothing lock, and step 7 runs its 8 workers one after another. On Linux, add <code>-pthread -DHAVE_STD_MUTEX</code>: the same lines then use a real <code>std::mutex</code> and real threads. Both builds were run (the Linux one with g++ 13.3, also under ThreadSanitizer, a tool that reports unsafe sharing between threads; it found none), and both print the same lines as Java and Go.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre class="terminal"><code>$ javac -d out Main.java &amp;&amp; java -cp out Main
+== 1. deposit via UPI; the retry with the same key is a no-op ==
+T1 DEPOSIT 1000.00 SUCCESS | retry returns T1
+== 2. card declined, UPI over limit, bad VPA ==
+T2 DEPOSIT 500.00 FAILED (card declined by issuer)
+T3 DEPOSIT 150000.00 FAILED (UPI limit is 100000.00)
+T4 DEPOSIT 10.00 FAILED (ERR_INVALID_VPA)
+== 3. transfers ==
+T6 TRANSFER 300.00 SUCCESS
+T7 TRANSFER 5000.00 FAILED (insufficient funds)
+== 4. reverse a transfer, twice ==
+T8 REVERSAL 300.00 SUCCESS | original now REVERSED
+== 5. same key, different request ==
+rejected: key k-tr-1 reused with a different request
+== 6. withdraw and statement (newest first, credits only) ==
+  #8 T8       CREDIT     300.00  bal    1250.00
+  #4 T5       CREDIT     250.00  bal    1250.00
+  #2 T1       CREDIT    1000.00  bal    1000.00
+== 7. 8 threads, 20 000 transfers, 25% duplicate keys ==
+each successful key posted once: true; sum of all balances = 0.00
+== 8. the gateway times out: outcome unknown, then the same-key retry resolves it ==
+first call:  PENDING (outcome unknown: UPI gateway timeout; retry with the same key)
+same-key retry: SUCCESS | gateway charges for this key: 1, ledger lines added: 2
+All 31 checks passed</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre class="terminal"><code>$ go run .
+== 1. deposit via UPI; the retry with the same key is a no-op ==
+T1 DEPOSIT 1000.00 SUCCESS | retry returns T1
+== 2. card declined, UPI over limit, bad VPA ==
+T2 DEPOSIT 500.00 FAILED (card declined by issuer)
+T3 DEPOSIT 150000.00 FAILED (UPI limit is 100000.00)
+T4 DEPOSIT 10.00 FAILED (ERR_INVALID_VPA)
+== 3. transfers ==
+T6 TRANSFER 300.00 SUCCESS
+T7 TRANSFER 5000.00 FAILED (insufficient funds)
+== 4. reverse a transfer, twice ==
+T8 REVERSAL 300.00 SUCCESS | original now REVERSED
+== 5. same key, different request ==
+rejected: key k-tr-1 reused with a different request
+== 6. withdraw and statement (newest first, credits only) ==
+  #8 T8       CREDIT     300.00  bal    1250.00
+  #4 T5       CREDIT     250.00  bal    1250.00
+  #2 T1       CREDIT    1000.00  bal    1000.00
+== 7. 8 threads, 20 000 transfers, 25% duplicate keys ==
+each successful key posted once: true; sum of all balances = 0.00
+== 8. the gateway times out: outcome unknown, then the same-key retry resolves it ==
+first call:  PENDING (outcome unknown: UPI gateway timeout; retry with the same key)
+same-key retry: SUCCESS | gateway charges for this key: 1, ledger lines added: 2
+All 31 checks passed</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre class="terminal"><code>$ g++ -std=c++14 -Wall -Wextra main.cpp -o main &amp;&amp; ./main      # Windows, MinGW g++ 6.3 (no threads)
+$ g++ -std=c++14 -Wall -Wextra -pthread -DHAVE_STD_MUTEX main.cpp -o main &amp;&amp; ./main   # Linux, real threads
+(both print the same lines)
+== 1. deposit via UPI; the retry with the same key is a no-op ==
+T1 DEPOSIT 1000.00 SUCCESS | retry returns T1
+== 2. card declined, UPI over limit, bad VPA ==
+T2 DEPOSIT 500.00 FAILED (card declined by issuer)
+T3 DEPOSIT 150000.00 FAILED (UPI limit is 100000.00)
+T4 DEPOSIT 10.00 FAILED (ERR_INVALID_VPA)
+== 3. transfers ==
+T6 TRANSFER 300.00 SUCCESS
+T7 TRANSFER 5000.00 FAILED (insufficient funds)
+== 4. reverse a transfer, twice ==
+T8 REVERSAL 300.00 SUCCESS | original now REVERSED
+== 5. same key, different request ==
+rejected: key k-tr-1 reused with a different request
+== 6. withdraw and statement (newest first, credits only) ==
+  #8 T8       CREDIT     300.00  bal    1250.00
+  #4 T5       CREDIT     250.00  bal    1250.00
+  #2 T1       CREDIT    1000.00  bal    1000.00
+== 7. 8 threads, 20 000 transfers, 25% duplicate keys ==
+each successful key posted once: true; sum of all balances = 0.00
+== 8. the gateway times out: outcome unknown, then the same-key retry resolves it ==
+first call:  PENDING (outcome unknown: UPI gateway timeout; retry with the same key)
+same-key retry: SUCCESS | gateway charges for this key: 1, ledger lines added: 2
+All 31 checks passed</code></pre>
+    </div>
+  </div>
+  <div class="callout note"><p>Check the numbers. Asha adds 1000 (T1). Three deposits fail (T2, T3, T4) and post nothing. A card deposit of 250 succeeds (T5): 1250. She sends 300 to Bala (T6): 950 and 300. Bala's 5000 transfer fails (T7). The undo (T8) gives the 300 back: 1250 and 0. T5 is missing from step 3 because it was the card deposit in step 2.</p></div>

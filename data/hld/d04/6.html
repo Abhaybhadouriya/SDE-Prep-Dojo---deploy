@@ -1,0 +1,606 @@
+
+        <h2>Deep dives: the hard parts</h2>
+        <div class="callout note"><p><b>Stop here for SDE-1?</b> (SDE-1 and SDE-2: software engineer level 1, roughly a new graduate, and level 2, a few years of experience.) If you can explain the stepper above, the data model and the receipts below, you have a solid SDE-1 answer. SDE-2 candidates are expected to lead at least two of these deep dives without being asked.</p></div>
+
+        <h3>1. Routing: how does a message find the right gateway?</h3>
+        <p>Everyday example: to find a friend at a big wedding you can (a) ask the person with the seating chart, (b) know the rule "surnames A to F sit at table 1", or (c) shout into the microphone so the right table hears. These are the three common answers.</p>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Option</th><th>How it works</th><th>Good</th><th>Bad</th></tr></thead>
+            <tbody>
+              <tr><td><b>Session registry</b> (our default; the seating chart)</td><td>Gateways write <code>user:device → gateway</code> in Redis with a TTL; senders look it up.</td><td>Simple; any user can be on any gateway; easy to reason about.</td><td>One extra lookup per message; the registry must almost never be down; old entries stay after a crash (the TTL clears them in about 60 s).</td></tr>
+              <tr><td><b>Consistent hashing</b> of user to gateway (the surname rule)</td><td>A formula turns the user ID into a gateway; the phone is told "connect to that one", and senders use the same formula (<a href="{{BASE}}interview/glossary#consistent-hashing">glossary</a>).</td><td>No lookup at all.</td><td>When a gateway dies, its users must move; phones need a smart connect step; uneven load if the formula is naive.</td></tr>
+              <tr><td><b>Pub/sub per user or channel</b> (the microphone)</td><td><b>Pub/sub</b> = publish/subscribe: senders publish to a named topic, and everyone subscribed gets it (<a href="{{BASE}}interview/glossary#pub-sub">glossary</a>). Each gateway subscribes to topics for its users (Redis Pub/Sub, or an internal broker); the chat service publishes to "user:ben".</td><td>Senders do not need to know gateway IDs; great for many devices and for channels.</td><td>Millions of tiny subscriptions; the broker becomes the part that must never fail.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Slack's engineering blog describes a mix. Stateful <b>channel servers</b> sit on a <b>consistent hash ring</b>, and each owns a set of channels. <b>Gateway servers</b> in many regions hold the WebSocket subscriptions. A message goes to the channel server that owns its channel, which pushes it to every gateway that has a subscriber. That works well when one message goes to many people. For mostly 1:1 chat, the session registry is simpler. See <a href="{{BASE}}hld/d51">Team Chat (Slack / Teams)</a> for the channel version.</p>
+
+        <h3>2. Delivery promises, ticks and duplicates</h3>
+        <p>Everyday example: you post a parcel, but the receipt blows away in the wind. Not knowing if it was sent, you post it again. Now your friend gets two parcels, unless the post office notices the same tracking number and refuses the second one.</p>
+        <p>Networks fail at the worst moment: the server saved the message, but the tick never reached the phone. The phone will retry. If the server blindly saves it again, Ben sees "Hi! Hi!". The fix is <b>at-least-once delivery</b> (every message arrives, maybe more than once; <a href="{{BASE}}interview/glossary#at-least-once">glossary</a>) <b>plus de-duplication</b> (spotting and dropping repeats) on both sides.</p>
+
+        <figure class="diagram">
+          <svg viewBox="0 0 800 400" role="img" aria-label="Time diagram: send, lost tick, retry with the same ID, duplicate dropped, then delivered and read receipts">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <rect class="box client" x="60" y="10" width="140" height="40"/>
+            <text class="label" x="130" y="30">Asha's app</text>
+            <rect class="box k8s" x="330" y="10" width="140" height="40"/>
+            <text class="label" x="400" y="30">Server</text>
+            <rect class="box client" x="600" y="10" width="140" height="40"/>
+            <text class="label" x="670" y="30">Ben's app</text>
+            <path class="arrow none dashed" d="M130 50 L130 390"/>
+            <path class="arrow none dashed" d="M400 50 L400 390"/>
+            <path class="arrow none dashed" d="M670 50 L670 390"/>
+            <path class="arrow" d="M130 80 L393 80"/>
+            <text class="label small" x="265" y="70">send id=c7f1</text>
+            <path class="arrow bad" d="M400 110 L260 110"/>
+            <text class="label bad" x="235" y="110">X</text>
+            <text class="label small" x="310" y="128">tick lost (tunnel)</text>
+            <path class="arrow" d="M130 160 L393 160"/>
+            <text class="label small" x="265" y="150">retry, same id=c7f1</text>
+            <rect class="box hot" x="415" y="148" width="190" height="28"/>
+            <text class="label small" x="510" y="162">seen c7f1: no new row</text>
+            <path class="arrow ok" d="M400 200 L137 200"/>
+            <text class="label small" x="265" y="190">tick, seq 4182</text>
+            <path class="arrow" d="M400 240 L663 240"/>
+            <text class="label small" x="535" y="230">message seq 4182</text>
+            <path class="arrow ok" d="M670 280 L407 280"/>
+            <text class="label small" x="535" y="270">delivered up to 4182</text>
+            <path class="arrow ok" d="M400 310 L137 310"/>
+            <text class="label small" x="265" y="300">2 ticks</text>
+            <path class="arrow accent" d="M670 350 L407 350"/>
+            <text class="label small" x="535" y="340">read up to 4182</text>
+            <path class="arrow accent" d="M400 380 L137 380"/>
+            <text class="label small" x="265" y="370">blue ticks</text>
+          </svg>
+          <figcaption>Time runs downward: the retry carries the same ID, so the server does not save a second copy, and one "up to 4182" receipt covers many messages.</figcaption>
+        </figure>
+        <ul>
+          <li><b>Server-side dedupe:</b> keep <code>(chat_id, client_msg_id)</code> for a few days, as a unique key in the store or a Redis set with a TTL. A repeat gets back the original <code>seq</code>.</li>
+          <li><b>Phone-side dedupe:</b> the receiving app ignores a <code>msg_id</code> it already has. The server may deliver the same message twice, for example once live and once from <code>/sync</code> after a reconnect.</li>
+          <li><b>Never tick before it is saved:</b> the 1-tick ack is a promise. Write with QUORUM (2 of 3 replicas) first.</li>
+        </ul>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>A courier company prints a tracking number on every parcel. If the same tracking number shows up twice at the depot, the second copy is set aside, not delivered. When your friend signs for "everything up to parcel 40", one signature covers a whole stack. And if your friend moves house halfway through, the depot still has the list, because it is kept in the depot's book, not in one driver's head. The same is true for us: the phone changes from Wi-Fi to mobile data and loses its connection, so the duplicate check must be kept in a shared store, not in one program's memory.</p>
+        </div>
+
+        <h3>3. Order inside a chat</h3>
+        <p>Phone clocks are often wrong, so you cannot sort by the time the sender's phone shows. Two options:</p>
+        <ol class="steps">
+          <li><strong>Per-chat sequence number.</strong> Like a ticket machine at a bakery counter: each message takes the next number. The chat service does an <b>atomic</b> increment (one step that can never be split or run twice by mistake) on <code>chat_state.next_seq</code>, or Redis <code>INCR seq:{chat_id}</code>, before it writes. Everyone sorts by <code>seq</code>. Simple and exact. The cost is one tiny busy counter per chat. That is fine: even a busy group sends only a few messages a second.</li>
+          <li><strong>Time-sortable unique IDs</strong> (Snowflake: 41 bits of milliseconds, 10 bits of machine number, 12 bits of counter; 41 + 10 + 12 = 63 bits, plus 1 unused sign bit = 64. See <a href="{{BASE}}hld/d31">Unique ID Generator</a>). No servers need to agree, and IDs are roughly in server-time order. Two messages sent in the same millisecond on different servers may swap places, which is usually fine for chat.</li>
+        </ol>
+        <p>Also send all messages of one chat along the same path where possible (for example, Kafka keyed by <code>chat_id</code>), so a later message cannot overtake an earlier one in a queue.</p>
+
+        <h3>4. Group chats: fan-out</h3>
+        <p>Everyday example: a teacher writes the homework once on the board, and each child copies only "see the board". Nobody photocopies the full sheet 40 times.</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 280" role="img" aria-label="A group message is stored once and then sent out to each member: online members get it live, offline members get an inbox entry and a push">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <rect class="box client" x="20" y="110" width="120" height="60" rx="12"/>
+            <text class="label" x="80" y="140">Sender</text>
+            <rect class="box k8s" x="200" y="110" width="150" height="60"/>
+            <text class="label" x="275" y="132">Group fan-out</text>
+            <text class="label small" x="275" y="153">reads the member list</text>
+            <rect class="box db" x="200" y="210" width="150" height="50"/>
+            <text class="label small" x="275" y="235">1 copy in messages</text>
+            <path class="arrow" d="M140 140 L193 140"/>
+            <path class="arrow" d="M275 170 L275 203"/>
+            <rect class="box svc" x="440" y="20" width="150" height="44"/>
+            <text class="label small" x="515" y="42">member 1 (online)</text>
+            <rect class="box svc" x="440" y="85" width="150" height="44"/>
+            <text class="label small" x="515" y="107">member 2 (online)</text>
+            <rect class="box ghost" x="440" y="150" width="150" height="44"/>
+            <text class="label small" x="515" y="172">member 3 (offline)</text>
+            <rect class="box svc" x="440" y="215" width="150" height="44"/>
+            <text class="label small" x="515" y="237">member N ...</text>
+            <path class="arrow" d="M350 130 L433 42"/>
+            <path class="arrow" d="M350 135 L433 107"/>
+            <path class="arrow dashed" d="M350 145 L433 172"/>
+            <path class="arrow" d="M350 150 L433 237"/>
+            <rect class="box queue" x="640" y="150" width="140" height="44"/>
+            <text class="label small" x="710" y="172">inbox + push</text>
+            <path class="arrow" d="M590 172 L633 172"/>
+            <circle class="packet" r="5"><animateMotion dur="2s" repeatCount="indefinite" path="M140 140 L275 140 L440 42"/></circle>
+            <circle class="packet" r="5"><animateMotion dur="2s" begin="0.3s" repeatCount="indefinite" path="M140 140 L275 140 L440 107"/></circle>
+            <circle class="packet alt" r="5"><animateMotion dur="2s" begin="0.6s" repeatCount="indefinite" path="M140 140 L275 140 L440 172 L640 172"/></circle>
+            <circle class="packet" r="5"><animateMotion dur="2s" begin="0.9s" repeatCount="indefinite" path="M140 140 L275 140 L440 237"/></circle>
+          </svg>
+          <figcaption>The group message is saved once, and each member gets a small pointer to it: live if online, or an inbox entry plus a push if offline.</figcaption>
+        </figure>
+        <ul>
+          <li><b>Store once, deliver many.</b> The message body is written once under the group's <code>chat_id</code>. Each member's inbox gets only a small pointer <code>(chat_id, seq)</code>.</li>
+          <li><b>Fan-out on write</b> (copy pointers out when the message is sent) is fine with a cap of about 1,000 members: 1 message becomes at most about 1,000 deliveries. Do it in the background through Kafka (key = <code>group_id</code>), so the sender's tick is not held up by 1,000 deliveries.</li>
+          <li>For <b>huge channels</b> (100,000+ followers), switch to <b>fan-out on read</b>: members fetch the channel's latest <code>seq</code> when they open it, like a news feed. 1 post × 1,000,000 followers = 1,000,000 inbox writes per post, which is too many. It is the same push-or-pull choice as <a href="{{BASE}}hld/d05">News Feed</a> and <a href="{{BASE}}hld/p08">Fan-out (Push vs Pull)</a>.</li>
+          <li>With end-to-end encryption, groups use "<b>sender keys</b>": the sender encrypts once with a group key that members already hold, instead of once per member.</li>
+        </ul>
+
+        <h3>5. Presence and "typing..."</h3>
+        <p><b>Presence</b> ("online" / "last seen") is the sneaky expensive feature. Say a user with 500 contacts goes online, and a naive server tells all 500. Now multiply: if 10,000,000 users switch between Wi-Fi and mobile data once a minute, that is 10,000,000 × 500 = 5,000,000,000 updates a minute, about 83,000,000 a second. That is far more than the messages themselves.</p>
+        <ul>
+          <li>Store presence as a key with a TTL, renewed by heartbeats. "Last seen" is the time the key ran out.</li>
+          <li>Send presence <b>only to people who are looking</b>: when Ben opens his chat with Asha, his app <b>subscribes</b> to Asha's presence. When he leaves the chat, it unsubscribes.</li>
+          <li><b>Debounce</b> (wait a moment before reacting): wait a few seconds before saying "offline", so a train tunnel does not make the status flicker.</li>
+          <li>"Typing..." is fire-and-forget: never stored, dropped if the receiver is offline, and limited to one event every few seconds.</li>
+        </ul>
+
+        <h3>6. Many devices, media and encryption</h3>
+        <ul>
+          <li><b>Many devices:</b> the registry key is <code>user:device</code>, and each device has its own inbox cursor. With end-to-end encryption, each device has its own keys, so the sender's app encrypts once per receiving device. That is why the number of linked devices is limited.</li>
+          <li><b>Media:</b> the app asks for a <b>signed upload link</b> (a link with a built-in permission that expires soon; <a href="{{BASE}}interview/glossary#presigned-url">glossary</a>). It uploads the bytes straight to blob storage (S3-like; see <a href="{{BASE}}hld/d36">Object Storage</a>). Then it sends only a small message with <code>media_id</code> and the key to unlock the file. The chat servers never carry megabytes. Receivers download through a CDN.</li>
+          <li><b>End-to-end encryption</b> (the Signal protocol): the server only routes and stores ciphertext. Say the results out loud: no search on the server, no server scanning of content for spam, and backups must be encrypted by the user.</li>
+        </ul>
+        <div class="callout warn"><p><b>Gateway restarts are the classic outage.</b> A gateway with 500,000 connections restarts, and 500,000 phones reconnect at the same moment. This is a <b>reconnect storm</b>, a kind of <b>thundering herd</b> (everyone rushing at once; <a href="{{BASE}}interview/glossary#thundering-herd">glossary</a>), and they all call <code>/sync</code>. Defend with: shutting gateways down slowly during updates; phones reconnecting with <b>exponential backoff</b> (wait 1 s, then 2 s, then 4 s...) <b>plus random jitter</b> (a small random extra wait, so phones spread out; <a href="{{BASE}}interview/glossary#backoff">glossary</a>); and protecting the sync API with a <a href="{{BASE}}hld/d02">Rate Limiter</a>.</p></div>
+
+        <h3 id="storing-history">7. Storing history: buckets (SDE-2)</h3>
+        <p>The data model put each chat's messages into <code>(chat_id, bucket)</code> partitions. Now that you have seen a message flow through the gateway, chat service and message store, here is how to size those buckets, how a phone scrolls back through them, and what edits and deletes cost.</p>
+        <h4 id="bucket-sizer">How big should a bucket be? (the bucket sizer)</h4>
+        <p>Everyday example first: you keep a diary. A person who writes one line a day can use one notebook for a whole year. A person who writes ten pages a day needs a new notebook every week, or the notebook gets too heavy to carry. A bucket is the notebook. Busy chats need small buckets; quiet chats are happier with big ones.</p>
+        <p>The rule we size against: keep each <b>partition</b> under about <b>100 MB</b> (megabytes; 1 MB = 1,000,000 bytes). This is a widely used Cassandra rule of thumb, not a hard limit. Bigger partitions are slow to read, slow to <b>compact</b> (merge in the background), and they pin a lot of data onto the same 3 machines.</p>
+        <div class="callout tip"><p><b>The formula:</b> biggest bucket (in days) = target partition size ÷ (messages a day in the busiest chat × bytes per message). Then round <i>down</i> to a simple size: hour, day, week or 10 days.</p></div>
+        <ol class="steps">
+          <li><strong>Worked example 1: a very busy group.</strong> A 1,000-member group sends 50,000 messages a day (guess: about 35 a minute, all day). Each stored message is about 200 bytes (from the estimate above). 50,000 × 200 bytes = 10,000,000 bytes = <b>10 MB a day</b>. Biggest bucket = 100 MB ÷ 10 MB a day = <b>10 days</b>. That is right at the limit, so pick a <b>week</b>: 7 × 10 MB = 70 MB per partition. <i>Why it matters:</i> the 10-day bucket in the table above is fine for normal chats but only just fits the busiest groups.</li>
+          <li><strong>Worked example 2: a huge public channel.</strong> Say a channel gets 100 messages a minute, and messages carry rich text and attachment info, so call it 1 KB (1,000 bytes) each. 100 × 60 × 24 = 144,000 messages a day. 144,000 × 1,000 bytes = 144,000,000 bytes = <b>144 MB a day</b>. Even a one-day bucket is too big! Use an <b>hour</b> bucket: 144 MB ÷ 24 = <b>6 MB</b> per partition.</li>
+          <li><strong>Worked example 3: a quiet family chat.</strong> 20 messages a day × 200 bytes = 4,000 bytes = <b>4 KB a day</b>. Size is no problem at all. The problem is the other way round: with a <b>day</b> bucket, each partition holds only 20 messages, so filling one screen of 50 messages needs 50 ÷ 20 = 2.5, so <b>3 reads</b>. With a 10-day bucket it holds 200 messages, and one read fills the screen.</li>
+        </ol>
+        <figure class="diagram">
+          <svg viewBox="0 0 760 310" role="img" aria-label="Bar chart: partition size of the busy group for day, week, 10-day and month buckets, against a 100 MB guideline line">
+            <text class="label start" x="20" y="22">Busy group: 50,000 messages a day × 200 bytes = 10 MB a day</text>
+            <path class="line" d="M120 250 L720 250"/>
+            <rect class="box db" x="150" y="243" width="90" height="7"/>
+            <text class="label small" x="195" y="232">10 MB</text>
+            <rect class="box db" x="280" y="203" width="90" height="47"/>
+            <text class="label small" x="325" y="192">70 MB</text>
+            <rect class="box cache hot" x="410" y="183" width="90" height="67"/>
+            <text class="label small" x="455" y="172">100 MB</text>
+            <rect class="box fail" x="540" y="50" width="90" height="200"/>
+            <text class="label small bad" x="585" y="39">300 MB</text>
+            <path class="arrow none dashed accent" d="M130 183 L700 183"/>
+            <text class="label small start" x="640" y="170">100 MB guideline</text>
+            <text class="label" x="195" y="270">Day</text>
+            <text class="label" x="325" y="270">Week</text>
+            <text class="label" x="455" y="270">10 days</text>
+            <text class="label" x="585" y="270">Month</text>
+            <text class="label small" x="195" y="293">quiet chat: 3 reads</text>
+            <text class="label small" x="325" y="293">quiet chat: 1 read</text>
+            <text class="label small" x="455" y="293">quiet chat: 1 read</text>
+            <text class="label small" x="585" y="293">quiet chat: 1 read</text>
+          </svg>
+          <figcaption>Bigger buckets help quiet chats fill a screen in one read, but for the busy group only the day and week buckets stay safely under the 100 MB line.</figcaption>
+        </figure>
+        <div class="table-wrap">
+          <table class="table compact">
+            <thead><tr><th>Bucket</th><th>Busy group (10 MB a day)</th><th>Huge channel (144 MB a day)</th><th>Quiet chat (20 a day): reads for 50 messages</th><th>Partitions per chat per year</th></tr></thead>
+            <tbody>
+              <tr><td>Hour</td><td>10 ÷ 24 = 0.4 MB</td><td>6 MB (fits)</td><td>about 60 (20 a day is less than 1 an hour)</td><td>24 × 365 = 8,760</td></tr>
+              <tr><td>Day</td><td>10 MB</td><td>144 MB (too big)</td><td>3</td><td>365</td></tr>
+              <tr><td>Week</td><td>70 MB</td><td>1,008 MB (too big)</td><td>1</td><td>365 ÷ 7 = about 53</td></tr>
+              <tr><td>10 days</td><td>100 MB (at the limit)</td><td>1,440 MB (too big)</td><td>1</td><td>about 37</td></tr>
+              <tr><td>Month</td><td>300 MB (too big)</td><td>4,320 MB (too big)</td><td>1</td><td>12</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>No single bucket size is perfect for every chat. Three real choices, from simplest to most flexible:</p>
+        <ul>
+          <li><b>One fixed size for everyone</b>, sized for the busiest chat you allow. Quiet chats pay a few extra reads when scrolling back. Simple, and the usual interview answer.</li>
+          <li><b>A size per chat.</b> Store <code>bucket_size</code> in <code>chat_state</code>. New chats start with big buckets; when a chat gets busy, switch to smaller buckets from a set time onward (old buckets keep their size).</li>
+          <li><b>Remember which buckets are not empty.</b> Keep a small list per chat of buckets that hold messages, so scrolling back can jump over quiet stretches.</li>
+        </ul>
+
+        <h4 id="cql-key">Two ways to write the key</h4>
+        <p>Our table sorts rows by the per-chat <code>seq</code>. Discord's public write-up describes the other common layout: sort by the message's own <b>Snowflake ID</b>. Both are correct. The Snowflake version has a neat trick: the ID already holds the time, so the server can work out the bucket from the ID alone.</p>
+        <div class="tabs" data-tabs>
+          <div class="tab-panel" data-title="Sorted by message_id">
+<pre><code class="language-sql">-- Cassandra CQL, Discord-style layout
+CREATE TABLE messages_by_id (
+  chat_id    bigint,
+  bucket     int,          -- 10-day window worked out from the message ID's time
+  message_id bigint,       -- Snowflake: unique and sorted by time
+  sender_id  bigint,
+  body       blob,
+  deleted    boolean,      -- "deleted for everyone" flag (see tombstones below)
+  PRIMARY KEY ((chat_id, bucket), message_id)
+) WITH CLUSTERING ORDER BY (message_id DESC);
+
+-- Scroll up: 50 older messages, starting just below the oldest one on screen
+SELECT message_id, sender_id, body FROM messages_by_id
+ WHERE chat_id = 42 AND bucket = 2040
+   AND message_id &lt; 1988758708024246272
+ LIMIT 50;</code></pre>
+          </div>
+          <div class="tab-panel" data-title="Bucket from the ID (pseudo-code)">
+<pre><code class="language-text">pseudo-code
+unix_ms = (message_id &gt;&gt; 22) + ID_EPOCH_MS      # top 41 bits = ms since the ID epoch;
+                                               # add the epoch back, so buckets match the seq table
+day     = unix_ms / 86,400,000                 # days since 1 Jan 1970 (1 day = 24 × 60 × 60 × 1,000 ms)
+bucket  = day / 10                             # 10-day buckets
+
+# Worked example (Twitter's epoch, ID_EPOCH_MS = 1,288,834,974,657):
+# message_id 1988758708024246272 -> 13 Nov 2025 = day 20,405 -> bucket 20,405 / 10 = 2,040</code></pre>
+          </div>
+        </div>
+        <ul>
+          <li><code>PRIMARY KEY ((chat_id, bucket), message_id)</code>: the inner brackets are the <b>partition key</b> (which machines), and <code>message_id</code> is the <b>clustering key</b> (the order inside).</li>
+          <li><code>CLUSTERING ORDER BY (message_id DESC)</code>: newest first, so "latest 50" reads the top of the partition with no sorting.</li>
+          <li><code>message_id &lt; ...</code> is the <b>cursor</b>: "give me what comes just before the oldest message I already have".</li>
+          <li><b>seq or message_id?</b> <code>seq</code> gives exact order and lets phones spot gaps (4180, 4182: where is 4181?). <code>message_id</code> needs no per-chat counter. Pick one and say why.</li>
+        </ul>
+
+        <h4 id="scroll-back">Scrolling back across buckets</h4>
+        <p>Everyday example: you are looking for an old photo in a pile of monthly albums. You start with this month's album and turn pages backwards. When it runs out, you pick up last month's album. Some months have no album because you took no photos, so you skip them. And you stop at the very first album you ever made.</p>
+        <p>The app never asks for "page 7". It sends a <b>cursor</b> (<a href="{{BASE}}interview/glossary#pagination">glossary</a>): a small bookmark that says "I have everything down to message 4133, in bucket 2040; give me the next 50 older ones". The server reads that bucket. If it runs out, it steps to the bucket before, until it has 50 messages or reaches the chat's first bucket.</p>
+
+        <div class="stepper" data-stepper>
+          <svg viewBox="0 0 900 360" role="img" aria-label="Four time buckets of one chat, oldest on the left. The reader takes 50 messages from today's bucket, then walks back through an older bucket, skips an empty one, and stops at the chat's first bucket">
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+            <rect class="zone db" x="20" y="60" width="200" height="245"/>
+            <text class="label" x="120" y="80">bucket 2037</text>
+            <text class="label small" x="120" y="98">first bucket of the chat</text>
+            <rect class="zone db" x="240" y="60" width="200" height="245"/>
+            <text class="label" x="340" y="80">bucket 2038</text>
+            <text class="label small" x="340" y="98">a quiet 10 days</text>
+            <rect class="zone db" x="460" y="60" width="200" height="245"/>
+            <text class="label" x="560" y="80">bucket 2039</text>
+            <text class="label small" x="560" y="98">30 messages</text>
+            <rect class="zone db" x="680" y="60" width="200" height="245"/>
+            <text class="label" x="780" y="80">bucket 2040</text>
+            <text class="label small" x="780" y="98">today: 60 messages</text>
+            <rect class="cell" x="705" y="110" width="150" height="22"/><text class="label small" x="780" y="121">4182 - 4173</text>
+            <rect class="cell" x="705" y="136" width="150" height="22"/><text class="label small" x="780" y="147">4172 - 4163</text>
+            <rect class="cell" x="705" y="162" width="150" height="22"/><text class="label small" x="780" y="173">4162 - 4153</text>
+            <rect class="cell" x="705" y="188" width="150" height="22"/><text class="label small" x="780" y="199">4152 - 4143</text>
+            <rect class="cell" x="705" y="214" width="150" height="22"/><text class="label small" x="780" y="225">4142 - 4133</text>
+            <rect class="cell" x="705" y="240" width="150" height="22"/><text class="label small" x="780" y="251">4132 - 4123</text>
+            <rect class="cell" x="485" y="110" width="150" height="22"/><text class="label small" x="560" y="121">4122 - 4113</text>
+            <rect class="cell" x="485" y="136" width="150" height="22"/><text class="label small" x="560" y="147">4112 - 4103</text>
+            <rect class="cell" x="485" y="162" width="150" height="22"/><text class="label small" x="560" y="173">4102 - 4093</text>
+            <text class="label small" x="340" y="180">(empty)</text>
+            <rect class="cell" x="45" y="110" width="150" height="22"/><text class="label small" x="120" y="121">4092 - 4083</text>
+            <rect class="cell" x="45" y="136" width="150" height="22"/><text class="label small" x="120" y="147">4082 - 4073</text>
+            <rect class="cell" x="45" y="162" width="150" height="22"/><text class="label small" x="120" y="173">4072 - 4063</text>
+            <rect class="cell" x="45" y="188" width="150" height="22"/><text class="label small" x="120" y="199">4062 - 4053</text>
+
+            <g data-step="1">
+              <rect class="cell filled" x="705" y="110" width="150" height="126"/>
+              <text class="label small" x="780" y="173">page 1 (50)</text>
+            </g>
+            <g data-step-only="1">
+              <rect class="box ring hot" x="699" y="104" width="162" height="138"/>
+              <text class="label" x="450" y="335">Open the chat: read the top 50 of today's bucket. 1 read.</text>
+            </g>
+            <g data-step-only="2">
+              <rect class="box ring hot" x="699" y="236" width="162" height="30"/>
+              <text class="label" x="450" y="335">Scroll up with cursor (bucket 2040, before 4133): only 10 left here.</text>
+            </g>
+            <g data-step="3">
+              <path class="arrow accent" d="M760 52 Q670 20 580 52"/>
+            </g>
+            <g data-step-only="3">
+              <rect class="box ring hot" x="479" y="104" width="162" height="86"/>
+              <text class="label" x="450" y="335">Bucket 2040 ran out: step back to 2039 and take all 30.</text>
+            </g>
+            <g data-step="4">
+              <path class="arrow accent" d="M540 52 Q450 20 360 52"/>
+            </g>
+            <g data-step-only="4">
+              <rect class="box ring fail" x="246" y="66" width="188" height="233"/>
+              <text class="label" x="450" y="335">Bucket 2038 is empty: one wasted read. Keep walking.</text>
+            </g>
+            <g data-step="5">
+              <path class="arrow accent" d="M320 52 Q230 20 140 52"/>
+              <rect class="cell filled" x="705" y="240" width="150" height="22"/>
+              <rect class="cell filled" x="485" y="110" width="150" height="74"/>
+              <rect class="cell filled" x="45" y="110" width="150" height="22"/>
+              <text class="label small" x="560" y="147">page 2</text>
+              <text class="label small" x="120" y="121">page 2</text>
+              <text class="label small" x="780" y="251">page 2</text>
+            </g>
+            <g data-step-only="5">
+              <rect class="box ring hot" x="39" y="104" width="162" height="34"/>
+              <text class="label" x="450" y="335">Take 10 from 2037: page 2 is full. 4 reads; new cursor (2037, 4083).</text>
+            </g>
+            <g data-step="6">
+              <rect class="cell filled" x="45" y="136" width="150" height="74"/>
+              <text class="label small" x="120" y="173">page 3 (30)</text>
+            </g>
+            <g data-step-only="6">
+              <rect class="box ring hot" x="39" y="130" width="162" height="86"/>
+              <text class="label" x="450" y="335">Page 3: the last 30. 2037 is the first bucket, so show "start of chat".</text>
+            </g>
+          </svg>
+          <ol class="stepper-captions">
+            <li><b>Open the chat.</b> The server reads the newest 50 messages from today's bucket in one read.</li>
+            <li><b>Scroll up.</b> The app sends the cursor (bucket 2040, before 4133), and only 10 older messages are left in that bucket.</li>
+            <li><b>Step back.</b> The bucket ran out, so the server reads the previous bucket, 2039, and gets 30 more.</li>
+            <li><b>Skip the gap.</b> Bucket 2038 is empty because nobody wrote for 10 days, so that read returns nothing.</li>
+            <li><b>Fill the page.</b> Bucket 2037 gives the last 10, so page 2 has 50 messages after 4 reads, and the app saves the new cursor.</li>
+            <li><b>Stop at the start.</b> Page 3 gets the last 30 messages, and the server stops because 2037 is the chat's first bucket.</li>
+          </ol>
+        </div>
+
+        <p>The same walk in code. A map stands in for the database, so you can run it anywhere; in production each <code>readBucket</code> call is one CQL query like the one above.</p>
+        <div class="tabs" data-tabs="lang">
+          <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+public class ScrollBack {
+    // One chat's store: bucket number -&gt; seq numbers in that bucket, newest first.
+    // In Cassandra each bucket is one partition: (chat_id, bucket).
+    static Map&lt;Integer, List&lt;Long&gt;&gt; store = new HashMap&lt;&gt;();
+    static final int FIRST_BUCKET = 2037;   // from chat_state: the bucket of the chat's first message
+    static final int MAX_WALK = 30;         // never walk back more than 30 buckets in one request
+
+    // What one "load older messages" call returns.
+    static class Page {
+        List&lt;Long&gt; seqs = new ArrayList&lt;&gt;();
+        int nextBucket;        // the cursor: where the next call starts...
+        long nextBefore;       // ...and the oldest seq the phone now has
+        int reads = 0;         // partitions we read
+        boolean startOfChat = false;
+    }
+
+    static void fill(int bucket, long newest, long oldest) {
+        List&lt;Long&gt; rows = new ArrayList&lt;&gt;();
+        for (long s = newest; s &gt;= oldest; s--) rows.add(s);
+        store.put(bucket, rows);
+    }
+
+    // Read up to `want` rows with seq &lt; before from one bucket (one partition read).
+    static List&lt;Long&gt; readBucket(int bucket, long before, int want) {
+        List&lt;Long&gt; out = new ArrayList&lt;&gt;();
+        List&lt;Long&gt; rows = store.get(bucket);
+        if (rows == null) return out;          // empty bucket: a quiet stretch
+        for (long s : rows) {
+            if (s &lt; before &amp;&amp; out.size() &lt; want) out.add(s);
+        }
+        return out;
+    }
+
+    static Page loadOlder(int bucket, long before, int want) {
+        Page p = new Page();
+        int walked = 0;
+        while (p.seqs.size() &lt; want &amp;&amp; walked &lt; MAX_WALK) {
+            List&lt;Long&gt; got = readBucket(bucket, before, want - p.seqs.size());
+            p.reads++;
+            p.seqs.addAll(got);
+            if (!got.isEmpty()) before = got.get(got.size() - 1);
+            if (p.seqs.size() &gt;= want) break;   // page full: stay in this bucket
+            if (bucket == FIRST_BUCKET) { p.startOfChat = true; break; }
+            bucket--;                           // bucket ran out: step to the older one
+            walked++;
+        }
+        p.nextBucket = bucket;
+        p.nextBefore = before;
+        return p;
+    }
+
+    static void print(String name, Page p) {
+        String range = p.seqs.isEmpty() ? "none"
+            : p.seqs.get(0) + ".." + p.seqs.get(p.seqs.size() - 1);
+        System.out.println(name + ": " + p.seqs.size() + " msgs (" + range + "), reads=" + p.reads
+            + ", next cursor=(bucket " + p.nextBucket + ", before " + p.nextBefore + ")"
+            + (p.startOfChat ? ", start of chat" : ""));
+    }
+
+    public static void main(String[] args) {
+        fill(2040, 4182, 4123);   // today: 60 messages
+        fill(2039, 4122, 4093);   // 30 messages
+        // bucket 2038 is empty (nobody wrote for 10 days)
+        fill(2037, 4092, 4053);   // 40 messages, the chat's first bucket
+
+        Page p1 = loadOlder(2040, Long.MAX_VALUE, 50);  // open the chat
+        print("page 1", p1);
+        Page p2 = loadOlder(p1.nextBucket, p1.nextBefore, 50);  // scroll up
+        print("page 2", p2);
+        Page p3 = loadOlder(p2.nextBucket, p2.nextBefore, 50);  // scroll up again
+        print("page 3", p3);
+    }
+}</code></pre>
+          </div>
+          <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"math"
+)
+
+// One chat's store: bucket number -&gt; seq numbers in that bucket, newest first.
+// In Cassandra each bucket is one partition: (chat_id, bucket).
+var store = map[int][]int64{}
+
+const firstBucket = 2037 // from chat_state: the bucket of the chat's first message
+const maxWalk = 30       // never walk back more than 30 buckets in one request
+
+// Page is what one "load older messages" call returns.
+type Page struct {
+	Seqs        []int64
+	NextBucket  int   // the cursor: where the next call starts...
+	NextBefore  int64 // ...and the oldest seq the phone now has
+	Reads       int   // partitions we read
+	StartOfChat bool
+}
+
+func fill(bucket int, newest, oldest int64) {
+	rows := []int64{}
+	for s := newest; s &gt;= oldest; s-- {
+		rows = append(rows, s)
+	}
+	store[bucket] = rows
+}
+
+// readBucket reads up to want rows with seq &lt; before from one bucket (one partition read).
+func readBucket(bucket int, before int64, want int) []int64 {
+	out := []int64{}
+	for _, s := range store[bucket] { // a missing bucket is an empty slice: a quiet stretch
+		if s &lt; before &amp;&amp; len(out) &lt; want {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func loadOlder(bucket int, before int64, want int) Page {
+	p := Page{}
+	walked := 0
+	for len(p.Seqs) &lt; want &amp;&amp; walked &lt; maxWalk {
+		got := readBucket(bucket, before, want-len(p.Seqs))
+		p.Reads++
+		p.Seqs = append(p.Seqs, got...)
+		if len(got) &gt; 0 {
+			before = got[len(got)-1]
+		}
+		if len(p.Seqs) &gt;= want {
+			break // page full: stay in this bucket
+		}
+		if bucket == firstBucket {
+			p.StartOfChat = true
+			break
+		}
+		bucket-- // bucket ran out: step to the older one
+		walked++
+	}
+	p.NextBucket = bucket
+	p.NextBefore = before
+	return p
+}
+
+func show(name string, p Page) {
+	rng := "none"
+	if len(p.Seqs) &gt; 0 {
+		rng = fmt.Sprintf("%d..%d", p.Seqs[0], p.Seqs[len(p.Seqs)-1])
+	}
+	end := ""
+	if p.StartOfChat {
+		end = ", start of chat"
+	}
+	fmt.Printf("%s: %d msgs (%s), reads=%d, next cursor=(bucket %d, before %d)%s\n",
+		name, len(p.Seqs), rng, p.Reads, p.NextBucket, p.NextBefore, end)
+}
+
+func main() {
+	fill(2040, 4182, 4123) // today: 60 messages
+	fill(2039, 4122, 4093) // 30 messages
+	// bucket 2038 is empty (nobody wrote for 10 days)
+	fill(2037, 4092, 4053) // 40 messages, the chat's first bucket
+
+	p1 := loadOlder(2040, math.MaxInt64, 50) // open the chat
+	show("page 1", p1)
+	p2 := loadOlder(p1.NextBucket, p1.NextBefore, 50) // scroll up
+	show("page 2", p2)
+	p3 := loadOlder(p2.NextBucket, p2.NextBefore, 50) // scroll up again
+	show("page 3", p3)
+}</code></pre>
+          </div>
+          <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;climits&gt;
+#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+
+// One chat's store: bucket number -&gt; seq numbers in that bucket, newest first.
+// In Cassandra each bucket is one partition: (chat_id, bucket).
+std::map&lt;int, std::vector&lt;long long&gt;&gt; store;
+const int FIRST_BUCKET = 2037;  // from chat_state: the bucket of the chat's first message
+const int MAX_WALK = 30;        // never walk back more than 30 buckets in one request
+
+// What one "load older messages" call returns.
+struct Page {
+    std::vector&lt;long long&gt; seqs;
+    int nextBucket = 0;         // the cursor: where the next call starts...
+    long long nextBefore = 0;   // ...and the oldest seq the phone now has
+    int reads = 0;              // partitions we read
+    bool startOfChat = false;
+};
+
+void fill(int bucket, long long newest, long long oldest) {
+    std::vector&lt;long long&gt; rows;
+    for (long long s = newest; s &gt;= oldest; s--) rows.push_back(s);
+    store[bucket] = rows;
+}
+
+// Read up to `want` rows with seq &lt; before from one bucket (one partition read).
+std::vector&lt;long long&gt; readBucket(int bucket, long long before, int want) {
+    std::vector&lt;long long&gt; out;
+    if (store.count(bucket) == 0) return out;  // empty bucket: a quiet stretch
+    for (long long s : store[bucket]) {
+        if (s &lt; before &amp;&amp; (int)out.size() &lt; want) out.push_back(s);
+    }
+    return out;
+}
+
+Page loadOlder(int bucket, long long before, int want) {
+    Page p;
+    int walked = 0;
+    while ((int)p.seqs.size() &lt; want &amp;&amp; walked &lt; MAX_WALK) {
+        std::vector&lt;long long&gt; got = readBucket(bucket, before, want - (int)p.seqs.size());
+        p.reads++;
+        p.seqs.insert(p.seqs.end(), got.begin(), got.end());
+        if (!got.empty()) before = got.back();
+        if ((int)p.seqs.size() &gt;= want) break;  // page full: stay in this bucket
+        if (bucket == FIRST_BUCKET) { p.startOfChat = true; break; }
+        bucket--;                               // bucket ran out: step to the older one
+        walked++;
+    }
+    p.nextBucket = bucket;
+    p.nextBefore = before;
+    return p;
+}
+
+void print(const std::string&amp; name, const Page&amp; p) {
+    std::string range = "none";
+    if (!p.seqs.empty()) range = std::to_string(p.seqs.front()) + ".." + std::to_string(p.seqs.back());
+    std::cout &lt;&lt; name &lt;&lt; ": " &lt;&lt; p.seqs.size() &lt;&lt; " msgs (" &lt;&lt; range &lt;&lt; "), reads=" &lt;&lt; p.reads
+              &lt;&lt; ", next cursor=(bucket " &lt;&lt; p.nextBucket &lt;&lt; ", before " &lt;&lt; p.nextBefore &lt;&lt; ")"
+              &lt;&lt; (p.startOfChat ? ", start of chat" : "") &lt;&lt; "\n";
+}
+
+int main() {
+    fill(2040, 4182, 4123);   // today: 60 messages
+    fill(2039, 4122, 4093);   // 30 messages
+    // bucket 2038 is empty (nobody wrote for 10 days)
+    fill(2037, 4092, 4053);   // 40 messages, the chat's first bucket
+
+    Page p1 = loadOlder(2040, LLONG_MAX, 50);              // open the chat
+    print("page 1", p1);
+    Page p2 = loadOlder(p1.nextBucket, p1.nextBefore, 50);  // scroll up
+    print("page 2", p2);
+    Page p3 = loadOlder(p2.nextBucket, p2.nextBefore, 50);  // scroll up again
+    print("page 3", p3);
+    return 0;
+}</code></pre>
+          </div>
+        </div>
+<pre class="terminal"><code>$ java ScrollBack.java          # or: go run .   or: g++ -std=c++14 scroll_back.cpp &amp;&amp; ./a.out
+page 1: 50 msgs (4182..4133), reads=1, next cursor=(bucket 2040, before 4133)
+page 2: 50 msgs (4132..4083), reads=4, next cursor=(bucket 2037, before 4083)
+page 3: 30 msgs (4082..4053), reads=1, next cursor=(bucket 2037, before 4053), start of chat</code></pre>
+        <ul>
+          <li><code>readBucket</code> is one partition read: "rows in this bucket with seq below the cursor, newest first, at most <code>want</code>".</li>
+          <li>The loop steps to <code>bucket - 1</code> only when the page is not yet full. A full page stays in the same bucket, so the next call starts there.</li>
+          <li><b>The cursor holds the bucket too</b> (2037 after page 2). Without it, the next call would start again at today's bucket and walk past the same empty buckets every time.</li>
+          <li><code>MAX_WALK</code> and <code>FIRST_BUCKET</code> stop an endless walk through years of empty buckets in a dead chat.</li>
+        </ul>
+        <div class="callout note"><p><b>Why a cursor and not page numbers?</b> With <code>OFFSET</code> (skip N rows), the database still reads the rows it skips. Worked example: a user scrolls back 20 pages of 50. With offsets, page k reads k × 50 rows, so the total is 50 × (1 + 2 + ... + 20) = 50 × 210 = <b>10,500 rows</b>. With a cursor, each page reads only its own 50 rows: 20 × 50 = <b>1,000 rows</b>, more than 10 times less. A cursor also does not skip or repeat messages when new ones arrive while you scroll. Jumping to a date ("show 3 March 2024") is easy too: work out that date's bucket and start the walk there.</p></div>
+
+        <h4 id="tombstones">Edits, deletes and tombstones</h4>
+        <p>Everyday example: in a school register written in pen, you cannot rub out a name. You draw a line through it and write "left school". The line is a <b>tombstone</b>. Once a year the office copies the register into a fresh book and leaves the crossed-out names behind. That copying is <b>compaction</b>.</p>
+        <ul>
+          <li><b>Edit a message:</b> write the same key again (<code>chat_id, bucket, seq</code>) with the new body and an <code>edited_at</code> time. In Cassandra a write to an existing key simply replaces it (the newest timestamp wins). Also send an "edited" event so other phones update.</li>
+          <li><b>Delete for everyone:</b> a real <code>DELETE</code> writes a tombstone. Tombstones stay at least <code>gc_grace_seconds</code> (default 864,000 s = 10 days), so that a replica that was down for a while still learns about the delete. After that, compaction can drop them.</li>
+          <li><b>Why tombstones hurt:</b> a read must step over every tombstone in its way. Cassandra logs a warning when one query scans more than <b>1,000</b> tombstones (<code>tombstone_warn_threshold</code>) and fails the query above <b>100,000</b> (<code>tombstone_failure_threshold</code>).</li>
+          <li><b>Kinder option:</b> mark the row instead. Overwrite the body with an empty value and set <code>deleted = true</code>; the app shows "This message was deleted". Writing a normal value creates no tombstone. (Writing a <code>null</code> does create one, so avoid nulls.)</li>
+          <li><b>Expiry with TTL:</b> store-and-forward designs give rows a TTL. Expired rows also turn into tombstones. With time buckets and <b>TimeWindowCompactionStrategy</b> (compaction that groups data by time window), whole old files can be dropped at once, which is cheap.</li>
+        </ul>
+        <div class="callout warn"><p><b>Worked example: a spam clean-up.</b> A moderator bot deletes 40,000 spam messages from one busy group in one day. If all 40,000 sit in one bucket, the next "latest 50" read must step over up to 40,000 tombstones: 40 times the warning level of 1,000. Small buckets limit the damage to one bucket; marking rows as deleted avoids tombstones completely. Discord's 2017 post describes a public server where almost every message had been deleted: loading it meant scanning millions of tombstones and caused long pauses. Its 2023 post says its move to ScyllaDB once got stuck near the end on huge ranges of tombstones that had never been compacted away. More in <a href="{{BASE}}hld/hld-22">LSM Trees and Compaction</a>.</p></div>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>A shop's receipt roll works like this. The till prints each sale onto the roll and never goes back. If a sale is cancelled, the till does not cut the paper; it prints a new "cancelled: sale 4182" line. At the end of the month the owner files a clean summary and throws the old roll away. Many cancellations make the roll long and slow to read, but the summary is short.</p>
+        </div>
+      

@@ -1,0 +1,1120 @@
+
+  <h2>Full code (runs as is)</h2>
+  <p>Two files per language: the design (<code>UrlShortener.java</code>, <code>shortener.go</code>, <code>shortener.h</code>) and a demo with 22 checks (<code>Main.java</code>, <code>main.go</code>, <code>main.cpp</code>). If any check fails, the program stops with "FAILED". In a real round you might split the design further into folders such as <code>model/</code>, <code>generator/</code>, <code>repository/</code> and <code>service/</code>. The same files are in <code>lld-code/lld-case-url-shortener/</code>. Each one was compiled and run, and the output below is real.</p>
+  <details class="callout note">
+    <summary><b>Language words in this code</b> (open if a line looks strange)</summary>
+    <div class="table-wrap"><table class="table">
+      <thead><tr><th>Idea</th><th>Java</th><th>Go</th><th>C++</th></tr></thead>
+      <tbody>
+        <tr><td>"Implements the interface"</td><td><code>implements CodeGenerator</code></td><td>nothing to write: having the methods is enough</td><td><code>: CodeGenerator</code> and <code>override</code></td></tr>
+        <tr><td>A counter many threads can bump safely</td><td><code>AtomicLong</code>, <code>LongAdder</code> (spreads the adds over several cells, sums them when read)</td><td><code>atomic.Int64</code></td><td><code>std::atomic&lt;long long&gt;</code></td></tr>
+        <tr><td>"Insert only if the key is missing", in one step</td><td><code>ConcurrentHashMap.putIfAbsent</code> (a map that is safe for many threads)</td><td>a <code>sync.RWMutex</code> around a check and an insert</td><td><code>emplace</code> under a <code>LockGuard</code> (<code>emplace</code> does nothing if the key exists)</td></tr>
+        <tr><td>Only one thread at a time (a <a href="{{BASE}}interview/glossary#mutex">lock</a>, or mutex)</td><td><code>synchronized (dedupeLock) { ... }</code>: locks on entry, unlocks on every exit</td><td><code>mu.Lock()</code>, then <code>defer mu.Unlock()</code> (<code>defer</code> runs the unlock when the function returns)</td><td><code>LockGuard g(mu)</code>: locks now, unlocks at the end of the block</td></tr>
+        <tr><td>"Not found"</td><td>return <code>null</code></td><td>return <code>nil</code></td><td>return <code>nullptr</code></td></tr>
+        <tr><td>An error</td><td><code>throw new AliasTakenException(..)</code></td><td>a second result of type <code>error</code>; <code>errors.Is</code> checks its kind</td><td><code>throw AliasTaken(..)</code></td></tr>
+        <tr><td>A fixed set of named values (an <b>enum</b>)</td><td><code>enum Outcome { FOUND, ... }</code></td><td><code>const ( Found Outcome = iota ... )</code></td><td><code>enum class Outcome { FOUND, ... }</code></td></tr>
+        <tr><td>Who frees memory</td><td>the garbage collector (frees objects nothing points to)</td><td>the garbage collector</td><td><code>shared_ptr</code>: freed when the last owner lets go</td></tr>
+        <tr><td>A small unnamed function (a lambda)</td><td><code>(url, attempt) -&gt; "same"</code></td><td><code>go func() { ... }()</code> starts a goroutine (a light thread)</td><td><code>[&amp;](int w) { ... }</code></td></tr>
+      </tbody>
+    </table></div>
+  </details>
+  <h3>The design</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.*;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
+
+// URL shortener, LLD version: one program, in memory. Pluggable code generation (counter, hash, random),
+// atomic "claim the code", custom aliases, expiry with an injected clock, click counts, thread safety.
+// This file is the design; Main.java is the demo. Run: javac -d out *.java &amp;&amp; java -cp out Main
+
+
+// ---------- 1. Errors: one class per kind of failure ----------
+class ShortenerException extends RuntimeException { ShortenerException(String m) { super(m); } }
+final class InvalidUrlException extends ShortenerException { InvalidUrlException(String m) { super(m); } }
+final class AliasTakenException extends ShortenerException { AliasTakenException(String m) { super(m); } }
+final class NotOwnerException extends ShortenerException { NotOwnerException(String m) { super(m); } }
+
+// ---------- 2. Base62: write a number with 62 symbols (0-9, a-z, A-Z) ----------
+final class Base62 {
+    static final String ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+    static String encode(long n) {
+        if (n == 0) return "0";
+        StringBuilder sb = new StringBuilder();
+        while (n &gt; 0) {
+            sb.append(ALPHABET.charAt((int) (n % 62)));   // lowest digit first
+            n /= 62;
+        }
+        return sb.reverse().toString();                   // so reverse at the end
+    }
+
+    static long decode(String s) {
+        long n = 0;
+        for (char ch : s.toCharArray()) n = n * 62 + ALPHABET.indexOf(ch);
+        return n;
+    }
+}
+
+
+// ---------- 3. Time is passed in, so tests can move it ----------
+interface Clock { long now(); }                       // seconds
+final class FakeClock implements Clock {
+    private volatile long t;
+    public long now() { return t; }
+    void advance(long seconds) { t += seconds; }
+}
+
+// ---------- 4. The entity: one short link ----------
+final class ShortUrl {
+    static final long NEVER = -1;
+    final String code, longUrl, owner;
+    final long createdAt, expiresAt;                  // expiresAt == NEVER: lives forever
+    final boolean custom;                             // true when the user chose the code (an alias)
+    final LongAdder clicks = new LongAdder();         // a counter that many threads can bump safely
+    ShortUrl(String code, String longUrl, String owner, long createdAt, long expiresAt, boolean custom) {
+        this.code = code; this.longUrl = longUrl; this.owner = owner;
+        this.createdAt = createdAt; this.expiresAt = expiresAt; this.custom = custom;
+    }
+    boolean expired(long now) { return expiresAt != NEVER &amp;&amp; now &gt;= expiresAt; }
+}
+
+// ---------- 5. Code generation: Strategy pattern ----------
+interface CodeGenerator {
+    // attempt = 0, 1, 2 ... A generator that can collide must give a NEW code for a new attempt.
+    String generate(String longUrl, int attempt);
+}
+
+// Counter + base62: never repeats itself, short, but easy to guess.
+final class CounterGenerator implements CodeGenerator {
+    private final AtomicLong next;                    // getAndIncrement is safe across threads
+    CounterGenerator(long start) { next = new AtomicLong(start); }
+    public String generate(String longUrl, int attempt) { return Base62.encode(next.getAndIncrement()); }
+}
+
+// Hash of "url#attempt": the same URL gives the same first code; on a clash, try attempt + 1.
+// FNV-1a is a tiny hash, written by hand so Java, Go and C++ print the same codes.
+final class HashGenerator implements CodeGenerator {
+    private final int length;
+    HashGenerator(int length) { this.length = length; }
+    static long fnv1a(String s) {
+        long h = 0xcbf29ce484222325L;
+        for (byte b : s.getBytes(java.nio.charset.StandardCharsets.UTF_8)) {
+            h ^= (b &amp; 0xff);
+            h *= 0x100000001b3L;
+        }
+        return h;
+    }
+    public String generate(String longUrl, int attempt) {
+        long n = fnv1a(longUrl + "#" + attempt) &amp; Long.MAX_VALUE;   // drop the sign bit
+        char[] c = new char[length];
+        for (int i = length - 1; i &gt;= 0; i--) {       // keep the LOWEST base62 digits
+            c[i] = Base62.ALPHABET.charAt((int) (n % 62));
+            n /= 62;
+        }
+        return new String(c);
+    }
+}
+
+// Random code: hard to guess; on a clash, just draw again.
+// xorshift64* is a tiny random number generator, written by hand so all three languages match.
+final class RandomGenerator implements CodeGenerator {
+    private long state; private final int length;
+    RandomGenerator(long seed, int length) { this.state = seed; this.length = length; }
+    private long nextRandom() {
+        state ^= state &gt;&gt;&gt; 12; state ^= state &lt;&lt; 25; state ^= state &gt;&gt;&gt; 27;
+        return state * 2685821657736338717L;
+    }
+    public synchronized String generate(String longUrl, int attempt) {   // one thread at a time
+        char[] c = new char[length];
+        for (int i = 0; i &lt; length; i++) c[i] = Base62.ALPHABET.charAt((int) ((nextRandom() &gt;&gt;&gt; 33) % 62));
+        return new String(c);
+    }
+}
+
+// ---------- 6. Storage: Repository pattern ----------
+interface UrlRepository {
+    boolean saveIfAbsent(ShortUrl u);   // the ONLY way to insert: true if we claimed u.code
+    ShortUrl find(String code);         // null when missing
+    boolean delete(String code);
+    List&lt;ShortUrl&gt; all();
+}
+
+final class InMemoryUrlRepository implements UrlRepository {
+    private final ConcurrentHashMap&lt;String, ShortUrl&gt; byCode = new ConcurrentHashMap&lt;&gt;();
+    public boolean saveIfAbsent(ShortUrl u) { return byCode.putIfAbsent(u.code, u) == null; }   // one atomic step
+    public ShortUrl find(String code) { return byCode.get(code); }
+    public boolean delete(String code) { return byCode.remove(code) != null; }
+    public List&lt;ShortUrl&gt; all() { return new ArrayList&lt;&gt;(byCode.values()); }
+}
+
+// ---------- 7. Validation ----------
+final class UrlValidator {
+    private static final Set&lt;String&gt; RESERVED = new HashSet&lt;&gt;(Arrays.asList("api", "admin", "login", "stats", "health"));
+    private final String ownHost;
+    UrlValidator(String ownHost) { this.ownHost = ownHost; }
+
+    // Checks the URL and returns a clean copy: lower-case scheme and host, no #fragment.
+    String normalize(String url) {
+        if (url == null || url.isEmpty() || url.length() &gt; 2048) throw new InvalidUrlException("empty or too long");
+        for (char ch : url.toCharArray())
+            if (Character.isWhitespace(ch)) throw new InvalidUrlException("not a URL: " + url);
+        int sep = url.indexOf("://");
+        if (sep &lt; 0) throw new InvalidUrlException("not a URL: " + url);
+        String scheme = url.substring(0, sep).toLowerCase();
+        if (!scheme.equals("http") &amp;&amp; !scheme.equals("https")) throw new InvalidUrlException("only http/https: " + url);
+        int hostEnd = sep + 3;
+        while (hostEnd &lt; url.length() &amp;&amp; "/?#".indexOf(url.charAt(hostEnd)) &lt; 0) hostEnd++;
+        String host = url.substring(sep + 3, hostEnd).toLowerCase();
+        if (host.isEmpty()) throw new InvalidUrlException("no host: " + url);
+        if (host.equals(ownHost)) throw new InvalidUrlException("would redirect to ourselves: " + url);
+        String rest = url.substring(hostEnd);
+        int hash = rest.indexOf('#');
+        if (hash &gt;= 0) rest = rest.substring(0, hash);   // the browser never sends the #fragment
+        return scheme + "://" + host + rest;
+    }
+
+    void checkAlias(String alias) {
+        if (alias.length() &lt; 3 || alias.length() &gt; 30) throw new InvalidUrlException("alias must be 3-30 chars: " + alias);
+        for (char ch : alias.toCharArray()) {
+            boolean ok = (ch &gt;= 'a' &amp;&amp; ch &lt;= 'z') || (ch &gt;= 'A' &amp;&amp; ch &lt;= 'Z') || (ch &gt;= '0' &amp;&amp; ch &lt;= '9') || ch == '_' || ch == '-';
+            if (!ok) throw new InvalidUrlException("bad alias char: " + alias);
+        }
+        if (RESERVED.contains(alias.toLowerCase())) throw new InvalidUrlException("reserved alias: " + alias);
+    }
+}
+
+// ---------- 8. Click analytics: Observer pattern ----------
+interface ClickListener { void onClick(ShortUrl u, long at); }
+
+enum Outcome { FOUND, NOT_FOUND, EXPIRED }
+final class Resolution {
+    final Outcome outcome; final String longUrl;
+    Resolution(Outcome outcome, String longUrl) { this.outcome = outcome; this.longUrl = longUrl; }
+    int httpStatus() {
+        if (outcome == Outcome.FOUND) return 302;
+        if (outcome == Outcome.EXPIRED) return 410;
+        return 404;
+    }
+}
+
+// Optional fields with small setters: req = new ShortenRequest(url).alias("x").ttl(60)
+final class ShortenRequest {
+    final String longUrl; String alias; long ttl = ShortUrl.NEVER; String owner = "anonymous";
+    ShortenRequest(String longUrl) { this.longUrl = longUrl; }
+    ShortenRequest alias(String a) { alias = a; return this; }
+    ShortenRequest ttl(long seconds) { ttl = seconds; return this; }
+    ShortenRequest owner(String o) { owner = o; return this; }
+}
+
+// ---------- 9. The service: a Facade over generator, repository, validator, clock, listeners ----------
+final class UrlShortener {
+    static final int MAX_ATTEMPTS = 5;
+    private final String baseUrl;
+    private final CodeGenerator generator;
+    private final UrlRepository repo;
+    private final UrlValidator validator;
+    private final Clock clock;
+    private final boolean dedupe;
+    // dedupe index: (owner, url) -&gt; code. Keyed by owner too, so two people never share one link.
+    private final Map&lt;String, String&gt; codeByUrl = new HashMap&lt;&gt;();
+    private final Object dedupeLock = new Object();   // guards codeByUrl
+    private final List&lt;ClickListener&gt; listeners = new CopyOnWriteArrayList&lt;&gt;();
+    final LongAdder collisions = new LongAdder();
+
+    UrlShortener(String ownHost, CodeGenerator g, UrlRepository r, Clock c, boolean dedupe) {
+        this.baseUrl = "https://" + ownHost + "/";
+        this.generator = g; this.repo = r; this.clock = c; this.dedupe = dedupe;
+        this.validator = new UrlValidator(ownHost);
+    }
+    void addListener(ClickListener l) { listeners.add(l); }
+    String link(ShortUrl u) { return baseUrl + u.code; }
+
+    ShortUrl shorten(ShortenRequest req) {
+        String url = validator.normalize(req.longUrl);
+        long now = clock.now();
+        long exp = req.ttl == ShortUrl.NEVER ? ShortUrl.NEVER : now + req.ttl;
+        if (req.alias != null) {                       // custom alias: claim it or fail, never pick another
+            validator.checkAlias(req.alias);
+            ShortUrl u = new ShortUrl(req.alias, url, req.owner, now, exp, true);
+            if (!repo.saveIfAbsent(u)) throw new AliasTakenException("alias taken: " + req.alias);
+            return u;
+        }
+        if (dedupe &amp;&amp; req.ttl == ShortUrl.NEVER) {   // same owner + same URL -&gt; same code
+            String key = req.owner + "\0" + url;
+            synchronized (dedupeLock) {                // look up and claim as one step
+                String code = codeByUrl.get(key);
+                if (code != null) {
+                    ShortUrl old = repo.find(code);
+                    if (old != null) return old;
+                    codeByUrl.remove(key);             // its row is gone: forget it, make a new one
+                }
+                ShortUrl u = claim(url, req.owner, now, ShortUrl.NEVER);
+                codeByUrl.put(key, u.code);
+                return u;
+            }
+        }
+        return claim(url, req.owner, now, exp);
+    }
+
+    // Generate a code and claim it in one atomic step; on a clash try the next attempt.
+    private ShortUrl claim(String url, String owner, long now, long exp) {
+        for (int attempt = 0; attempt &lt; MAX_ATTEMPTS; attempt++) {
+            ShortUrl u = new ShortUrl(generator.generate(url, attempt), url, owner, now, exp, false);
+            if (repo.saveIfAbsent(u)) return u;        // we won the code
+            collisions.increment();                    // someone else holds it: retry
+        }
+        throw new ShortenerException("no free code after " + MAX_ATTEMPTS + " attempts");
+    }
+
+    Resolution resolve(String code) {
+        ShortUrl u = repo.find(code);
+        if (u == null) return new Resolution(Outcome.NOT_FOUND, null);
+        long now = clock.now();
+        if (u.expired(now)) return new Resolution(Outcome.EXPIRED, null);   // checked on every read
+        u.clicks.increment();
+        for (ClickListener l : listeners) l.onClick(u, now);
+        return new Resolution(Outcome.FOUND, u.longUrl);
+    }
+
+    void delete(String code, String owner) {
+        synchronized (dedupeLock) {                    // so no shorten() sees a half-deleted link
+            ShortUrl u = repo.find(code);
+            if (u == null) throw new ShortenerException("no such code: " + code);
+            if (!u.owner.equals(owner)) throw new NotOwnerException(owner + " does not own " + code);
+            String key = u.owner + "\0" + u.longUrl;
+            if (code.equals(codeByUrl.get(key))) codeByUrl.remove(key);
+            repo.delete(code);
+        }
+    }
+
+    int purgeExpired() {                               // a cleanup job would call this every few minutes
+        long now = clock.now();
+        int removed = 0;
+        for (ShortUrl u : repo.all())
+            if (u.expired(now) &amp;&amp; repo.delete(u.code)) removed++;
+        return removed;
+    }
+
+    long clicks(String code) {
+        ShortUrl u = repo.find(code);
+        return u == null ? 0 : u.clicks.sum();
+    }
+
+    // The k most clicked links; equal clicks are ordered by code so the output is stable.
+    List&lt;String&gt; topK(int k) {
+        List&lt;ShortUrl&gt; list = repo.all();
+        list.sort((x, y) -&gt; {
+            long cx = x.clicks.sum(), cy = y.clicks.sum();
+            if (cx != cy) return cx &gt; cy ? -1 : 1;
+            return x.code.compareTo(y.code);
+        });
+        List&lt;String&gt; out = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; k &amp;&amp; i &lt; list.size(); i++) out.add(list.get(i).code + "=" + list.get(i).clicks.sum());
+        return out;
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// URL shortener, LLD version: one program, in memory. Pluggable code generation (counter, hash, random),
+// atomic "claim the code", custom aliases, expiry with an injected clock, click counts, thread safety.
+// Go has no classes: structs + methods + interfaces do the same job.
+// This file is the design; main.go is the demo. Run: go run .
+package main
+
+import (
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+// ---------- 1. Errors: one value per kind of failure ----------
+var (
+	ErrShortener  = errors.New("shortener error")
+	ErrInvalidURL = fmt.Errorf("%w: invalid url", ErrShortener)
+	ErrAliasTaken = fmt.Errorf("%w: alias taken", ErrShortener)
+	ErrNotOwner   = fmt.Errorf("%w: not owner", ErrShortener)
+)
+
+// ---------- 2. Base62: write a number with 62 symbols (0-9, a-z, A-Z) ----------
+const Alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+func Encode(n int64) string {
+	if n == 0 {
+		return "0"
+	}
+	var b []byte
+	for n &gt; 0 {
+		b = append(b, Alphabet[n%62]) // lowest digit first
+		n /= 62
+	}
+	for i, j := 0, len(b)-1; i &lt; j; i, j = i+1, j-1 { // so reverse at the end
+		b[i], b[j] = b[j], b[i]
+	}
+	return string(b)
+}
+
+func Decode(s string) int64 {
+	var n int64
+	for _, ch := range s {
+		n = n*62 + int64(strings.IndexRune(Alphabet, ch))
+	}
+	return n
+}
+
+// ---------- 3. Time is passed in, so tests can move it ----------
+type Clock interface{ Now() int64 } // seconds
+
+type FakeClock struct{ t atomic.Int64 }
+
+func (c *FakeClock) Now() int64         { return c.t.Load() }
+func (c *FakeClock) Advance(secs int64) { c.t.Add(secs) }
+
+// ---------- 4. The entity: one short link ----------
+const Never int64 = -1
+
+type ShortURL struct {
+	Code, LongURL, Owner string
+	CreatedAt, ExpiresAt int64        // ExpiresAt == Never: lives forever
+	Custom               bool         // true when the user chose the code (an alias)
+	Clicks               atomic.Int64 // a counter that many goroutines can bump safely
+}
+
+func (u *ShortURL) Expired(now int64) bool { return u.ExpiresAt != Never &amp;&amp; now &gt;= u.ExpiresAt }
+
+// ---------- 5. Code generation: Strategy pattern ----------
+type CodeGenerator interface {
+	// attempt = 0, 1, 2 ... A generator that can collide must give a NEW code for a new attempt.
+	Generate(longURL string, attempt int) string
+}
+
+// Counter + base62: never repeats itself, short, but easy to guess.
+type CounterGenerator struct{ next atomic.Int64 }
+
+func NewCounterGenerator(start int64) *CounterGenerator {
+	g := &amp;CounterGenerator{}
+	g.next.Store(start)
+	return g
+}
+func (g *CounterGenerator) Generate(string, int) string { return Encode(g.next.Add(1) - 1) }
+
+// Hash of "url#attempt": the same URL gives the same first code; on a clash, try attempt + 1.
+// FNV-1a is a tiny hash, written by hand so Java, Go and C++ print the same codes.
+type HashGenerator struct{ Length int }
+
+func fnv1a(s string) uint64 {
+	h := uint64(0xcbf29ce484222325)
+	for i := 0; i &lt; len(s); i++ {
+		h ^= uint64(s[i])
+		h *= 0x100000001b3
+	}
+	return h
+}
+
+func (g HashGenerator) Generate(longURL string, attempt int) string {
+	n := fnv1a(longURL+"#"+strconv.Itoa(attempt)) &amp; 0x7fffffffffffffff // drop the sign bit
+	c := make([]byte, g.Length)
+	for i := g.Length - 1; i &gt;= 0; i-- { // keep the LOWEST base62 digits
+		c[i] = Alphabet[n%62]
+		n /= 62
+	}
+	return string(c)
+}
+
+// Random code: hard to guess; on a clash, just draw again.
+// xorshift64* is a tiny random number generator, written by hand so all three languages match.
+type RandomGenerator struct {
+	mu     sync.Mutex // one goroutine at a time
+	state  uint64
+	length int
+}
+
+func NewRandomGenerator(seed uint64, length int) *RandomGenerator {
+	return &amp;RandomGenerator{state: seed, length: length}
+}
+
+func (g *RandomGenerator) nextRandom() uint64 {
+	g.state ^= g.state &gt;&gt; 12
+	g.state ^= g.state &lt;&lt; 25
+	g.state ^= g.state &gt;&gt; 27
+	return g.state * 2685821657736338717
+}
+
+func (g *RandomGenerator) Generate(string, int) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	c := make([]byte, g.length)
+	for i := range c {
+		c[i] = Alphabet[(g.nextRandom()&gt;&gt;33)%62]
+	}
+	return string(c)
+}
+
+// FixedGenerator always gives the same code: proves retries are bounded.
+type FixedGenerator struct{}
+
+func (FixedGenerator) Generate(string, int) string { return "same" }
+
+// ---------- 6. Storage: Repository pattern ----------
+type URLRepository interface {
+	SaveIfAbsent(u *ShortURL) bool // the ONLY way to insert: true if we claimed u.Code
+	Find(code string) *ShortURL    // nil when missing
+	Delete(code string) bool
+	All() []*ShortURL
+}
+
+type InMemoryURLRepository struct {
+	mu     sync.RWMutex // many readers or one writer
+	byCode map[string]*ShortURL
+}
+
+func NewInMemoryURLRepository() *InMemoryURLRepository {
+	return &amp;InMemoryURLRepository{byCode: map[string]*ShortURL{}}
+}
+
+func (r *InMemoryURLRepository) SaveIfAbsent(u *ShortURL) bool {
+	r.mu.Lock() // check and insert under one lock: one atomic step
+	defer r.mu.Unlock()
+	if _, taken := r.byCode[u.Code]; taken {
+		return false
+	}
+	r.byCode[u.Code] = u
+	return true
+}
+
+func (r *InMemoryURLRepository) Find(code string) *ShortURL {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.byCode[code]
+}
+
+func (r *InMemoryURLRepository) Delete(code string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.byCode[code]
+	delete(r.byCode, code)
+	return ok
+}
+
+func (r *InMemoryURLRepository) All() []*ShortURL {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]*ShortURL, 0, len(r.byCode))
+	for _, u := range r.byCode {
+		out = append(out, u)
+	}
+	return out
+}
+
+// ---------- 7. Validation ----------
+var reserved = map[string]bool{"api": true, "admin": true, "login": true, "stats": true, "health": true}
+
+type URLValidator struct{ OwnHost string }
+
+// Normalize checks the URL and returns a clean copy: lower-case scheme and host, no #fragment.
+func (v URLValidator) Normalize(url string) (string, error) {
+	if url == "" || len(url) &gt; 2048 {
+		return "", fmt.Errorf("%w: empty or too long", ErrInvalidURL)
+	}
+	if strings.ContainsAny(url, " \t\r\n") {
+		return "", fmt.Errorf("%w: not a URL: %s", ErrInvalidURL, url)
+	}
+	sep := strings.Index(url, "://")
+	if sep &lt; 0 {
+		return "", fmt.Errorf("%w: not a URL: %s", ErrInvalidURL, url)
+	}
+	scheme := strings.ToLower(url[:sep])
+	if scheme != "http" &amp;&amp; scheme != "https" {
+		return "", fmt.Errorf("%w: only http/https: %s", ErrInvalidURL, url)
+	}
+	hostEnd := sep + 3
+	for hostEnd &lt; len(url) &amp;&amp; !strings.ContainsRune("/?#", rune(url[hostEnd])) {
+		hostEnd++
+	}
+	host := strings.ToLower(url[sep+3 : hostEnd])
+	if host == "" {
+		return "", fmt.Errorf("%w: no host: %s", ErrInvalidURL, url)
+	}
+	if host == v.OwnHost {
+		return "", fmt.Errorf("%w: would redirect to ourselves: %s", ErrInvalidURL, url)
+	}
+	rest := url[hostEnd:]
+	if i := strings.IndexByte(rest, '#'); i &gt;= 0 {
+		rest = rest[:i] // the browser never sends the #fragment
+	}
+	return scheme + "://" + host + rest, nil
+}
+
+func (v URLValidator) CheckAlias(alias string) error {
+	if len(alias) &lt; 3 || len(alias) &gt; 30 {
+		return fmt.Errorf("%w: alias must be 3-30 chars: %s", ErrInvalidURL, alias)
+	}
+	for _, ch := range alias {
+		ok := (ch &gt;= 'a' &amp;&amp; ch &lt;= 'z') || (ch &gt;= 'A' &amp;&amp; ch &lt;= 'Z') || (ch &gt;= '0' &amp;&amp; ch &lt;= '9') || ch == '_' || ch == '-'
+		if !ok {
+			return fmt.Errorf("%w: bad alias char: %s", ErrInvalidURL, alias)
+		}
+	}
+	if reserved[strings.ToLower(alias)] {
+		return fmt.Errorf("%w: reserved alias: %s", ErrInvalidURL, alias)
+	}
+	return nil
+}
+
+// ---------- 8. Click analytics: Observer pattern ----------
+type ClickListener interface{ OnClick(u *ShortURL, at int64) }
+
+type Outcome int
+
+const (
+	Found Outcome = iota
+	NotFound
+	Expired
+)
+
+func (o Outcome) String() string { return [...]string{"FOUND", "NOT_FOUND", "EXPIRED"}[o] }
+
+type Resolution struct {
+	Outcome Outcome
+	LongURL string
+}
+
+func (r Resolution) HTTPStatus() int {
+	if r.Outcome == Found {
+		return 302
+	}
+	if r.Outcome == Expired {
+		return 410
+	}
+	return 404
+}
+
+// ShortenRequest: optional fields. Go has no builder habit; a struct literal names the fields you set.
+type ShortenRequest struct {
+	LongURL, Alias, Owner string
+	TTL                   int64 // seconds; 0 = never expires
+}
+
+// ---------- 9. The service: a Facade over generator, repository, validator, clock, listeners ----------
+const MaxAttempts = 5
+
+type URLShortener struct {
+	baseURL   string
+	generator CodeGenerator
+	repo      URLRepository
+	validator URLValidator
+	clock     Clock
+	dedupe    bool
+	// dedupe index: (owner, url) -&gt; code. Keyed by owner too, so two people never share one link.
+	dedupeMu   sync.Mutex // guards codeByURL
+	codeByURL  map[string]string
+	listenMu   sync.RWMutex
+	listeners  []ClickListener
+	Collisions atomic.Int64
+}
+
+func NewURLShortener(ownHost string, g CodeGenerator, r URLRepository, c Clock, dedupe bool) *URLShortener {
+	return &amp;URLShortener{baseURL: "https://" + ownHost + "/", generator: g, repo: r,
+		validator: URLValidator{OwnHost: ownHost}, clock: c, dedupe: dedupe, codeByURL: map[string]string{}}
+}
+
+func (s *URLShortener) AddListener(l ClickListener) {
+	s.listenMu.Lock()
+	defer s.listenMu.Unlock()
+	s.listeners = append(s.listeners, l)
+}
+
+func (s *URLShortener) Link(u *ShortURL) string { return s.baseURL + u.Code }
+
+func (s *URLShortener) Shorten(req ShortenRequest) (*ShortURL, error) {
+	url, err := s.validator.Normalize(req.LongURL)
+	if err != nil {
+		return nil, err
+	}
+	owner := req.Owner
+	if owner == "" {
+		owner = "anonymous"
+	}
+	now := s.clock.Now()
+	exp := Never
+	if req.TTL &gt; 0 {
+		exp = now + req.TTL
+	}
+	if req.Alias != "" { // custom alias: claim it or fail, never pick another
+		if err := s.validator.CheckAlias(req.Alias); err != nil {
+			return nil, err
+		}
+		u := &amp;ShortURL{Code: req.Alias, LongURL: url, Owner: owner, CreatedAt: now, ExpiresAt: exp, Custom: true}
+		if !s.repo.SaveIfAbsent(u) {
+			return nil, fmt.Errorf("%w: %s", ErrAliasTaken, req.Alias)
+		}
+		return u, nil
+	}
+	if s.dedupe &amp;&amp; req.TTL == 0 { // same owner + same URL -&gt; same code
+		key := owner + "\x00" + url
+		s.dedupeMu.Lock() // look up and claim as one step
+		defer s.dedupeMu.Unlock()
+		if code, ok := s.codeByURL[key]; ok {
+			if old := s.repo.Find(code); old != nil {
+				return old, nil
+			}
+			delete(s.codeByURL, key) // its row is gone: forget it, make a new one
+		}
+		u, err := s.claim(url, owner, now, Never)
+		if err != nil {
+			return nil, err
+		}
+		s.codeByURL[key] = u.Code
+		return u, nil
+	}
+	return s.claim(url, owner, now, exp)
+}
+
+// claim generates a code and claims it in one atomic step; on a clash it tries the next attempt.
+func (s *URLShortener) claim(url, owner string, now, exp int64) (*ShortURL, error) {
+	for attempt := 0; attempt &lt; MaxAttempts; attempt++ {
+		u := &amp;ShortURL{Code: s.generator.Generate(url, attempt), LongURL: url, Owner: owner, CreatedAt: now, ExpiresAt: exp}
+		if s.repo.SaveIfAbsent(u) {
+			return u, nil // we won the code
+		}
+		s.Collisions.Add(1) // someone else holds it: retry
+	}
+	return nil, fmt.Errorf("%w: no free code after %d attempts", ErrShortener, MaxAttempts)
+}
+
+func (s *URLShortener) Resolve(code string) Resolution {
+	u := s.repo.Find(code)
+	if u == nil {
+		return Resolution{Outcome: NotFound}
+	}
+	now := s.clock.Now()
+	if u.Expired(now) {
+		return Resolution{Outcome: Expired} // checked on every read
+	}
+	u.Clicks.Add(1)
+	s.listenMu.RLock()
+	for _, l := range s.listeners {
+		l.OnClick(u, now)
+	}
+	s.listenMu.RUnlock()
+	return Resolution{Outcome: Found, LongURL: u.LongURL}
+}
+
+func (s *URLShortener) Delete(code, owner string) error {
+	s.dedupeMu.Lock() // so no Shorten sees a half-deleted link
+	defer s.dedupeMu.Unlock()
+	u := s.repo.Find(code)
+	if u == nil {
+		return fmt.Errorf("%w: no such code: %s", ErrShortener, code)
+	}
+	if u.Owner != owner {
+		return fmt.Errorf("%w: %s does not own %s", ErrNotOwner, owner, code)
+	}
+	key := u.Owner + "\x00" + u.LongURL
+	if s.codeByURL[key] == code {
+		delete(s.codeByURL, key)
+	}
+	s.repo.Delete(code)
+	return nil
+}
+
+func (s *URLShortener) PurgeExpired() int { // a cleanup job would call this every few minutes
+	now := s.clock.Now()
+	removed := 0
+	for _, u := range s.repo.All() {
+		if u.Expired(now) &amp;&amp; s.repo.Delete(u.Code) {
+			removed++
+		}
+	}
+	return removed
+}
+
+func (s *URLShortener) Clicks(code string) int64 {
+	if u := s.repo.Find(code); u != nil {
+		return u.Clicks.Load()
+	}
+	return 0
+}
+
+// TopK returns the k most clicked links; equal clicks are ordered by code so the output is stable.
+func (s *URLShortener) TopK(k int) []string {
+	list := s.repo.All()
+	sort.Slice(list, func(i, j int) bool {
+		ci, cj := list[i].Clicks.Load(), list[j].Clicks.Load()
+		if ci != cj {
+			return ci &gt; cj
+		}
+		return list[i].Code &lt; list[j].Code
+	})
+	var out []string
+	for i := 0; i &lt; k &amp;&amp; i &lt; len(list); i++ {
+		out = append(out, fmt.Sprintf("%s=%d", list[i].Code, list[i].Clicks.Load()))
+	}
+	return out
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// URL shortener, LLD version: one program, in memory. Pluggable code generation (counter, hash, random),
+// atomic "claim the code", custom aliases, expiry with an injected clock, click counts, thread safety. C++14.
+// This header is the design; main.cpp is the demo.
+#pragma once
+#include &lt;algorithm&gt;
+#include &lt;atomic&gt;
+#include &lt;cstdint&gt;
+#include &lt;cstdlib&gt;
+#include &lt;functional&gt;
+#include &lt;iostream&gt;
+#include &lt;memory&gt;
+#include &lt;set&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;unordered_map&gt;
+#include &lt;vector&gt;
+
+#ifdef HAVE_STD_MUTEX
+#include &lt;mutex&gt;
+#include &lt;thread&gt;
+using Mutex = std::mutex;
+using LockGuard = std::lock_guard&lt;std::mutex&gt;;   // locks now, unlocks at the end of the block
+#else
+struct Mutex { void lock() {} void unlock() {} };  // no-op stand-in with the same calls
+struct LockGuard { explicit LockGuard(Mutex&amp;) {} };
+#endif
+
+using std::string;
+
+// ---------- 1. Errors: one class per kind of failure ----------
+struct ShortenerError : std::runtime_error { using std::runtime_error::runtime_error; };
+struct InvalidUrl : ShortenerError { using ShortenerError::ShortenerError; };
+struct AliasTaken : ShortenerError { using ShortenerError::ShortenerError; };
+struct NotOwner : ShortenerError { using ShortenerError::ShortenerError; };
+
+// ---------- 2. Base62: write a number with 62 symbols (0-9, a-z, A-Z) ----------
+static const string ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+inline string encode(long long n) {
+    if (n == 0) return "0";
+    string s;
+    while (n &gt; 0) {
+        s.push_back(ALPHABET[n % 62]);   // lowest digit first
+        n /= 62;
+    }
+    std::reverse(s.begin(), s.end());    // so reverse at the end
+    return s;
+}
+
+inline long long decode(const string&amp; s) {
+    long long n = 0;
+    for (char ch : s) n = n * 62 + static_cast&lt;long long&gt;(ALPHABET.find(ch));
+    return n;
+}
+
+// ---------- 3. Time is passed in, so tests can move it ----------
+struct Clock {
+    virtual ~Clock() {}
+    virtual long long now() const = 0;   // seconds
+};
+struct FakeClock : Clock {
+    std::atomic&lt;long long&gt; t{0};
+    long long now() const override { return t.load(); }
+    void advance(long long seconds) { t += seconds; }
+};
+
+// ---------- 4. The entity: one short link ----------
+const long long NEVER = -1;
+struct ShortUrl {
+    string code, longUrl, owner;
+    long long createdAt, expiresAt;       // expiresAt == NEVER: lives forever
+    bool custom;                          // true when the user chose the code (an alias)
+    std::atomic&lt;long long&gt; clicks{0};     // a counter that many threads can bump safely
+    ShortUrl(string c, string url, string o, long long created, long long exp, bool cust)
+        : code(c), longUrl(url), owner(o), createdAt(created), expiresAt(exp), custom(cust) {}
+    bool expired(long long now) const { return expiresAt != NEVER &amp;&amp; now &gt;= expiresAt; }
+};
+using UrlPtr = std::shared_ptr&lt;ShortUrl&gt;;   // shared: the map and the caller may both hold it
+
+// ---------- 5. Code generation: Strategy pattern ----------
+struct CodeGenerator {
+    virtual ~CodeGenerator() {}
+    // attempt = 0, 1, 2 ... A generator that can collide must give a NEW code for a new attempt.
+    virtual string generate(const string&amp; longUrl, int attempt) = 0;
+};
+
+// Counter + base62: never repeats itself, short, but easy to guess.
+struct CounterGenerator : CodeGenerator {
+    std::atomic&lt;long long&gt; next;          // next++ is safe across threads
+    explicit CounterGenerator(long long start) : next(start) {}
+    string generate(const string&amp;, int) override { return encode(next++); }
+};
+
+// Hash of "url#attempt": the same URL gives the same first code; on a clash, try attempt + 1.
+// FNV-1a is a tiny hash, written by hand so Java, Go and C++ print the same codes.
+struct HashGenerator : CodeGenerator {
+    int length;
+    explicit HashGenerator(int len) : length(len) {}
+    static std::uint64_t fnv1a(const string&amp; s) {
+        std::uint64_t h = 0xcbf29ce484222325ULL;
+        for (unsigned char ch : s) {
+            h ^= ch;
+            h *= 0x100000001b3ULL;
+        }
+        return h;
+    }
+    string generate(const string&amp; longUrl, int attempt) override {
+        std::uint64_t n = fnv1a(longUrl + "#" + std::to_string(attempt)) &amp; 0x7fffffffffffffffULL;   // drop the sign bit
+        string c(length, '0');
+        for (int i = length - 1; i &gt;= 0; i--) {   // keep the LOWEST base62 digits
+            c[i] = ALPHABET[n % 62];
+            n /= 62;
+        }
+        return c;
+    }
+};
+
+// Random code: hard to guess; on a clash, just draw again.
+// xorshift64* is a tiny random number generator, written by hand so all three languages match.
+struct RandomGenerator : CodeGenerator {
+    Mutex mu;                             // one thread at a time
+    std::uint64_t state;
+    int length;
+    RandomGenerator(std::uint64_t seed, int len) : state(seed), length(len) {}
+    std::uint64_t nextRandom() {
+        state ^= state &gt;&gt; 12; state ^= state &lt;&lt; 25; state ^= state &gt;&gt; 27;
+        return state * 2685821657736338717ULL;
+    }
+    string generate(const string&amp;, int) override {
+        LockGuard g(mu);
+        string c(length, '0');
+        for (int i = 0; i &lt; length; i++) c[i] = ALPHABET[(nextRandom() &gt;&gt; 33) % 62];
+        return c;
+    }
+};
+
+// Always the same code: proves retries are bounded.
+struct FixedGenerator : CodeGenerator {
+    string generate(const string&amp;, int) override { return "same"; }
+};
+
+// ---------- 6. Storage: Repository pattern ----------
+struct UrlRepository {
+    virtual ~UrlRepository() {}
+    virtual bool saveIfAbsent(UrlPtr u) = 0;          // the ONLY way to insert: true if we claimed u-&gt;code
+    virtual UrlPtr find(const string&amp; code) = 0;      // nullptr when missing
+    virtual bool remove(const string&amp; code) = 0;
+    virtual std::vector&lt;UrlPtr&gt; all() = 0;
+};
+
+struct InMemoryUrlRepository : UrlRepository {
+    Mutex mu;
+    std::unordered_map&lt;string, UrlPtr&gt; byCode;
+    bool saveIfAbsent(UrlPtr u) override {
+        LockGuard g(mu);                                // check and insert under one lock: one atomic step
+        return byCode.emplace(u-&gt;code, u).second;       // emplace does nothing if the key exists
+    }
+    UrlPtr find(const string&amp; code) override {
+        LockGuard g(mu);
+        auto it = byCode.find(code);
+        return it == byCode.end() ? nullptr : it-&gt;second;
+    }
+    bool remove(const string&amp; code) override {
+        LockGuard g(mu);
+        return byCode.erase(code) &gt; 0;
+    }
+    std::vector&lt;UrlPtr&gt; all() override {
+        LockGuard g(mu);
+        std::vector&lt;UrlPtr&gt; out;
+        for (auto&amp; kv : byCode) out.push_back(kv.second);
+        return out;
+    }
+};
+
+// ---------- 7. Validation ----------
+inline string lower(string s) {
+    for (char&amp; ch : s) if (ch &gt;= 'A' &amp;&amp; ch &lt;= 'Z') ch = static_cast&lt;char&gt;(ch - 'A' + 'a');
+    return s;
+}
+
+struct UrlValidator {
+    string ownHost;
+    // Checks the URL and returns a clean copy: lower-case scheme and host, no #fragment.
+    string normalize(const string&amp; url) const {
+        if (url.empty() || url.size() &gt; 2048) throw InvalidUrl("empty or too long");
+        if (url.find_first_of(" \t\r\n") != string::npos) throw InvalidUrl("not a URL: " + url);
+        size_t sep = url.find("://");
+        if (sep == string::npos) throw InvalidUrl("not a URL: " + url);
+        string scheme = lower(url.substr(0, sep));
+        if (scheme != "http" &amp;&amp; scheme != "https") throw InvalidUrl("only http/https: " + url);
+        size_t hostEnd = sep + 3;
+        while (hostEnd &lt; url.size() &amp;&amp; string("/?#").find(url[hostEnd]) == string::npos) hostEnd++;
+        string host = lower(url.substr(sep + 3, hostEnd - sep - 3));
+        if (host.empty()) throw InvalidUrl("no host: " + url);
+        if (host == ownHost) throw InvalidUrl("would redirect to ourselves: " + url);
+        string rest = url.substr(hostEnd);
+        size_t hash = rest.find('#');
+        if (hash != string::npos) rest = rest.substr(0, hash);   // the browser never sends the #fragment
+        return scheme + "://" + host + rest;
+    }
+    void checkAlias(const string&amp; alias) const {
+        static const std::set&lt;string&gt; reserved = {"api", "admin", "login", "stats", "health"};
+        if (alias.size() &lt; 3 || alias.size() &gt; 30) throw InvalidUrl("alias must be 3-30 chars: " + alias);
+        for (char ch : alias) {
+            bool ok = (ch &gt;= 'a' &amp;&amp; ch &lt;= 'z') || (ch &gt;= 'A' &amp;&amp; ch &lt;= 'Z') || (ch &gt;= '0' &amp;&amp; ch &lt;= '9') || ch == '_' || ch == '-';
+            if (!ok) throw InvalidUrl("bad alias char: " + alias);
+        }
+        if (reserved.count(lower(alias))) throw InvalidUrl("reserved alias: " + alias);
+    }
+};
+
+// ---------- 8. Click analytics: Observer pattern ----------
+struct ClickListener {
+    virtual ~ClickListener() {}
+    virtual void onClick(const ShortUrl&amp; u, long long at) = 0;
+};
+
+enum class Outcome { FOUND, NOT_FOUND, EXPIRED };
+inline const char* name(Outcome o) { return o == Outcome::FOUND ? "FOUND" : o == Outcome::EXPIRED ? "EXPIRED" : "NOT_FOUND"; }
+struct Resolution {
+    Outcome outcome;
+    string longUrl;
+    int httpStatus() const {
+        if (outcome == Outcome::FOUND) return 302;
+        if (outcome == Outcome::EXPIRED) return 410;
+        return 404;
+    }
+};
+
+// Optional fields with small setters: ShortenRequest(url).withAlias("x").withTtl(60)
+struct ShortenRequest {
+    string longUrl, alias, owner = "anonymous";
+    long long ttl = NEVER;
+    explicit ShortenRequest(string url) : longUrl(url) {}
+    ShortenRequest&amp; withAlias(const string&amp; a) { alias = a; return *this; }
+    ShortenRequest&amp; withTtl(long long seconds) { ttl = seconds; return *this; }
+    ShortenRequest&amp; withOwner(const string&amp; o) { owner = o; return *this; }
+};
+
+// ---------- 9. The service: a Facade over generator, repository, validator, clock, listeners ----------
+class UrlShortener {
+public:
+    static const int MAX_ATTEMPTS = 5;
+    std::atomic&lt;long long&gt; collisions{0};
+
+    UrlShortener(const string&amp; ownHost, std::shared_ptr&lt;CodeGenerator&gt; g, std::shared_ptr&lt;UrlRepository&gt; r,
+                 const Clock&amp; c, bool dedupe)
+        : baseUrl_("https://" + ownHost + "/"), generator_(g), repo_(r), clock_(c), dedupe_(dedupe) {
+        validator_.ownHost = ownHost;
+    }
+    void addListener(ClickListener* l) { listeners_.push_back(l); }   // add listeners before any thread starts
+    string link(const UrlPtr&amp; u) const { return baseUrl_ + u-&gt;code; }
+
+    UrlPtr shorten(const ShortenRequest&amp; req) {
+        string url = validator_.normalize(req.longUrl);
+        long long now = clock_.now();
+        long long exp = req.ttl == NEVER ? NEVER : now + req.ttl;
+        if (!req.alias.empty()) {                       // custom alias: claim it or fail, never pick another
+            validator_.checkAlias(req.alias);
+            UrlPtr u = std::make_shared&lt;ShortUrl&gt;(req.alias, url, req.owner, now, exp, true);
+            if (!repo_-&gt;saveIfAbsent(u)) throw AliasTaken("alias taken: " + req.alias);
+            return u;
+        }
+        if (dedupe_ &amp;&amp; req.ttl == NEVER) {              // same owner + same URL -&gt; same code
+            string key = req.owner + '\0' + url;
+            LockGuard g(dedupeMu_);                     // look up and claim as one step
+            auto it = codeByUrl_.find(key);
+            if (it != codeByUrl_.end()) {
+                if (UrlPtr old = repo_-&gt;find(it-&gt;second)) return old;
+                codeByUrl_.erase(it);                   // its row is gone: forget it, make a new one
+            }
+            UrlPtr u = claim(url, req.owner, now, NEVER);
+            codeByUrl_[key] = u-&gt;code;
+            return u;
+        }
+        return claim(url, req.owner, now, exp);
+    }
+
+    Resolution resolve(const string&amp; code) {
+        UrlPtr u = repo_-&gt;find(code);
+        if (!u) return Resolution{Outcome::NOT_FOUND, ""};
+        long long now = clock_.now();
+        if (u-&gt;expired(now)) return Resolution{Outcome::EXPIRED, ""};   // checked on every read
+        u-&gt;clicks++;
+        for (ClickListener* l : listeners_) l-&gt;onClick(*u, now);
+        return Resolution{Outcome::FOUND, u-&gt;longUrl};
+    }
+
+    void remove(const string&amp; code, const string&amp; owner) {
+        LockGuard g(dedupeMu_);                         // so no shorten() sees a half-deleted link
+        UrlPtr u = repo_-&gt;find(code);
+        if (!u) throw ShortenerError("no such code: " + code);
+        if (u-&gt;owner != owner) throw NotOwner(owner + " does not own " + code);
+        auto it = codeByUrl_.find(u-&gt;owner + '\0' + u-&gt;longUrl);
+        if (it != codeByUrl_.end() &amp;&amp; it-&gt;second == code) codeByUrl_.erase(it);
+        repo_-&gt;remove(code);
+    }
+
+    int purgeExpired() {                                // a cleanup job would call this every few minutes
+        long long now = clock_.now();
+        int removed = 0;
+        for (const UrlPtr&amp; u : repo_-&gt;all())
+            if (u-&gt;expired(now) &amp;&amp; repo_-&gt;remove(u-&gt;code)) removed++;
+        return removed;
+    }
+
+    long long clicks(const string&amp; code) {
+        UrlPtr u = repo_-&gt;find(code);
+        return u ? u-&gt;clicks.load() : 0;
+    }
+
+    // The k most clicked links; equal clicks are ordered by code so the output is stable.
+    std::vector&lt;string&gt; topK(size_t k) {
+        std::vector&lt;UrlPtr&gt; list = repo_-&gt;all();
+        std::sort(list.begin(), list.end(), [](const UrlPtr&amp; x, const UrlPtr&amp; y) {
+            long long cx = x-&gt;clicks, cy = y-&gt;clicks;
+            if (cx != cy) return cx &gt; cy;
+            return x-&gt;code &lt; y-&gt;code;
+        });
+        std::vector&lt;string&gt; out;
+        for (size_t i = 0; i &lt; k &amp;&amp; i &lt; list.size(); i++)
+            out.push_back(list[i]-&gt;code + "=" + std::to_string(list[i]-&gt;clicks.load()));
+        return out;
+    }
+
+private:
+    string baseUrl_;
+    std::shared_ptr&lt;CodeGenerator&gt; generator_;
+    std::shared_ptr&lt;UrlRepository&gt; repo_;
+    const Clock&amp; clock_;
+    bool dedupe_;
+    UrlValidator validator_;
+    // dedupe index: (owner, url) -&gt; code. Keyed by owner too, so two people never share one link.
+    Mutex dedupeMu_;                                    // guards codeByUrl_
+    std::unordered_map&lt;string, string&gt; codeByUrl_;
+    std::vector&lt;ClickListener*&gt; listeners_;
+
+    // Generate a code and claim it in one atomic step; on a clash try the next attempt.
+    UrlPtr claim(const string&amp; url, const string&amp; owner, long long now, long long exp) {
+        for (int attempt = 0; attempt &lt; MAX_ATTEMPTS; attempt++) {
+            UrlPtr u = std::make_shared&lt;ShortUrl&gt;(generator_-&gt;generate(url, attempt), url, owner, now, exp, false);
+            if (repo_-&gt;saveIfAbsent(u)) return u;       // we won the code
+            collisions++;                               // someone else holds it: retry
+        }
+        throw ShortenerError("no free code after " + std::to_string(MAX_ATTEMPTS) + " attempts");
+    }
+};</code></pre>
+    </div>
+  </div>
+  <p>What this code does, part by part:</p>
+  <ul>
+    <li>Parts 1-4: the error types, base62, the clock, and the <code>ShortUrl</code> entity with its <code>expired(now)</code> check.</li>
+    <li>Part 5: the three generators behind one interface. Part 6: the repository, whose <code>saveIfAbsent</code> is the only insert.</li>
+    <li>Part 7: the validator normalizes URLs and checks aliases. Part 8: listeners, outcomes and the request object.</li>
+    <li>Part 9: <code>UrlShortener</code> ties it all together: <code>shorten</code> (alias, dedupe or plain claim), <code>resolve</code>, <code>delete</code>, <code>purgeExpired</code>, <code>topK</code>.</li>
+  </ul>
+  

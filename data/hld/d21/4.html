@@ -1,0 +1,365 @@
+
+        <h2>Data model</h2>
+        <h3>Raw click event (in Kafka, then object storage)</h3>
+<pre><code class="language-json">{
+  "click_id": "imp-991",            // = impression_id, the idempotency key
+  "ad_id": "ad-42",
+  "campaign_id": "cmp-7",
+  "advertiser_id": "adv-3",
+  "user_hash": "u_8f2c...",         // hashed, never the real user ID
+  "event_time": "2026-11-23T10:02:13.481Z",   // when the user clicked (event time)
+  "received_time": "2026-11-23T10:02:13.530Z",// when our server got it
+  "country": "IN",
+  "device": "android",
+  "ip_hash": "ip_51aa..."
+}</code></pre>
+        <h3>Counted tables (in an OLAP store)</h3>
+        <p>A <b>primary key</b> is the set of columns that names one row. Two writes with the same key touch the same row.</p>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Table</th><th>Primary key</th><th>Columns</th><th>Kept</th></tr></thead>
+            <tbody>
+              <tr><td><code>clicks_by_minute</code></td><td>(ad_id, window_start, country, device)</td><td>clicks, unique_users_sketch, is_final</td><td>30 days</td></tr>
+              <tr><td><code>clicks_by_hour</code></td><td>(ad_id, hour, country, device)</td><td>clicks, unique_users_sketch</td><td>2 years</td></tr>
+              <tr><td><code>clicks_by_day</code></td><td>(advertiser_id, campaign_id, ad_id, day)</td><td>clicks, spend</td><td>forever</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>The hour and day tables are <b>rollups</b>: the minute rows added up into bigger time boxes, so long charts read far fewer rows.</p>
+        <p><b>Why an OLAP store</b> (Apache Pinot, Apache Druid or ClickHouse) and not Postgres or Cassandra? Our queries look like "add up clicks for these ads over this time range, grouped by country". That means reading and adding many rows, filtered by time. Column-based OLAP stores are built for exactly that, and they can read directly from Kafka. Postgres (a normal row-based database) would struggle with the write rate and the large scans. Cassandra is great for "fetch this one key" but weak at free-form group-bys. The raw clicks go to object storage as Parquet/Iceberg files, for audits and the nightly recount.</p>
+        <div class="callout note"><p><b>Jargon check.</b> <b>Columnar</b> = the store keeps each column together on disk, so "add up clicks" reads only the clicks column and skips the rest. <b>Parquet</b> = a columnar <i>file format</i> (a file you can drop in S3). <b>Iceberg</b> = a table layer over many Parquet files that adds updates, snapshots and schema changes, so the files behave like one table. <b>unique_users_sketch</b> = a <b><a href="{{BASE}}interview/glossary#hyperloglog">HyperLogLog</a></b>: a ~12 KB structure that estimates "how many different users" to within about 1%. Two sketches can be merged (minute sketches add up to an hour sketch). Exact counts of different users would need to store every user ID.</p>
+          <p><b>More words you will meet below.</b> <b><a href="{{BASE}}interview/glossary#ttl">TTL</a></b> (time to live) = how long a stored item is kept before it is deleted automatically. <b>State</b> = the memory a Flink step keeps between events (seen click IDs, half-finished counts). <b>Keyed state</b> = that memory split by key (per ad, per click ID). <b>Checkpoint</b> = a saved copy of all state, taken every minute or so, so a crashed job can restart from it. <b>RocksDB</b> = a small key-value database that lives on each worker's local disk; Flink uses it to hold big state that does not fit in memory. <b>Task slot</b> = one unit of parallel work inside a Flink worker. <b>Savepoint</b> = a checkpoint you take by hand before an upgrade, so the new version starts from it. <b>Spark</b> = a batch engine that crunches big files in parallel. <b>MirrorMaker 2</b> = a tool that copies Kafka topics from one cluster to another, for example to another region.</p></div>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 250" role="img" aria-label="Row store keeps each row together; column store keeps each column together so a sum reads one column">
+            <rect class="zone" x="10" y="10" width="380" height="230"/><text class="zone-label" x="22" y="32">Row store (Postgres)</text>
+            <rect class="box svc" x="30" y="50" width="340" height="36"/><text class="label small mono" x="200" y="73">ad-42 | 10:02 | IN | android | 1251</text>
+            <rect class="box svc" x="30" y="94" width="340" height="36"/><text class="label small mono" x="200" y="117">ad-42 | 10:03 | IN | ios | 830</text>
+            <rect class="box svc" x="30" y="138" width="340" height="36"/><text class="label small mono" x="200" y="161">ad-7 | 10:02 | US | web | 77</text>
+            <text class="label small" x="200" y="200">a sum must read every whole row</text>
+            <text class="label bad" x="200" y="222">good for "change one row"</text>
+            <rect class="zone" x="410" y="10" width="380" height="230"/><text class="zone-label" x="422" y="32">Column store (OLAP)</text>
+            <rect class="box ghost" x="430" y="50" width="60" height="124"/><text class="label small" x="460" y="116">ad_id</text>
+            <rect class="box ghost" x="496" y="50" width="60" height="124"/><text class="label small" x="526" y="116">time</text>
+            <rect class="box ghost" x="562" y="50" width="60" height="124"/><text class="label small" x="592" y="116">country</text>
+            <rect class="box ghost" x="628" y="50" width="60" height="124"/><text class="label small" x="658" y="116">device</text>
+            <rect class="box active" x="694" y="50" width="76" height="124"/><text class="label small mono" x="732" y="80">1251</text><text class="label small mono" x="732" y="116">830</text><text class="label small mono" x="732" y="152">77</text>
+            <text class="label small" x="600" y="200">a sum reads only the green column</text>
+            <text class="label ok" x="600" y="222">packs small, reads fast</text>
+          </svg>
+          <figcaption>The same three rows stored two ways: a dashboard sum needs one column, so a column store reads far less disk.</figcaption>
+        </figure>
+        <p>Everyday example: you keep a running total of your monthly spending on a sticky note. If you <b>write</b> "March: 1,251" and then, unsure, write it again, the note still says 1,251. If instead you <b>add</b> 1,251 each time, writing twice gives 2,502. The first way is safe to repeat; the second is not.</p>
+        <p>The counted row's primary key matters for the same reason. If the stream job writes <code>(ad-42, 10:02, IN, android) = 1251</code> twice, an <b><a href="{{BASE}}interview/glossary#upsert">upsert</a></b> (overwrite by key) leaves 1251. An <b>increment</b> ("add to the counter") gives 2502. Choosing "write the full value by key" instead of "add to a counter" is one of the most important decisions on this page.</p>
+        <div class="callout note"><p><b>You might confuse this with...</b></p><ul>
+          <li><b>Upsert vs increment:</b> upsert = "set row K to 1251" (repeat it and nothing changes); increment = "add 1251 to row K" (repeat it and you double). They look alike but behave opposite on a retry.</li>
+          <li><b>Event time vs processing time:</b> event time = when the user tapped (stamped on the phone); processing time = when Flink saw it. Bills and replays need event time.</li>
+          <li><b>Dedup vs <a href="{{BASE}}interview/glossary#idempotent">idempotent</a> sink:</b> dedup removes duplicate <i>input</i> clicks; an idempotent <b>sink</b> (the step that writes results out) makes duplicate <i>output</i> writes harmless. You need both.</li>
+        </ul></div>
+
+        <figure class="diagram">
+          <svg viewBox="0 0 800 220" role="img" aria-label="Upsert by key is idempotent; increment is not">
+            <rect class="zone" x="10" y="10" width="380" height="200"/><text class="zone-label" x="22" y="32">UPSERT (safe to repeat)</text>
+            <rect class="box svc" x="20" y="50" width="185" height="44"/><text class="label small" x="112" y="72">set (ad-42,10:02)=1251</text>
+            <rect class="box svc" x="30" y="110" width="160" height="44"/><text class="label small" x="110" y="132">retry: same write</text>
+            <rect class="box active" x="230" y="80" width="140" height="56"/><text class="label ok" x="300" y="102">row = 1251</text><text class="label small" x="300" y="122">correct</text>
+            <path class="arrow" d="M205 72 L222 100"/><path class="arrow" d="M190 132 L222 116"/>
+            <rect class="zone" x="410" y="10" width="380" height="200"/><text class="zone-label" x="422" y="32">INCREMENT (not safe)</text>
+            <rect class="box svc" x="430" y="50" width="160" height="44"/><text class="label small" x="510" y="72">add 1251</text>
+            <rect class="box svc" x="430" y="110" width="160" height="44"/><text class="label small" x="510" y="132">retry: add 1251</text>
+            <rect class="box fail" x="620" y="80" width="165" height="56"/><text class="label bad" x="702" y="102">row = 2502</text><text class="label small" x="702" y="122">advertiser overbilled</text>
+            <path class="arrow" d="M590 72 L622 100"/><path class="arrow" d="M590 132 L622 116"/>
+            <text class="label small" x="400" y="190">every crash causes retries - make a retry harmless</text>
+          </svg>
+          <figcaption>Writing the whole value under a fixed key makes a retry harmless, while adding the value again double-counts.</figcaption>
+        </figure>
+
+        <h3>Try it: dedup, windows, watermark and upsert in one small program</h3>
+        <p>Before the big system, here is the whole idea in about 60 lines. Seven clicks on two toy ads arrive in a mixed-up order. One is a double tap. One arrives very late. The program counts per minute, closes each minute with a watermark of "newest time minus 30 seconds", and finally shows what happens when the results are written twice.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.*;
+
+public class ClickCounter {
+    // One click: its ID, which ad, and when it happened (seconds after 10:00:00)
+    record Click(String id, String ad, int time) {}
+
+    public static void main(String[] args) {
+        // Clicks in the order they ARRIVE (not always the order they happened)
+        List&lt;Click&gt; arriving = List.of(
+            new Click("c1", "teddy", 5),
+            new Click("c2", "robot", 20),
+            new Click("c1", "teddy", 5),    // double tap: same click ID again
+            new Click("c3", "teddy", 50),
+            new Click("c4", "robot", 70),
+            new Click("c5", "robot", 95),
+            new Click("c6", "teddy", 58));  // happened at 10:00:58, arrives last
+
+        Set&lt;String&gt; seen = new HashSet&lt;&gt;();                          // click IDs already counted
+        TreeMap&lt;Integer, TreeMap&lt;String, Integer&gt;&gt; open = new TreeMap&lt;&gt;(); // minute -&gt; (ad -&gt; count)
+        Map&lt;String, Integer&gt; board = new TreeMap&lt;&gt;();                // final counts, by key
+        int newest = 0;      // newest event time seen so far
+        int closedUpTo = 0;  // every window that ends at or before this time is closed
+
+        for (Click c : arriving) {
+            if (!seen.add(c.id())) {                  // dedup by click ID
+                System.out.println("skip duplicate " + c.id());
+                continue;
+            }
+            int minute = c.time() / 60;               // which 1-minute window
+            if (minute * 60 &lt; closedUpTo) {           // its window is already closed
+                System.out.println("late click " + c.id() + " -&gt; correction list");
+                continue;
+            }
+            open.computeIfAbsent(minute, m -&gt; new TreeMap&lt;&gt;()).merge(c.ad(), 1, Integer::sum);
+            newest = Math.max(newest, c.time());
+            int watermark = newest - 30;              // "I have seen everything up to here"
+            while (!open.isEmpty() &amp;&amp; (open.firstKey() + 1) * 60 &lt;= watermark) {
+                closedUpTo = (open.firstKey() + 1) * 60;
+                emit(open.pollFirstEntry(), board);
+            }
+        }
+        while (!open.isEmpty()) emit(open.pollFirstEntry(), board); // end of input: close the rest
+
+        // A crash makes us write the same results a second time.
+        Map&lt;String, Integer&gt; upsert = new TreeMap&lt;&gt;(), increment = new TreeMap&lt;&gt;();
+        for (int round = 0; round &lt; 2; round++) {
+            for (Map.Entry&lt;String, Integer&gt; e : board.entrySet()) {
+                upsert.put(e.getKey(), e.getValue());                     // set the value
+                increment.merge(e.getKey(), e.getValue(), Integer::sum);  // add the value
+            }
+        }
+        System.out.println("after a retry, upsert:    " + show(upsert));
+        System.out.println("after a retry, increment: " + show(increment));
+    }
+
+    static void emit(Map.Entry&lt;Integer, TreeMap&lt;String, Integer&gt;&gt; w, Map&lt;String, Integer&gt; board) {
+        StringBuilder line = new StringBuilder("window 10:0" + w.getKey() + " closed:");
+        for (Map.Entry&lt;String, Integer&gt; e : w.getValue().entrySet()) {
+            line.append(" ").append(e.getKey()).append("=").append(e.getValue());
+            board.put("10:0" + w.getKey() + " " + e.getKey(), e.getValue());
+        }
+        System.out.println(line);
+    }
+
+    static String show(Map&lt;String, Integer&gt; m) {
+        List&lt;String&gt; parts = new ArrayList&lt;&gt;();
+        for (Map.Entry&lt;String, Integer&gt; e : m.entrySet()) parts.add(e.getKey() + "=" + e.getValue());
+        return String.join(", ", parts);
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// Click is one ad click: its ID, which ad, and when it happened (seconds after 10:00:00).
+type Click struct {
+	ID   string
+	Ad   string
+	Time int
+}
+
+func main() {
+	// Clicks in the order they ARRIVE (not always the order they happened)
+	arriving := []Click{
+		{"c1", "teddy", 5},
+		{"c2", "robot", 20},
+		{"c1", "teddy", 5}, // double tap: same click ID again
+		{"c3", "teddy", 50},
+		{"c4", "robot", 70},
+		{"c5", "robot", 95},
+		{"c6", "teddy", 58}, // happened at 10:00:58, arrives last
+	}
+
+	seen := map[string]bool{}        // click IDs already counted
+	open := map[int]map[string]int{} // minute -&gt; (ad -&gt; count)
+	board := map[string]int{}        // final counts, by key
+	newest := 0                      // newest event time seen so far
+	closedUpTo := 0                  // every window that ends at or before this time is closed
+
+	for _, c := range arriving {
+		if seen[c.ID] { // dedup by click ID
+			fmt.Println("skip duplicate " + c.ID)
+			continue
+		}
+		seen[c.ID] = true
+		minute := c.Time / 60       // which 1-minute window
+		if minute*60 &lt; closedUpTo { // its window is already closed
+			fmt.Println("late click " + c.ID + " -&gt; correction list")
+			continue
+		}
+		if open[minute] == nil {
+			open[minute] = map[string]int{}
+		}
+		open[minute][c.Ad]++
+		if c.Time &gt; newest {
+			newest = c.Time
+		}
+		watermark := newest - 30 // "I have seen everything up to here"
+		for len(open) &gt; 0 &amp;&amp; (firstMinute(open)+1)*60 &lt;= watermark {
+			m := firstMinute(open)
+			closedUpTo = (m + 1) * 60
+			emit(m, open, board)
+		}
+	}
+	for len(open) &gt; 0 { // end of input: close the rest
+		emit(firstMinute(open), open, board)
+	}
+
+	// A crash makes us write the same results a second time.
+	upsert, increment := map[string]int{}, map[string]int{}
+	for round := 0; round &lt; 2; round++ {
+		for k, v := range board {
+			upsert[k] = v     // set the value
+			increment[k] += v // add the value
+		}
+	}
+	fmt.Println("after a retry, upsert:    " + show(upsert))
+	fmt.Println("after a retry, increment: " + show(increment))
+}
+
+func firstMinute(open map[int]map[string]int) int {
+	first := -1
+	for m := range open {
+		if first == -1 || m &lt; first {
+			first = m
+		}
+	}
+	return first
+}
+
+func emit(m int, open map[int]map[string]int, board map[string]int) {
+	line := fmt.Sprintf("window 10:0%d closed:", m)
+	for _, ad := range sortedKeys(open[m]) {
+		line += fmt.Sprintf(" %s=%d", ad, open[m][ad])
+		board[fmt.Sprintf("10:0%d %s", m, ad)] = open[m][ad]
+	}
+	fmt.Println(line)
+	delete(open, m)
+}
+
+func sortedKeys(m map[string]int) []string {
+	keys := []string{}
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func show(m map[string]int) string {
+	parts := []string{}
+	for _, k := range sortedKeys(m) {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, m[k]))
+	}
+	return strings.Join(parts, ", ")
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;set&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+using namespace std;
+
+// One click: its ID, which ad, and when it happened (seconds after 10:00:00)
+struct Click {
+    string id;
+    string ad;
+    int time;
+};
+
+typedef map&lt;int, map&lt;string, int&gt; &gt; Windows;  // minute -&gt; (ad -&gt; count)
+
+void emit(Windows&amp; open, map&lt;string, int&gt;&amp; board) {
+    int m = open.begin()-&gt;first;
+    string line = "window 10:0" + to_string(m) + " closed:";
+    for (auto&amp; e : open.begin()-&gt;second) {
+        line += " " + e.first + "=" + to_string(e.second);
+        board["10:0" + to_string(m) + " " + e.first] = e.second;
+    }
+    cout &lt;&lt; line &lt;&lt; "\n";
+    open.erase(open.begin());
+}
+
+string show(const map&lt;string, int&gt;&amp; m) {
+    string out;
+    for (auto&amp; e : m) {
+        if (!out.empty()) out += ", ";
+        out += e.first + "=" + to_string(e.second);
+    }
+    return out;
+}
+
+int main() {
+    // Clicks in the order they ARRIVE (not always the order they happened)
+    vector&lt;Click&gt; arriving = {
+        {"c1", "teddy", 5},
+        {"c2", "robot", 20},
+        {"c1", "teddy", 5},    // double tap: same click ID again
+        {"c3", "teddy", 50},
+        {"c4", "robot", 70},
+        {"c5", "robot", 95},
+        {"c6", "teddy", 58}};  // happened at 10:00:58, arrives last
+
+    set&lt;string&gt; seen;          // click IDs already counted
+    Windows open;              // windows that are still open
+    map&lt;string, int&gt; board;    // final counts, by key
+    int newest = 0;            // newest event time seen so far
+    int closedUpTo = 0;        // every window that ends at or before this time is closed
+
+    for (const Click&amp; c : arriving) {
+        if (!seen.insert(c.id).second) {      // dedup by click ID
+            cout &lt;&lt; "skip duplicate " &lt;&lt; c.id &lt;&lt; "\n";
+            continue;
+        }
+        int minute = c.time / 60;             // which 1-minute window
+        if (minute * 60 &lt; closedUpTo) {       // its window is already closed
+            cout &lt;&lt; "late click " &lt;&lt; c.id &lt;&lt; " -&gt; correction list\n";
+            continue;
+        }
+        open[minute][c.ad]++;
+        if (c.time &gt; newest) newest = c.time;
+        int watermark = newest - 30;          // "I have seen everything up to here"
+        while (!open.empty() &amp;&amp; (open.begin()-&gt;first + 1) * 60 &lt;= watermark) {
+            closedUpTo = (open.begin()-&gt;first + 1) * 60;
+            emit(open, board);
+        }
+    }
+    while (!open.empty()) emit(open, board);  // end of input: close the rest
+
+    // A crash makes us write the same results a second time.
+    map&lt;string, int&gt; upsert, increment;
+    for (int round = 0; round &lt; 2; round++) {
+        for (auto&amp; e : board) {
+            upsert[e.first] = e.second;       // set the value
+            increment[e.first] += e.second;   // add the value
+        }
+    }
+    cout &lt;&lt; "after a retry, upsert:    " &lt;&lt; show(upsert) &lt;&lt; "\n";
+    cout &lt;&lt; "after a retry, increment: " &lt;&lt; show(increment) &lt;&lt; "\n";
+    return 0;
+}</code></pre>
+  </div>
+</div>
+<pre class="terminal"><code>$ java ClickCounter.java      # or: go run main.go   or: g++ -std=c++14 click_counter.cpp &amp;&amp; ./a.out
+skip duplicate c1
+window 10:00 closed: robot=1 teddy=2
+late click c6 -&gt; correction list
+window 10:01 closed: robot=2
+after a retry, upsert:    10:00 robot=1, 10:00 teddy=2, 10:01 robot=2
+after a retry, increment: 10:00 robot=2, 10:00 teddy=4, 10:01 robot=4</code></pre>
+        <ul>
+          <li><code>seen</code> is the dedup memory. The second <code>c1</code> is already in it, so it is skipped.</li>
+          <li><code>c.time / 60</code> picks the window by <b>event time</b>: second 58 belongs to minute 10:00, whenever it arrives.</li>
+          <li><code>watermark = newest - 30</code>. When click <code>c5</code> (second 95) arrives, the watermark becomes 65. That is past 60, the end of the 10:00 window, so that window closes: robot=1, teddy=2.</li>
+          <li><code>c6</code> happened at second 58, but its window is already closed. It goes to the correction list instead of being lost or put in the wrong minute.</li>
+          <li>The last two lines write the results twice, as after a crash. The upsert table is unchanged; the increment table doubles every number.</li>
+        </ul>
+      

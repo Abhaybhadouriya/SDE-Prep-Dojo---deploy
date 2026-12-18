@@ -1,0 +1,1008 @@
+
+  <h2>The code, run</h2>
+  <p>One program per language races 8 threads on one seat with every strategy: <code>java/BookingDemo.java</code>, <code>go/demo/main.go</code> and <code>cpp/booking_demo.cpp</code> in <code>lld-code/lld-conc-booking/</code>. The naive version gives 8 winners (a gate forces the bad timing every time). Per-seat locks, striped locks and CAS give exactly one winner in 200 out of 200 rounds. Multi-seat booking with sorted locks never deadlocks. The version number stops ABA. The TTL hold rejects a late payment and sweeps abandoned holds.</p>
+  <p class="small"><b>How these were run.</b> Java 21 and Go 1.27 on Windows. The C++ needs a compiler with <code>std::thread</code>: we built it with <code>g++ -std=c++14 -O2 -Wall -pthread</code> (g++ 13.3) in WSL Ubuntu 24.04 (WSL = Windows Subsystem for Linux). The old MinGW.org g++ 6.3 on many Windows machines has no <code>std::thread</code> or <code>std::mutex</code>. All three print the same lines.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.LongSupplier;
+
+// Four ways to stop two users booking the same seat, raced by 8 threads.
+// Run: javac BookingDemo.java &amp;&amp; java BookingDemo
+public class BookingDemo {
+
+    interface SeatBooker {
+        boolean book(List&lt;String&gt; seats, String user);
+        String owner(String seat);
+    }
+
+    // ---- 0. Naive check-then-act (BROKEN). The barrier forces the bad timing every time.
+    static class NaiveBooker implements SeatBooker {
+        private final Map&lt;String, String&gt; owner = new HashMap&lt;&gt;();
+        private final CyclicBarrier gap;
+
+        NaiveBooker(CyclicBarrier gap) { this.gap = gap; }
+
+        public boolean book(List&lt;String&gt; seats, String user) {
+            String seat = seats.get(0);
+            synchronized (owner) {
+                if (owner.get(seat) != null) return false;       // check
+            }
+            try {
+                gap.await();                                     // test only: everyone has checked "free"
+            } catch (Exception e) {
+                return false;
+            }
+            synchronized (owner) {
+                owner.put(seat, user);                           // act (a lock here is too late!)
+            }
+            return true;
+        }
+
+        public String owner(String seat) {
+            synchronized (owner) { return owner.get(seat); }
+        }
+    }
+
+    // ---- 1. Pessimistic: one lock per seat; several seats are locked in sorted order (no deadlock).
+    static class PessimisticBooker implements SeatBooker {
+        private final ConcurrentHashMap&lt;String, ReentrantLock&gt; locks = new ConcurrentHashMap&lt;&gt;();
+        private final ConcurrentHashMap&lt;String, String&gt; owner = new ConcurrentHashMap&lt;&gt;();
+
+        public boolean book(List&lt;String&gt; seats, String user) {
+            List&lt;String&gt; sorted = new ArrayList&lt;&gt;(seats);
+            Collections.sort(sorted);                            // one fixed lock order: by seat id
+            List&lt;ReentrantLock&gt; held = new ArrayList&lt;&gt;();
+            try {
+                for (String s : sorted) {
+                    ReentrantLock l = locks.computeIfAbsent(s, k -&gt; new ReentrantLock()); // one lock per seat
+                    l.lock();
+                    held.add(l);
+                }
+                for (String s : sorted) {
+                    if (owner.containsKey(s)) return false;      // any seat taken: book none
+                }
+                for (String s : sorted) owner.put(s, user);
+                return true;
+            } finally {
+                for (int i = held.size() - 1; i &gt;= 0; i--) held.get(i).unlock();
+            }
+        }
+
+        public String owner(String seat) { return owner.get(seat); }
+    }
+
+    // ---- 1b. Lock striping: a fixed array of 16 locks; each seat maps to one by its hash.
+    static class StripedBooker implements SeatBooker {
+        private final ReentrantLock[] stripes = new ReentrantLock[16];
+        private final ConcurrentHashMap&lt;String, String&gt; owner = new ConcurrentHashMap&lt;&gt;();
+
+        StripedBooker() {
+            for (int i = 0; i &lt; stripes.length; i++) stripes[i] = new ReentrantLock();
+        }
+
+        private int stripe(String seat) { return Math.floorMod(seat.hashCode(), stripes.length); }
+
+        public boolean book(List&lt;String&gt; seats, String user) {
+            TreeSet&lt;Integer&gt; idx = new TreeSet&lt;&gt;();              // distinct stripes, sorted
+            for (String s : seats) idx.add(stripe(s));
+            List&lt;Integer&gt; order = new ArrayList&lt;&gt;(idx);
+            for (int i : order) stripes[i].lock();
+            try {
+                for (String s : seats) {
+                    if (owner.containsKey(s)) return false;
+                }
+                for (String s : seats) owner.put(s, user);
+                return true;
+            } finally {
+                for (int i = order.size() - 1; i &gt;= 0; i--) stripes[order.get(i)].unlock();
+            }
+        }
+
+        public String owner(String seat) { return owner.get(seat); }
+    }
+
+    // ---- 2. Optimistic: an immutable (version, owner) per seat, compare-and-set, no lock held.
+    record SeatState(long version, String owner) {}
+
+    static class OptimisticBooker implements SeatBooker {
+        final ConcurrentHashMap&lt;String, SeatState&gt; seats = new ConcurrentHashMap&lt;&gt;();
+        final AtomicInteger conflicts = new AtomicInteger();
+
+        OptimisticBooker(List&lt;String&gt; ids) {
+            for (String id : ids) seats.put(id, new SeatState(0, null));
+        }
+
+        public boolean book(List&lt;String&gt; ids, String user) {    // one seat, to keep it short
+            String id = ids.get(0);
+            while (true) {
+                SeatState cur = seats.get(id);                       // 1. read (with its version)
+                if (cur.owner() != null) return false;               // 2. business check
+                SeatState next = new SeatState(cur.version() + 1, user);
+                if (seats.replace(id, cur, next)) return true;       // 3. CAS: only if still equal to cur
+                conflicts.incrementAndGet();                         // 4. someone else won: read again
+            }
+        }
+
+        boolean cancel(String id, String user) {                    // owner gives the seat back
+            SeatState cur = seats.get(id);
+            if (!user.equals(cur.owner())) return false;
+            return seats.replace(id, cur, new SeatState(cur.version() + 1, null));
+        }
+
+        public String owner(String seat) { return seats.get(seat).owner(); }
+    }
+
+    // ---- 3. Temporary holds with a TTL (time to live): the BookMyShow / IRCTC flow.
+    record Hold(String id, String user, List&lt;String&gt; seats, long expiresAt) {}
+
+    static class HoldService {
+        private final LongSupplier clock;                // injected, so tests can move time
+        private final long ttl;
+        private final Map&lt;String, Hold&gt; holdBySeat = new HashMap&lt;&gt;();
+        private final Map&lt;String, Hold&gt; holds = new HashMap&lt;&gt;();
+        private final Set&lt;String&gt; booked = new HashSet&lt;&gt;();
+        private int nextId = 0;
+
+        HoldService(LongSupplier clock, long ttl) {
+            this.clock = clock;
+            this.ttl = ttl;
+        }
+
+        private boolean free(String seat, long now) {
+            if (booked.contains(seat)) return false;
+            Hold h = holdBySeat.get(seat);
+            return h == null || h.expiresAt() &lt;= now;    // an expired hold counts as free (lazy expiry)
+        }
+
+        private void remove(Hold h) {
+            holds.remove(h.id());
+            for (String s : h.seats()) holdBySeat.remove(s, h);
+        }
+
+        // Clean-up for abandoned checkouts; call it from a timer every minute.
+        synchronized int sweep() {
+            long now = clock.getAsLong();
+            List&lt;Hold&gt; expired = new ArrayList&lt;&gt;();
+            for (Hold h : holds.values()) {
+                if (h.expiresAt() &lt;= now) expired.add(h);
+            }
+            for (Hold h : expired) remove(h);
+            return expired.size();
+        }
+
+        synchronized int liveHolds() { return holds.size(); }
+
+        // One lock for the whole show: simple, and multi-seat holds cannot deadlock.
+        synchronized Hold hold(List&lt;String&gt; seats, String user) {
+            long now = clock.getAsLong();
+            for (String s : seats) {                     // tidy up expired holds on the seats we touch
+                Hold old = holdBySeat.get(s);
+                if (old != null &amp;&amp; old.expiresAt() &lt;= now) remove(old);
+            }
+            for (String s : seats) {
+                if (!free(s, now)) return null;          // null = not available
+            }
+            nextId++;
+            Hold h = new Hold("H" + nextId, user, List.copyOf(seats), now + ttl);
+            for (String s : seats) holdBySeat.put(s, h);
+            holds.put(h.id(), h);
+            return h;
+        }
+
+        // Called after the payment succeeds. Re-checks that the hold is still alive.
+        synchronized String confirm(String holdId) {
+            long now = clock.getAsLong();
+            Hold h = holds.get(holdId);
+            if (h == null) return "REJECTED (no live hold; refund the payment)";
+            remove(h);
+            if (h.expiresAt() &lt;= now) return "REJECTED (hold expired; refund the payment)";
+            booked.addAll(h.seats());
+            return "BOOKED " + h.seats() + " for " + h.user();
+        }
+    }
+
+    // ---- Race harness: 8 users try to book the same seats at the same instant.
+    static int race(SeatBooker b, List&lt;String&gt; seats, int users) throws InterruptedException {
+        CountDownLatch start = new CountDownLatch(1);
+        AtomicInteger winners = new AtomicInteger();
+        List&lt;Thread&gt; threads = new ArrayList&lt;&gt;();
+        for (int u = 0; u &lt; users; u++) {
+            String user = "user" + u;
+            Thread t = new Thread(() -&gt; {
+                try {
+                    start.await();                       // everyone starts together
+                } catch (InterruptedException e) {
+                    return;
+                }
+                if (b.book(seats, user)) winners.incrementAndGet();
+            });
+            threads.add(t);
+            t.start();
+        }
+        start.countDown();
+        for (Thread t : threads) t.join();
+        return winners.get();
+    }
+
+    public static void main(String[] args) throws Exception {
+        int users = 8, rounds = 200;
+        List&lt;String&gt; a1 = List.of("A1");
+        System.out.println("0) naive check-then-act : winners for seat A1 = "
+                + race(new NaiveBooker(new CyclicBarrier(users)), a1, users) + "  &lt;- DOUBLE BOOKING");
+
+        int bad = 0;
+        for (int r = 0; r &lt; rounds; r++) {
+            if (race(new PessimisticBooker(), a1, users) != 1) bad++;
+        }
+        System.out.println("1) per-seat lock        : " + rounds + " rounds, rounds with != 1 winner = " + bad);
+
+        PessimisticBooker multi = new PessimisticBooker();
+        boolean[] got = new boolean[2];
+        Thread alice = new Thread(() -&gt; got[0] = multi.book(List.of("A3", "A1", "A2"), "alice"));
+        Thread bob = new Thread(() -&gt; got[1] = multi.book(List.of("A2", "A4"), "bob"));
+        alice.start();
+        bob.start();
+        alice.join();
+        bob.join();
+        System.out.println("   multi-seat, sorted   : exactly one of alice/bob got A2? " + (got[0] != got[1])
+                + ", no deadlock");
+
+        bad = 0;
+        for (int r = 0; r &lt; rounds; r++) {
+            if (race(new StripedBooker(), a1, users) != 1) bad++;
+        }
+        System.out.println("1b) striped locks (16)  : " + rounds + " rounds, rounds with != 1 winner = " + bad);
+
+        bad = 0;
+        int conflicts = 0;
+        for (int r = 0; r &lt; rounds; r++) {
+            OptimisticBooker ob = new OptimisticBooker(a1);
+            if (race(ob, a1, users) != 1) bad++;
+            conflicts += ob.conflicts.get();
+        }
+        System.out.println("2) optimistic CAS       : " + rounds + " rounds, rounds with != 1 winner = " + bad
+                + ", CAS retries seen = " + (conflicts &gt; 0 ? "yes" : "none this run"));
+        OptimisticBooker ob = new OptimisticBooker(a1);
+        SeatState oldSnapshot = ob.seats.get("A1");              // carol looks at the seat: FREE, v0
+        ob.book(a1, "riya");                                     // v1, riya
+        ob.cancel("A1", "riya");                                 // v2, FREE again
+        boolean carol = ob.seats.replace("A1", oldSnapshot, new SeatState(1, "carol"));
+        System.out.println("   ABA check            : carol's old FREE v0 snapshot wins? " + carol
+                + " (seat is FREE again, but at v" + ob.seats.get("A1").version() + ")");
+
+        long[] now = {0};
+        HoldService hs = new HoldService(() -&gt; now[0], 300);    // holds last 300 s
+        Hold h1 = hs.hold(List.of("B5", "B6"), "alice");
+        System.out.println("3) t=0    alice holds B5,B6 until t=" + h1.expiresAt());
+        now[0] = 10;
+        System.out.println("   t=10   bob tries B6 -&gt; " + (hs.hold(List.of("B6"), "bob") != null ? "held" : "not available"));
+        now[0] = 301;
+        Hold h2 = hs.hold(List.of("B6"), "bob");
+        System.out.println("   t=301  alice's hold has expired; bob tries B6 -&gt; held as " + h2.id());
+        now[0] = 302;
+        System.out.println("   t=302  alice pays late: confirm(" + h1.id() + ") -&gt; " + hs.confirm(h1.id()));
+        System.out.println("   t=302  bob pays: confirm(" + h2.id() + ") -&gt; " + hs.confirm(h2.id()));
+        for (int i = 0; i &lt; 5; i++) hs.hold(List.of("C" + i), "u" + i);   // five checkouts, all abandoned
+        now[0] = 700;
+        System.out.println("   t=700  5 abandoned holds; sweep() removed " + hs.sweep() + ", live holds left = "
+                + hs.liveHolds());
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// Four ways to stop two users booking the same seat, raced by 8 goroutines.
+// Run: go run ./demo
+package main
+
+import (
+	"fmt"
+	"hash/fnv"
+	"sort"
+	"sync"
+	"sync/atomic"
+)
+
+type SeatBooker interface {
+	Book(seats []string, user string) bool
+}
+
+// ---- 0. Naive check-then-act (BROKEN). The gate forces the bad timing every time.
+type NaiveBooker struct {
+	mu    sync.Mutex
+	owner map[string]string
+	gap   *sync.WaitGroup // test only: a one-time gate that opens when everyone has checked
+}
+
+func (b *NaiveBooker) Book(seats []string, user string) bool {
+	seat := seats[0]
+	b.mu.Lock()
+	_, taken := b.owner[seat] // check
+	b.mu.Unlock()
+	if taken {
+		return false
+	}
+	b.gap.Done() // everyone has checked "free"
+	b.gap.Wait()
+	b.mu.Lock()
+	b.owner[seat] = user // act (a lock here is too late!)
+	b.mu.Unlock()
+	return true
+}
+
+// ---- 1. Pessimistic: one lock per seat; several seats are locked in sorted order (no deadlock).
+type PessimisticBooker struct {
+	locks sync.Map // seat -&gt; *sync.Mutex
+	mu    sync.Mutex
+	owner map[string]string
+}
+
+func NewPessimisticBooker() *PessimisticBooker {
+	return &amp;PessimisticBooker{owner: map[string]string{}}
+}
+
+func (b *PessimisticBooker) lockFor(seat string) *sync.Mutex {
+	l, _ := b.locks.LoadOrStore(seat, &amp;sync.Mutex{}) // one lock per seat, created once
+	return l.(*sync.Mutex)
+}
+
+func (b *PessimisticBooker) Book(seats []string, user string) bool {
+	sorted := append([]string{}, seats...)
+	sort.Strings(sorted) // one fixed lock order: by seat id
+	for _, s := range sorted {
+		b.lockFor(s).Lock()
+	}
+	defer func() {
+		for i := len(sorted) - 1; i &gt;= 0; i-- {
+			b.lockFor(sorted[i]).Unlock()
+		}
+	}()
+	b.mu.Lock() // guards the Go map itself (Go maps are not safe for parallel use)
+	defer b.mu.Unlock()
+	for _, s := range sorted {
+		if _, taken := b.owner[s]; taken {
+			return false // any seat taken: book none
+		}
+	}
+	for _, s := range sorted {
+		b.owner[s] = user
+	}
+	return true
+}
+
+// ---- 1b. Lock striping: a fixed array of 16 locks; each seat maps to one by its hash.
+type StripedBooker struct {
+	stripes [16]sync.Mutex
+	owner   sync.Map
+}
+
+func (b *StripedBooker) stripe(seat string) int {
+	h := fnv.New32a()
+	h.Write([]byte(seat))
+	return int(h.Sum32() % uint32(len(b.stripes)))
+}
+
+func (b *StripedBooker) Book(seats []string, user string) bool {
+	seen := map[int]bool{}
+	var order []int // distinct stripes, sorted
+	for _, s := range seats {
+		i := b.stripe(s)
+		if !seen[i] {
+			seen[i] = true
+			order = append(order, i)
+		}
+	}
+	sort.Ints(order)
+	for _, i := range order {
+		b.stripes[i].Lock()
+	}
+	defer func() {
+		for k := len(order) - 1; k &gt;= 0; k-- {
+			b.stripes[order[k]].Unlock()
+		}
+	}()
+	for _, s := range seats {
+		if _, taken := b.owner.Load(s); taken {
+			return false
+		}
+	}
+	for _, s := range seats {
+		b.owner.Store(s, user)
+	}
+	return true
+}
+
+// ---- 2. Optimistic: an immutable (version, owner) per seat, compare-and-set, no lock held.
+type SeatState struct {
+	Version int64
+	Owner   string // "" means free
+}
+
+type OptimisticBooker struct {
+	seats     sync.Map // seat -&gt; SeatState
+	conflicts atomic.Int64
+}
+
+func NewOptimisticBooker(ids []string) *OptimisticBooker {
+	b := &amp;OptimisticBooker{}
+	for _, id := range ids {
+		b.seats.Store(id, SeatState{})
+	}
+	return b
+}
+
+func (b *OptimisticBooker) Book(ids []string, user string) bool { // one seat, to keep it short
+	id := ids[0]
+	for {
+		v, _ := b.seats.Load(id)
+		cur := v.(SeatState) // 1. read (with its version)
+		if cur.Owner != "" { // 2. business check
+			return false
+		}
+		next := SeatState{Version: cur.Version + 1, Owner: user}
+		if b.seats.CompareAndSwap(id, cur, next) { // 3. CAS: only if still equal to cur
+			return true
+		}
+		b.conflicts.Add(1) // 4. someone else won: read again
+	}
+}
+
+func (b *OptimisticBooker) Cancel(id, user string) bool { // owner gives the seat back
+	v, _ := b.seats.Load(id)
+	cur := v.(SeatState)
+	if cur.Owner != user {
+		return false
+	}
+	return b.seats.CompareAndSwap(id, cur, SeatState{Version: cur.Version + 1})
+}
+
+// ---- 3. Temporary holds with a TTL (time to live): the BookMyShow / IRCTC flow.
+type Hold struct {
+	ID        string
+	User      string
+	Seats     []string
+	ExpiresAt int64
+}
+
+type HoldService struct {
+	mu         sync.Mutex   // one lock for the whole show
+	clock      func() int64 // injected, so tests can move time
+	ttl        int64
+	holdBySeat map[string]*Hold
+	holds      map[string]*Hold
+	booked     map[string]bool
+	nextID     int
+}
+
+func NewHoldService(clock func() int64, ttl int64) *HoldService {
+	return &amp;HoldService{clock: clock, ttl: ttl, holdBySeat: map[string]*Hold{},
+		holds: map[string]*Hold{}, booked: map[string]bool{}}
+}
+
+func (s *HoldService) free(seat string, now int64) bool {
+	if s.booked[seat] {
+		return false
+	}
+	h := s.holdBySeat[seat]
+	return h == nil || h.ExpiresAt &lt;= now // an expired hold counts as free (lazy expiry)
+}
+
+func (s *HoldService) remove(h *Hold) {
+	delete(s.holds, h.ID)
+	for _, seat := range h.Seats {
+		if s.holdBySeat[seat] == h {
+			delete(s.holdBySeat, seat)
+		}
+	}
+}
+
+// Sweep cleans up abandoned checkouts; call it from a timer every minute.
+func (s *HoldService) Sweep() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now, n := s.clock(), 0
+	for _, h := range s.holds {
+		if h.ExpiresAt &lt;= now {
+			s.remove(h) // deleting while ranging over a Go map is allowed
+			n++
+		}
+	}
+	return n
+}
+
+func (s *HoldService) LiveHolds() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.holds)
+}
+
+// Hold returns nil if any seat is not available.
+func (s *HoldService) Hold(seats []string, user string) *Hold {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.clock()
+	for _, seat := range seats { // tidy up expired holds on the seats we touch
+		if old := s.holdBySeat[seat]; old != nil &amp;&amp; old.ExpiresAt &lt;= now {
+			s.remove(old)
+		}
+	}
+	for _, seat := range seats {
+		if !s.free(seat, now) {
+			return nil
+		}
+	}
+	s.nextID++
+	h := &amp;Hold{ID: fmt.Sprintf("H%d", s.nextID), User: user, Seats: append([]string{}, seats...), ExpiresAt: now + s.ttl}
+	for _, seat := range seats {
+		s.holdBySeat[seat] = h
+	}
+	s.holds[h.ID] = h
+	return h
+}
+
+// Confirm is called after the payment succeeds. It re-checks that the hold is still alive.
+func (s *HoldService) Confirm(holdID string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.clock()
+	h := s.holds[holdID]
+	if h == nil {
+		return "REJECTED (no live hold; refund the payment)"
+	}
+	s.remove(h)
+	if h.ExpiresAt &lt;= now {
+		return "REJECTED (hold expired; refund the payment)"
+	}
+	for _, seat := range h.Seats {
+		s.booked[seat] = true
+	}
+	return fmt.Sprintf("BOOKED %v for %s", h.Seats, h.User)
+}
+
+// ---- Race harness: 8 users try to book the same seats at the same instant.
+func race(b SeatBooker, seats []string, users int) int {
+	start := make(chan struct{})
+	var winners atomic.Int64
+	var wg sync.WaitGroup
+	for u := 0; u &lt; users; u++ {
+		wg.Add(1)
+		go func(user string) {
+			defer wg.Done()
+			&lt;-start // everyone starts together
+			if b.Book(seats, user) {
+				winners.Add(1)
+			}
+		}(fmt.Sprintf("user%d", u))
+	}
+	close(start)
+	wg.Wait()
+	return int(winners.Load())
+}
+
+func main() {
+	users, rounds := 8, 200
+	a1 := []string{"A1"}
+	gap := &amp;sync.WaitGroup{}
+	gap.Add(users)
+	fmt.Printf("0) naive check-then-act : winners for seat A1 = %d  &lt;- DOUBLE BOOKING\n",
+		race(&amp;NaiveBooker{owner: map[string]string{}, gap: gap}, a1, users))
+
+	bad := 0
+	for r := 0; r &lt; rounds; r++ {
+		if race(NewPessimisticBooker(), a1, users) != 1 {
+			bad++
+		}
+	}
+	fmt.Printf("1) per-seat lock        : %d rounds, rounds with != 1 winner = %d\n", rounds, bad)
+
+	multi := NewPessimisticBooker()
+	var got [2]bool
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); got[0] = multi.Book([]string{"A3", "A1", "A2"}, "alice") }()
+	go func() { defer wg.Done(); got[1] = multi.Book([]string{"A2", "A4"}, "bob") }()
+	wg.Wait()
+	fmt.Printf("   multi-seat, sorted   : exactly one of alice/bob got A2? %v, no deadlock\n", got[0] != got[1])
+
+	bad = 0
+	for r := 0; r &lt; rounds; r++ {
+		if race(&amp;StripedBooker{}, a1, users) != 1 {
+			bad++
+		}
+	}
+	fmt.Printf("1b) striped locks (16)  : %d rounds, rounds with != 1 winner = %d\n", rounds, bad)
+
+	bad = 0
+	var conflicts int64
+	for r := 0; r &lt; rounds; r++ {
+		ob := NewOptimisticBooker(a1)
+		if race(ob, a1, users) != 1 {
+			bad++
+		}
+		conflicts += ob.conflicts.Load()
+	}
+	seen := "none this run"
+	if conflicts &gt; 0 {
+		seen = "yes"
+	}
+	fmt.Printf("2) optimistic CAS       : %d rounds, rounds with != 1 winner = %d, CAS retries seen = %s\n", rounds, bad, seen)
+	ob := NewOptimisticBooker(a1)
+	v, _ := ob.seats.Load("A1")
+	oldSnapshot := v.(SeatState) // carol looks at the seat: FREE, v0
+	ob.Book(a1, "riya")          // v1, riya
+	ob.Cancel("A1", "riya")      // v2, FREE again
+	carol := ob.seats.CompareAndSwap("A1", oldSnapshot, SeatState{Version: 1, Owner: "carol"})
+	v, _ = ob.seats.Load("A1")
+	fmt.Printf("   ABA check            : carol's old FREE v0 snapshot wins? %v (seat is FREE again, but at v%d)\n",
+		carol, v.(SeatState).Version)
+
+	var now int64
+	hs := NewHoldService(func() int64 { return now }, 300) // holds last 300 s
+	h1 := hs.Hold([]string{"B5", "B6"}, "alice")
+	fmt.Printf("3) t=0    alice holds B5,B6 until t=%d\n", h1.ExpiresAt)
+	now = 10
+	answer := "not available"
+	if hs.Hold([]string{"B6"}, "bob") != nil {
+		answer = "held"
+	}
+	fmt.Println("   t=10   bob tries B6 -&gt; " + answer)
+	now = 301
+	h2 := hs.Hold([]string{"B6"}, "bob")
+	fmt.Println("   t=301  alice's hold has expired; bob tries B6 -&gt; held as " + h2.ID)
+	now = 302
+	fmt.Printf("   t=302  alice pays late: confirm(%s) -&gt; %s\n", h1.ID, hs.Confirm(h1.ID))
+	fmt.Printf("   t=302  bob pays: confirm(%s) -&gt; %s\n", h2.ID, hs.Confirm(h2.ID))
+	for i := 0; i &lt; 5; i++ {
+		hs.Hold([]string{fmt.Sprintf("C%d", i)}, fmt.Sprintf("u%d", i)) // five checkouts, all abandoned
+	}
+	now = 700
+	fmt.Printf("   t=700  5 abandoned holds; sweep() removed %d, live holds left = %d\n", hs.Sweep(), hs.LiveHolds())
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Four ways to stop two users booking the same seat, raced by 8 threads (C++14).
+// Build: g++ -std=c++14 -O2 -Wall -pthread booking_demo.cpp -o booking_demo &amp;&amp; ./booking_demo
+// Needs a g++ with std::thread (Linux, WSL, or MinGW-w64 "posix"); the old MinGW.org g++ 6.3 has none.
+#include &lt;algorithm&gt;
+#include &lt;array&gt;
+#include &lt;atomic&gt;
+#include &lt;condition_variable&gt;
+#include &lt;cstdint&gt;
+#include &lt;functional&gt;
+#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;mutex&gt;
+#include &lt;set&gt;
+#include &lt;string&gt;
+#include &lt;thread&gt;
+#include &lt;vector&gt;
+
+using Seats = std::vector&lt;std::string&gt;;
+
+class SeatBooker {
+public:
+    virtual ~SeatBooker() {}
+    virtual bool book(const Seats&amp; seats, const std::string&amp; user) = 0;
+};
+
+// A one-shot "wait until N threads arrive" gate (C++14 has no std::latch).
+class Latch {
+public:
+    explicit Latch(int n) : count_(n) {}
+    void arriveAndWait() {
+        std::unique_lock&lt;std::mutex&gt; lk(m_);
+        if (--count_ == 0) cv_.notify_all();
+        cv_.wait(lk, [this] { return count_ &lt;= 0; });
+    }
+private:
+    std::mutex m_;
+    std::condition_variable cv_;
+    int count_;
+};
+
+// ---- 0. Naive check-then-act (BROKEN). The gate forces the bad timing every time.
+class NaiveBooker : public SeatBooker {
+public:
+    explicit NaiveBooker(int users) : gap_(users) {}
+    bool book(const Seats&amp; seats, const std::string&amp; user) override {
+        const std::string&amp; seat = seats[0];
+        {
+            std::lock_guard&lt;std::mutex&gt; g(mu_);
+            if (owner_.count(seat)) return false;      // check
+        }
+        gap_.arriveAndWait();                          // test only: everyone has checked "free"
+        std::lock_guard&lt;std::mutex&gt; g(mu_);
+        owner_[seat] = user;                           // act (a lock here is too late!)
+        return true;
+    }
+private:
+    std::mutex mu_;
+    std::map&lt;std::string, std::string&gt; owner_;
+    Latch gap_;
+};
+
+// ---- 1. Pessimistic: one lock per seat; several seats are locked in sorted order (no deadlock).
+class PessimisticBooker : public SeatBooker {
+public:
+    bool book(const Seats&amp; seats, const std::string&amp; user) override {
+        Seats sorted = seats;
+        std::sort(sorted.begin(), sorted.end());      // one fixed lock order: by seat id
+        std::vector&lt;std::mutex*&gt; held;
+        for (const auto&amp; s : sorted) {
+            std::mutex* l = lockFor(s);
+            l-&gt;lock();
+            held.push_back(l);
+        }
+        bool ok = true;
+        {
+            std::lock_guard&lt;std::mutex&gt; g(mapMu_);     // guards the std::map itself
+            for (const auto&amp; s : sorted)
+                if (owner_.count(s)) ok = false;       // any seat taken: book none
+            if (ok)
+                for (const auto&amp; s : sorted) owner_[s] = user;
+        }
+        for (auto it = held.rbegin(); it != held.rend(); ++it) (*it)-&gt;unlock();
+        return ok;
+    }
+private:
+    std::mutex* lockFor(const std::string&amp; seat) {     // one lock per seat, created once
+        std::lock_guard&lt;std::mutex&gt; g(mapMu_);
+        auto&amp; p = locks_[seat];
+        if (!p) p.reset(new std::mutex);
+        return p.get();
+    }
+    std::mutex mapMu_;
+    std::map&lt;std::string, std::unique_ptr&lt;std::mutex&gt;&gt; locks_;
+    std::map&lt;std::string, std::string&gt; owner_;
+};
+
+// ---- 1b. Lock striping: a fixed array of 16 locks; each seat maps to one by its hash.
+class StripedBooker : public SeatBooker {
+public:
+    bool book(const Seats&amp; seats, const std::string&amp; user) override {
+        std::set&lt;size_t&gt; idx;                          // distinct stripes, sorted
+        for (const auto&amp; s : seats) idx.insert(std::hash&lt;std::string&gt;()(s) % stripes_.size());
+        std::vector&lt;size_t&gt; order(idx.begin(), idx.end());
+        for (size_t i : order) stripes_[i].lock();
+        bool ok = true;
+        {
+            std::lock_guard&lt;std::mutex&gt; g(mapMu_);
+            for (const auto&amp; s : seats)
+                if (owner_.count(s)) ok = false;
+            if (ok)
+                for (const auto&amp; s : seats) owner_[s] = user;
+        }
+        for (auto it = order.rbegin(); it != order.rend(); ++it) stripes_[*it].unlock();
+        return ok;
+    }
+private:
+    std::array&lt;std::mutex, 16&gt; stripes_;
+    std::mutex mapMu_;
+    std::map&lt;std::string, std::string&gt; owner_;
+};
+
+// ---- 2. Optimistic: one 64-bit word per seat = [version:32 | owner id:32], compare-and-set.
+const uint32_t FREE = 0;
+uint64_t pack(uint32_t version, uint32_t owner) { return (uint64_t(version) &lt;&lt; 32) | owner; }
+uint32_t versionOf(uint64_t w) { return uint32_t(w &gt;&gt; 32); }
+uint32_t ownerOf(uint64_t w) { return uint32_t(w); }
+
+class OptimisticBooker : public SeatBooker {
+public:
+    std::atomic&lt;uint64_t&gt; seat{pack(0, FREE)};         // one seat, to keep it short
+    std::atomic&lt;int&gt; conflicts{0};
+
+    bool book(const Seats&amp;, const std::string&amp; user) override {
+        uint32_t id = uint32_t(std::stoul(user.substr(4))) + 1;    // "user3" -&gt; owner id 4
+        uint64_t cur = seat.load();                                // 1. read (with its version)
+        for (;;) {
+            if (ownerOf(cur) != FREE) return false;                // 2. business check
+            uint64_t next = pack(versionOf(cur) + 1, id);
+            if (seat.compare_exchange_strong(cur, next)) return true;   // 3. CAS: only if still cur
+            ++conflicts;                                           // 4. lost: cur now holds the new value
+        }
+    }
+    bool cancel(uint32_t owner) {                                  // owner gives the seat back
+        uint64_t cur = seat.load();
+        if (ownerOf(cur) != owner) return false;
+        return seat.compare_exchange_strong(cur, pack(versionOf(cur) + 1, FREE));
+    }
+};
+
+// ---- 3. Temporary holds with a TTL (time to live): the BookMyShow / IRCTC flow.
+struct Hold {
+    std::string id, user;
+    Seats seats;
+    long expiresAt;
+};
+
+class HoldService {
+public:
+    HoldService(std::function&lt;long()&gt; clock, long ttl) : clock_(clock), ttl_(ttl) {}
+
+    // Clean-up for abandoned checkouts; call it from a timer every minute.
+    int sweep() {
+        std::lock_guard&lt;std::mutex&gt; g(mu_);
+        long now = clock_();
+        std::vector&lt;std::shared_ptr&lt;Hold&gt;&gt; expired;
+        for (auto&amp; kv : holds_)
+            if (kv.second-&gt;expiresAt &lt;= now) expired.push_back(kv.second);
+        for (auto&amp; h : expired) remove(h);
+        return (int)expired.size();
+    }
+    int liveHolds() {
+        std::lock_guard&lt;std::mutex&gt; g(mu_);
+        return (int)holds_.size();
+    }
+    // One lock for the whole show. Returns nullptr if any seat is not available.
+    std::shared_ptr&lt;Hold&gt; hold(const Seats&amp; seats, const std::string&amp; user) {
+        std::lock_guard&lt;std::mutex&gt; g(mu_);
+        long now = clock_();
+        for (const auto&amp; s : seats) {                  // tidy up expired holds on the seats we touch
+            auto it = holdBySeat_.find(s);
+            if (it != holdBySeat_.end() &amp;&amp; it-&gt;second-&gt;expiresAt &lt;= now) remove(it-&gt;second);
+        }
+        for (const auto&amp; s : seats)
+            if (!isFree(s, now)) return nullptr;
+        auto h = std::make_shared&lt;Hold&gt;(Hold{"H" + std::to_string(++nextId_), user, seats, now + ttl_});
+        for (const auto&amp; s : seats) holdBySeat_[s] = h;
+        holds_[h-&gt;id] = h;
+        return h;
+    }
+    // Called after the payment succeeds. Re-checks that the hold is still alive.
+    std::string confirm(const std::string&amp; holdId) {
+        std::lock_guard&lt;std::mutex&gt; g(mu_);
+        long now = clock_();
+        auto it = holds_.find(holdId);
+        if (it == holds_.end()) return "REJECTED (no live hold; refund the payment)";
+        std::shared_ptr&lt;Hold&gt; h = it-&gt;second;
+        remove(h);
+        if (h-&gt;expiresAt &lt;= now) return "REJECTED (hold expired; refund the payment)";
+        std::string list;
+        for (const auto&amp; s : h-&gt;seats) {
+            booked_.insert(s);
+            list += (list.empty() ? "" : ", ") + s;
+        }
+        return "BOOKED [" + list + "] for " + h-&gt;user;
+    }
+
+private:
+    bool isFree(const std::string&amp; seat, long now) {
+        if (booked_.count(seat)) return false;
+        auto it = holdBySeat_.find(seat);
+        return it == holdBySeat_.end() || it-&gt;second-&gt;expiresAt &lt;= now;   // expired = free (lazy expiry)
+    }
+    void remove(std::shared_ptr&lt;Hold&gt; h) {             // by value: keeps h alive while we erase it
+        holds_.erase(h-&gt;id);
+        for (const auto&amp; s : h-&gt;seats) {
+            auto it = holdBySeat_.find(s);
+            if (it != holdBySeat_.end() &amp;&amp; it-&gt;second == h) holdBySeat_.erase(it);
+        }
+    }
+    std::mutex mu_;
+    std::function&lt;long()&gt; clock_;                      // injected, so tests can move time
+    long ttl_;
+    int nextId_ = 0;
+    std::map&lt;std::string, std::shared_ptr&lt;Hold&gt;&gt; holdBySeat_, holds_;
+    std::set&lt;std::string&gt; booked_;
+};
+
+// ---- Race harness: 8 users try to book the same seats at the same instant.
+int race(SeatBooker&amp; b, const Seats&amp; seats, int users) {
+    std::atomic&lt;bool&gt; go{false};
+    std::atomic&lt;int&gt; winners{0};
+    std::vector&lt;std::thread&gt; threads;
+    for (int u = 0; u &lt; users; ++u) {
+        threads.emplace_back([&amp;, u] {
+            while (!go) std::this_thread::yield();     // everyone starts together
+            if (b.book(seats, "user" + std::to_string(u))) ++winners;
+        });
+    }
+    go = true;
+    for (auto&amp; t : threads) t.join();
+    return winners;
+}
+
+int main() {
+    const int users = 8, rounds = 200;
+    const Seats a1 = {"A1"};
+    NaiveBooker naive(users);
+    std::cout &lt;&lt; "0) naive check-then-act : winners for seat A1 = " &lt;&lt; race(naive, a1, users)
+              &lt;&lt; "  &lt;- DOUBLE BOOKING\n";
+
+    int bad = 0;
+    for (int r = 0; r &lt; rounds; ++r) {
+        PessimisticBooker pb;
+        if (race(pb, a1, users) != 1) ++bad;
+    }
+    std::cout &lt;&lt; "1) per-seat lock        : " &lt;&lt; rounds &lt;&lt; " rounds, rounds with != 1 winner = " &lt;&lt; bad &lt;&lt; "\n";
+
+    PessimisticBooker multi;
+    bool got[2] = {false, false};
+    std::thread alice([&amp;] { got[0] = multi.book({"A3", "A1", "A2"}, "alice"); });
+    std::thread bob([&amp;] { got[1] = multi.book({"A2", "A4"}, "bob"); });
+    alice.join();
+    bob.join();
+    std::cout &lt;&lt; "   multi-seat, sorted   : exactly one of alice/bob got A2? " &lt;&lt; std::boolalpha
+              &lt;&lt; (got[0] != got[1]) &lt;&lt; ", no deadlock\n";
+
+    bad = 0;
+    for (int r = 0; r &lt; rounds; ++r) {
+        StripedBooker sb;
+        if (race(sb, a1, users) != 1) ++bad;
+    }
+    std::cout &lt;&lt; "1b) striped locks (16)  : " &lt;&lt; rounds &lt;&lt; " rounds, rounds with != 1 winner = " &lt;&lt; bad &lt;&lt; "\n";
+
+    bad = 0;
+    int conflicts = 0;
+    for (int r = 0; r &lt; rounds; ++r) {
+        OptimisticBooker ob;
+        if (race(ob, a1, users) != 1) ++bad;
+        conflicts += ob.conflicts;
+    }
+    std::cout &lt;&lt; "2) optimistic CAS       : " &lt;&lt; rounds &lt;&lt; " rounds, rounds with != 1 winner = " &lt;&lt; bad
+              &lt;&lt; ", CAS retries seen = " &lt;&lt; (conflicts &gt; 0 ? "yes" : "none this run") &lt;&lt; "\n";
+    OptimisticBooker ob;
+    uint64_t oldSnapshot = ob.seat.load();             // carol looks at the seat: FREE, v0
+    ob.book(a1, "user0");                              // v1, owner 1 (riya)
+    ob.cancel(1);                                      // v2, FREE again
+    bool carol = ob.seat.compare_exchange_strong(oldSnapshot, pack(1, 99));
+    std::cout &lt;&lt; "   ABA check            : carol's old FREE v0 snapshot wins? " &lt;&lt; carol
+              &lt;&lt; " (seat is FREE again, but at v" &lt;&lt; versionOf(ob.seat.load()) &lt;&lt; ")\n";
+
+    long now = 0;
+    HoldService hs([&amp;now] { return now; }, 300);       // holds last 300 s
+    auto h1 = hs.hold({"B5", "B6"}, "alice");
+    std::cout &lt;&lt; "3) t=0    alice holds B5,B6 until t=" &lt;&lt; h1-&gt;expiresAt &lt;&lt; "\n";
+    now = 10;
+    std::cout &lt;&lt; "   t=10   bob tries B6 -&gt; " &lt;&lt; (hs.hold({"B6"}, "bob") ? "held" : "not available") &lt;&lt; "\n";
+    now = 301;
+    auto h2 = hs.hold({"B6"}, "bob");
+    std::cout &lt;&lt; "   t=301  alice's hold has expired; bob tries B6 -&gt; held as " &lt;&lt; h2-&gt;id &lt;&lt; "\n";
+    now = 302;
+    std::cout &lt;&lt; "   t=302  alice pays late: confirm(" &lt;&lt; h1-&gt;id &lt;&lt; ") -&gt; " &lt;&lt; hs.confirm(h1-&gt;id) &lt;&lt; "\n";
+    std::cout &lt;&lt; "   t=302  bob pays: confirm(" &lt;&lt; h2-&gt;id &lt;&lt; ") -&gt; " &lt;&lt; hs.confirm(h2-&gt;id) &lt;&lt; "\n";
+    for (int i = 0; i &lt; 5; ++i) hs.hold({"C" + std::to_string(i)}, "u" + std::to_string(i));   // abandoned
+    now = 700;
+    int removed = hs.sweep();
+    std::cout &lt;&lt; "   t=700  5 abandoned holds; sweep() removed " &lt;&lt; removed &lt;&lt; ", live holds left = "
+              &lt;&lt; hs.liveHolds() &lt;&lt; "\n";
+    return 0;
+}</code></pre>
+    </div>
+  </div>
+<pre class="terminal"><code>$ javac BookingDemo.java &amp;&amp; java BookingDemo     (go run ./demo and the C++ build print the same)
+0) naive check-then-act : winners for seat A1 = 8  &lt;- DOUBLE BOOKING
+1) per-seat lock        : 200 rounds, rounds with != 1 winner = 0
+   multi-seat, sorted   : exactly one of alice/bob got A2? true, no deadlock
+1b) striped locks (16)  : 200 rounds, rounds with != 1 winner = 0
+2) optimistic CAS       : 200 rounds, rounds with != 1 winner = 0, CAS retries seen = yes
+   ABA check            : carol's old FREE v0 snapshot wins? false (seat is FREE again, but at v2)
+3) t=0    alice holds B5,B6 until t=300
+   t=10   bob tries B6 -&gt; not available
+   t=301  alice's hold has expired; bob tries B6 -&gt; held as H2
+   t=302  alice pays late: confirm(H1) -&gt; REJECTED (no live hold; refund the payment)
+   t=302  bob pays: confirm(H2) -&gt; BOOKED [B6] for bob
+   t=700  5 abandoned holds; sweep() removed 5, live holds left = 0</code></pre>
+  <p>What this code does:</p>
+  <ul>
+    <li>All bookers share one small interface, <code>SeatBooker</code>, so the same <code>race</code> function can test each one: start 8 threads together, count the winners.</li>
+    <li><b>0) Naive:</b> a one-time gate (Java <code>CyclicBarrier</code>, Go <code>WaitGroup</code>, C++ <code>Latch</code>) holds every thread right after its "free?" check, so all 8 pass the check before anyone writes.</li>
+    <li><b>1) and 1b)</b> repeat the race 200 times. Zero bad rounds means exactly one winner every time.</li>
+    <li><b>2)</b> also counts CAS retries ("yes" means some threads lost a CAS and re-read). The ABA check shows the version saving us.</li>
+    <li><b>3)</b> drives the hold service with a fake clock (<code>now</code>), so the 300-second TTL runs in microseconds. Alice's late payment is rejected; Bob's goes through.</li>
+  </ul>

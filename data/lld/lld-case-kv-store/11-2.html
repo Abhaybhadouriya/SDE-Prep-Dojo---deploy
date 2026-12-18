@@ -1,0 +1,542 @@
+<h3 id="persist-full-3">Full code, part 3: the demo, and how to run it</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p><code>PersistMain.java</code></p>
+<pre><code class="language-java">import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.LongSupplier;
+
+/** Demo: write, crash, recover, tear the log, snapshot, TTL, batched fsync, SSTable. Every step is checked. */
+public class PersistMain {
+    static long now = 1_000_000;                        // manual clock in ms
+    static final LongSupplier CLOCK = () -&gt; now;
+    static final Path DIR = Path.of("kvdata");
+    static int checks = 0;
+
+    static void check(boolean ok, String what) {
+        if (!ok) { System.out.println("FAIL: " + what); System.exit(1); }
+        checks++;
+    }
+
+    static String show(DurableKv kv, String k) { String v = kv.get(k); return v == null ? "(nil)" : v; }
+
+    static DurableKv reopen(Wal.SyncPolicy p, int n) throws IOException {
+        DurableKv kv = DurableKv.open(DIR, p, n, CLOCK);
+        DurableKv.Recovery r = kv.recovery();
+        System.out.println("  recovered: snapshot " + r.snapshotKeys() + " keys (seq " + r.snapshotSeq() + "), replayed "
+                + r.replayed() + ", skipped " + r.skipped() + ", torn " + r.tornBytes() + " bytes");
+        return kv;
+    }
+
+    public static void main(String[] args) throws IOException {
+        if (Files.exists(DIR)) try (var files = Files.list(DIR)) { for (Path f : files.toList()) Files.delete(f); }
+        Wal.SyncPolicy every = Wal.SyncPolicy.EVERY_WRITE;
+
+        System.out.println("== 1. Every write goes to the log first ==");
+        DurableKv kv = DurableKv.open(DIR, every, 1, CLOCK);
+        kv.set("user:1", "Asha", 0);
+        kv.set("user:2", "Ravi", 0);
+        kv.set("cart:7", "3 items", 60_000);            // TTL 60 s
+        kv.delete("user:2");
+        kv.commit(List.of(DurableKv.Op.set("bal:A", "70", DurableKv.NEVER),
+                          DurableKv.Op.set("bal:B", "130", DurableKv.NEVER)));   // a transfer: one record
+        System.out.println("  wal.log: seq " + kv.seq() + ", " + kv.walBytes() + " bytes, " + kv.fsyncCount() + " fsyncs");
+        check(kv.seq() == 5 &amp;&amp; kv.fsyncCount() == 5, "one record and one fsync per change");
+
+        System.out.println("== 2. Crash, then recover from the log ==");
+        kv.crash();
+        kv = reopen(every, 1);
+        System.out.println("  user:1=" + show(kv, "user:1") + " user:2=" + show(kv, "user:2") + " cart:7=" + show(kv, "cart:7")
+                + " bal:A=" + show(kv, "bal:A") + " bal:B=" + show(kv, "bal:B"));
+        check(kv.recovery().replayed() == 5 &amp;&amp; show(kv, "user:1").equals("Asha") &amp;&amp; show(kv, "user:2").equals("(nil)")
+                &amp;&amp; show(kv, "bal:B").equals("130"), "replay rebuilds memory");
+
+        System.out.println("== 3. Torn tail: power fails in the middle of a write ==");
+        long before = kv.walBytes();
+        kv.set("note", "half-written", 0);
+        long full = kv.walBytes();
+        kv.crash();
+        try (FileChannel ch = FileChannel.open(DIR.resolve("wal.log"), StandardOpenOption.WRITE)) {
+            ch.truncate(full - 3);                      // the last 3 bytes never reached the disk
+        }
+        System.out.println("  record for note = " + (full - before) + " bytes; cut the last 3");
+        kv = reopen(every, 1);
+        System.out.println("  note=" + show(kv, "note") + " (the half record is ignored, and cut off the file)");
+        check(kv.recovery().tornBytes() == full - before - 3 &amp;&amp; show(kv, "note").equals("(nil)"), "torn tail ignored");
+        kv.set("note", "fixed", 0);
+        kv.crash();
+        kv = reopen(every, 1);
+        System.out.println("  note=" + show(kv, "note") + " (a record written after the cut is readable)");
+        check(show(kv, "note").equals("fixed") &amp;&amp; kv.recovery().tornBytes() == 0, "log truncated at the torn tail");
+
+        System.out.println("== 4. Snapshot, then empty the log ==");
+        kv.snapshot();
+        System.out.println("  snapshot at seq " + kv.seq() + ": " + kv.size() + " keys, wal.log now " + kv.walBytes() + " bytes");
+        check(kv.walBytes() == 0, "log emptied after snapshot");
+        kv.set("user:3", "Meera", 0);
+        kv.crash();
+        kv = reopen(every, 1);
+        check(kv.recovery().snapshotKeys() == 5 &amp;&amp; kv.recovery().replayed() == 1 &amp;&amp; show(kv, "user:3").equals("Meera"),
+                "snapshot + newer log records");
+
+        System.out.println("== 5. Crash after the snapshot rename, before the log is emptied ==");
+        kv.set("city", "Pune", 0);
+        kv.writeSnapshotFile();                         // snapshot at seq 8 is safe on disk...
+        kv.crash();                                     // ...but the log still holds seq 7 and 8
+        kv = reopen(every, 1);
+        System.out.println("  city=" + show(kv, "city") + " (old records skipped by seq, nothing applied twice)");
+        check(kv.recovery().skipped() == 2 &amp;&amp; kv.recovery().replayed() == 0 &amp;&amp; show(kv, "city").equals("Pune"),
+                "seq makes replay safe to repeat");
+
+        System.out.println("== 6. TTL across a restart ==");
+        kv.crash();
+        now += 61_000;                                  // 61 s pass while the store is down
+        kv = reopen(every, 1);
+        System.out.println("  cart:7=" + show(kv, "cart:7") + " (the snapshot kept its END time, which has passed)");
+        check(show(kv, "cart:7").equals("(nil)") &amp;&amp; kv.recovery().snapshotKeys() == 6, "expired key not loaded");
+        kv.snapshot();
+        kv.close();
+
+        System.out.println("== 7. Batched fsync: every 3 writes ==");
+        kv = reopen(Wal.SyncPolicy.EVERY_N, 3);
+        for (int i = 1; i &lt;= 4; i++) kv.set("k" + i, "v" + i, 0);
+        System.out.println("  4 writes acknowledged, " + kv.fsyncCount() + " fsync");
+        kv.crash();
+        kv = reopen(Wal.SyncPolicy.EVERY_N, 3);
+        System.out.println("  k3=" + show(kv, "k3") + " k4=" + show(kv, "k4") + " (k4 was acknowledged but lost)");
+        check(show(kv, "k3").equals("v3") &amp;&amp; show(kv, "k4").equals("(nil)"), "unsynced write lost");
+
+        System.out.println("== 8. Optional: flush to an SSTable (sorted file + sparse index) ==");
+        Path sst = DIR.resolve("000001.sst");
+        List&lt;DurableKv.IndexEntry&gt; index = kv.flushSSTable(sst, 2);
+        List&lt;String&gt; firsts = new ArrayList&lt;&gt;();
+        for (DurableKv.IndexEntry e : index) firsts.add(e.firstKey() + "@" + e.offset());
+        System.out.println("  " + kv.size() + " keys, " + Files.size(sst) + " bytes, index " + firsts);
+        DurableKv.SstHit hit = DurableKv.sstGet(sst, index, "note");
+        System.out.println("  get note: read one block of " + hit.bytesRead() + " bytes -&gt; " + (hit.value() == null ? "(nil)" : hit.value()));
+        DurableKv.SstHit miss = DurableKv.sstGet(sst, index, "aaa");
+        System.out.println("  get aaa: read " + miss.bytesRead() + " bytes -&gt; " + (miss.value() == null ? "(nil)" : miss.value()) + " (before the first key)");
+        check("fixed".equals(hit.value()) &amp;&amp; hit.bytesRead() &lt; Files.size(sst) &amp;&amp; miss.value() == null, "sstable lookup");
+        kv.close();
+        System.out.println("all " + checks + " checks passed");
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p><code>main.go</code> (plus a <code>go.mod</code> with <code>module durablekv</code> and <code>go 1.22</code>)</p>
+<pre><code class="language-go">package main
+
+// Demo: write, crash, recover, tear the log, snapshot, TTL, batched fsync, SSTable. Every step is checked.
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+var now int64 = 1_000_000 // manual clock in ms
+
+const dir = "kvdata"
+
+var checks = 0
+
+func clock() int64 { return now }
+
+func check(ok bool, what string) {
+	if !ok {
+		fmt.Println("FAIL: " + what)
+		os.Exit(1)
+	}
+	checks++
+}
+
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func show(kv *DurableKv, k string) string {
+	if v, ok := kv.Get(k); ok {
+		return v
+	}
+	return "(nil)"
+}
+
+func reopen(p SyncPolicy, n int) *DurableKv {
+	kv, err := Open(dir, p, n, clock)
+	must(err)
+	r := kv.Recovery()
+	fmt.Printf("  recovered: snapshot %d keys (seq %d), replayed %d, skipped %d, torn %d bytes\n",
+		r.SnapshotKeys, r.SnapshotSeq, r.Replayed, r.Skipped, r.TornBytes)
+	return kv
+}
+
+func main() {
+	must(os.RemoveAll(dir))
+
+	fmt.Println("== 1. Every write goes to the log first ==")
+	kv, err := Open(dir, EveryWrite, 1, clock)
+	must(err)
+	must(kv.Set("user:1", "Asha", 0))
+	must(kv.Set("user:2", "Ravi", 0))
+	must(kv.Set("cart:7", "3 items", 60_000)) // TTL 60 s
+	_, err = kv.Delete("user:2")
+	must(err)
+	must(kv.Commit([]Op{SetOp("bal:A", "70", Never), SetOp("bal:B", "130", Never)})) // a transfer: one record
+	fmt.Printf("  wal.log: seq %d, %d bytes, %d fsyncs\n", kv.Seq(), kv.WalBytes(), kv.FsyncCount())
+	check(kv.Seq() == 5 &amp;&amp; kv.FsyncCount() == 5, "one record and one fsync per change")
+
+	fmt.Println("== 2. Crash, then recover from the log ==")
+	kv.Crash()
+	kv = reopen(EveryWrite, 1)
+	fmt.Printf("  user:1=%s user:2=%s cart:7=%s bal:A=%s bal:B=%s\n",
+		show(kv, "user:1"), show(kv, "user:2"), show(kv, "cart:7"), show(kv, "bal:A"), show(kv, "bal:B"))
+	check(kv.Recovery().Replayed == 5 &amp;&amp; show(kv, "user:1") == "Asha" &amp;&amp; show(kv, "user:2") == "(nil)" &amp;&amp;
+		show(kv, "bal:B") == "130", "replay rebuilds memory")
+
+	fmt.Println("== 3. Torn tail: power fails in the middle of a write ==")
+	before := kv.WalBytes()
+	must(kv.Set("note", "half-written", 0))
+	full := kv.WalBytes()
+	kv.Crash()
+	must(os.Truncate(filepath.Join(dir, "wal.log"), full-3)) // the last 3 bytes never reached the disk
+	fmt.Printf("  record for note = %d bytes; cut the last 3\n", full-before)
+	kv = reopen(EveryWrite, 1)
+	fmt.Printf("  note=%s (the half record is ignored, and cut off the file)\n", show(kv, "note"))
+	check(kv.Recovery().TornBytes == full-before-3 &amp;&amp; show(kv, "note") == "(nil)", "torn tail ignored")
+	must(kv.Set("note", "fixed", 0))
+	kv.Crash()
+	kv = reopen(EveryWrite, 1)
+	fmt.Printf("  note=%s (a record written after the cut is readable)\n", show(kv, "note"))
+	check(show(kv, "note") == "fixed" &amp;&amp; kv.Recovery().TornBytes == 0, "log truncated at the torn tail")
+
+	fmt.Println("== 4. Snapshot, then empty the log ==")
+	must(kv.Snapshot())
+	fmt.Printf("  snapshot at seq %d: %d keys, wal.log now %d bytes\n", kv.Seq(), kv.Size(), kv.WalBytes())
+	check(kv.WalBytes() == 0, "log emptied after snapshot")
+	must(kv.Set("user:3", "Meera", 0))
+	kv.Crash()
+	kv = reopen(EveryWrite, 1)
+	check(kv.Recovery().SnapshotKeys == 5 &amp;&amp; kv.Recovery().Replayed == 1 &amp;&amp; show(kv, "user:3") == "Meera",
+		"snapshot + newer log records")
+
+	fmt.Println("== 5. Crash after the snapshot rename, before the log is emptied ==")
+	must(kv.Set("city", "Pune", 0))
+	must(kv.WriteSnapshotFile()) // snapshot at seq 8 is safe on disk...
+	kv.Crash()                   // ...but the log still holds seq 7 and 8
+	kv = reopen(EveryWrite, 1)
+	fmt.Printf("  city=%s (old records skipped by seq, nothing applied twice)\n", show(kv, "city"))
+	check(kv.Recovery().Skipped == 2 &amp;&amp; kv.Recovery().Replayed == 0 &amp;&amp; show(kv, "city") == "Pune",
+		"seq makes replay safe to repeat")
+
+	fmt.Println("== 6. TTL across a restart ==")
+	kv.Crash()
+	now += 61_000 // 61 s pass while the store is down
+	kv = reopen(EveryWrite, 1)
+	fmt.Printf("  cart:7=%s (the snapshot kept its END time, which has passed)\n", show(kv, "cart:7"))
+	check(show(kv, "cart:7") == "(nil)" &amp;&amp; kv.Recovery().SnapshotKeys == 6, "expired key not loaded")
+	must(kv.Snapshot())
+	must(kv.Close())
+
+	fmt.Println("== 7. Batched fsync: every 3 writes ==")
+	kv = reopen(EveryN, 3)
+	for i := 1; i &lt;= 4; i++ {
+		must(kv.Set(fmt.Sprintf("k%d", i), fmt.Sprintf("v%d", i), 0))
+	}
+	fmt.Printf("  4 writes acknowledged, %d fsync\n", kv.FsyncCount())
+	kv.Crash()
+	kv = reopen(EveryN, 3)
+	fmt.Printf("  k3=%s k4=%s (k4 was acknowledged but lost)\n", show(kv, "k3"), show(kv, "k4"))
+	check(show(kv, "k3") == "v3" &amp;&amp; show(kv, "k4") == "(nil)", "unsynced write lost")
+
+	fmt.Println("== 8. Optional: flush to an SSTable (sorted file + sparse index) ==")
+	sst := filepath.Join(dir, "000001.sst")
+	index, err := kv.FlushSSTable(sst, 2)
+	must(err)
+	firsts := []string{}
+	for _, e := range index {
+		firsts = append(firsts, fmt.Sprintf("%s@%d", e.FirstKey, e.Offset))
+	}
+	st, err := os.Stat(sst)
+	must(err)
+	fmt.Printf("  %d keys, %d bytes, index [%s]\n", kv.Size(), st.Size(), strings.Join(firsts, ", "))
+	v, found, read, err := SstGet(sst, index, "note")
+	must(err)
+	if !found {
+		v = "(nil)"
+	}
+	fmt.Printf("  get note: read one block of %d bytes -&gt; %s\n", read, v)
+	v2, found2, read2, err := SstGet(sst, index, "aaa")
+	must(err)
+	if !found2 {
+		v2 = "(nil)"
+	}
+	fmt.Printf("  get aaa: read %d bytes -&gt; %s (before the first key)\n", read2, v2)
+	check(v == "fixed" &amp;&amp; int64(read) &lt; st.Size() &amp;&amp; !found2, "sstable lookup")
+	must(kv.Close())
+	fmt.Printf("all %d checks passed\n", checks)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p><code>main.cpp</code></p>
+<pre><code class="language-cpp">// Demo: write, crash, recover, tear the log, snapshot, TTL, batched fsync, SSTable. Every step is checked.
+#include &lt;cstdio&gt;
+#include &lt;cstdlib&gt;
+#include &lt;iostream&gt;
+#include &lt;memory&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+#include "durable_kv.h"
+using namespace std;
+
+static int64_t now = 1000000;                          // manual clock in ms
+static const string DIR = "kvdata";
+static int checks = 0;
+
+void check(bool ok, const string&amp; what) {
+    if (!ok) { cout &lt;&lt; "FAIL: " &lt;&lt; what &lt;&lt; endl; exit(1); }
+    checks++;
+}
+
+string show(DurableKv&amp; kv, const string&amp; k) {
+    string v;
+    return kv.get(k, v) ? v : "(nil)";
+}
+
+unique_ptr&lt;DurableKv&gt; reopen(SyncPolicy p, int n) {
+    unique_ptr&lt;DurableKv&gt; kv(new DurableKv(DIR, p, n, [] { return now; }));
+    const Recovery&amp; r = kv-&gt;recovery();
+    cout &lt;&lt; "  recovered: snapshot " &lt;&lt; r.snapshotKeys &lt;&lt; " keys (seq " &lt;&lt; r.snapshotSeq &lt;&lt; "), replayed "
+         &lt;&lt; r.replayed &lt;&lt; ", skipped " &lt;&lt; r.skipped &lt;&lt; ", torn " &lt;&lt; r.tornBytes &lt;&lt; " bytes\n";
+    return kv;
+}
+
+int main() {
+    for (const char* f : {"wal.log", "snapshot.dat", "snapshot.tmp", "000001.sst"}) remove((DIR + "/" + f).c_str());
+    SyncPolicy every = SyncPolicy::EVERY_WRITE;
+
+    cout &lt;&lt; "== 1. Every write goes to the log first ==\n";
+    unique_ptr&lt;DurableKv&gt; kv(new DurableKv(DIR, every, 1, [] { return now; }));
+    kv-&gt;set("user:1", "Asha", 0);
+    kv-&gt;set("user:2", "Ravi", 0);
+    kv-&gt;set("cart:7", "3 items", 60000);               // TTL 60 s
+    kv-&gt;remove("user:2");
+    kv-&gt;commit({Op::set("bal:A", "70", NEVER), Op::set("bal:B", "130", NEVER)});   // a transfer: one record
+    cout &lt;&lt; "  wal.log: seq " &lt;&lt; kv-&gt;seq() &lt;&lt; ", " &lt;&lt; kv-&gt;walBytes() &lt;&lt; " bytes, " &lt;&lt; kv-&gt;fsyncCount() &lt;&lt; " fsyncs\n";
+    check(kv-&gt;seq() == 5 &amp;&amp; kv-&gt;fsyncCount() == 5, "one record and one fsync per change");
+
+    cout &lt;&lt; "== 2. Crash, then recover from the log ==\n";
+    kv-&gt;crash();
+    kv = reopen(every, 1);
+    cout &lt;&lt; "  user:1=" &lt;&lt; show(*kv, "user:1") &lt;&lt; " user:2=" &lt;&lt; show(*kv, "user:2") &lt;&lt; " cart:7=" &lt;&lt; show(*kv, "cart:7")
+         &lt;&lt; " bal:A=" &lt;&lt; show(*kv, "bal:A") &lt;&lt; " bal:B=" &lt;&lt; show(*kv, "bal:B") &lt;&lt; "\n";
+    check(kv-&gt;recovery().replayed == 5 &amp;&amp; show(*kv, "user:1") == "Asha" &amp;&amp; show(*kv, "user:2") == "(nil)" &amp;&amp;
+          show(*kv, "bal:B") == "130", "replay rebuilds memory");
+
+    cout &lt;&lt; "== 3. Torn tail: power fails in the middle of a write ==\n";
+    long before = kv-&gt;walBytes();
+    kv-&gt;set("note", "half-written", 0);
+    long full = kv-&gt;walBytes();
+    kv-&gt;crash();
+    truncateFile(DIR + "/wal.log", full - 3);          // the last 3 bytes never reached the disk
+    cout &lt;&lt; "  record for note = " &lt;&lt; (full - before) &lt;&lt; " bytes; cut the last 3\n";
+    kv = reopen(every, 1);
+    cout &lt;&lt; "  note=" &lt;&lt; show(*kv, "note") &lt;&lt; " (the half record is ignored, and cut off the file)\n";
+    check(kv-&gt;recovery().tornBytes == full - before - 3 &amp;&amp; show(*kv, "note") == "(nil)", "torn tail ignored");
+    kv-&gt;set("note", "fixed", 0);
+    kv-&gt;crash();
+    kv = reopen(every, 1);
+    cout &lt;&lt; "  note=" &lt;&lt; show(*kv, "note") &lt;&lt; " (a record written after the cut is readable)\n";
+    check(show(*kv, "note") == "fixed" &amp;&amp; kv-&gt;recovery().tornBytes == 0, "log truncated at the torn tail");
+
+    cout &lt;&lt; "== 4. Snapshot, then empty the log ==\n";
+    kv-&gt;snapshot();
+    cout &lt;&lt; "  snapshot at seq " &lt;&lt; kv-&gt;seq() &lt;&lt; ": " &lt;&lt; kv-&gt;size() &lt;&lt; " keys, wal.log now " &lt;&lt; kv-&gt;walBytes() &lt;&lt; " bytes\n";
+    check(kv-&gt;walBytes() == 0, "log emptied after snapshot");
+    kv-&gt;set("user:3", "Meera", 0);
+    kv-&gt;crash();
+    kv = reopen(every, 1);
+    check(kv-&gt;recovery().snapshotKeys == 5 &amp;&amp; kv-&gt;recovery().replayed == 1 &amp;&amp; show(*kv, "user:3") == "Meera",
+          "snapshot + newer log records");
+
+    cout &lt;&lt; "== 5. Crash after the snapshot rename, before the log is emptied ==\n";
+    kv-&gt;set("city", "Pune", 0);
+    kv-&gt;writeSnapshotFile();                           // snapshot at seq 8 is safe on disk...
+    kv-&gt;crash();                                       // ...but the log still holds seq 7 and 8
+    kv = reopen(every, 1);
+    cout &lt;&lt; "  city=" &lt;&lt; show(*kv, "city") &lt;&lt; " (old records skipped by seq, nothing applied twice)\n";
+    check(kv-&gt;recovery().skipped == 2 &amp;&amp; kv-&gt;recovery().replayed == 0 &amp;&amp; show(*kv, "city") == "Pune",
+          "seq makes replay safe to repeat");
+
+    cout &lt;&lt; "== 6. TTL across a restart ==\n";
+    kv-&gt;crash();
+    now += 61000;                                      // 61 s pass while the store is down
+    kv = reopen(every, 1);
+    cout &lt;&lt; "  cart:7=" &lt;&lt; show(*kv, "cart:7") &lt;&lt; " (the snapshot kept its END time, which has passed)\n";
+    check(show(*kv, "cart:7") == "(nil)" &amp;&amp; kv-&gt;recovery().snapshotKeys == 6, "expired key not loaded");
+    kv-&gt;snapshot();
+    kv-&gt;close();
+
+    cout &lt;&lt; "== 7. Batched fsync: every 3 writes ==\n";
+    kv = reopen(SyncPolicy::EVERY_N, 3);
+    for (int i = 1; i &lt;= 4; i++) kv-&gt;set("k" + to_string(i), "v" + to_string(i), 0);
+    cout &lt;&lt; "  4 writes acknowledged, " &lt;&lt; kv-&gt;fsyncCount() &lt;&lt; " fsync\n";
+    kv-&gt;crash();
+    kv = reopen(SyncPolicy::EVERY_N, 3);
+    cout &lt;&lt; "  k3=" &lt;&lt; show(*kv, "k3") &lt;&lt; " k4=" &lt;&lt; show(*kv, "k4") &lt;&lt; " (k4 was acknowledged but lost)\n";
+    check(show(*kv, "k3") == "v3" &amp;&amp; show(*kv, "k4") == "(nil)", "unsynced write lost");
+
+    cout &lt;&lt; "== 8. Optional: flush to an SSTable (sorted file + sparse index) ==\n";
+    string sst = DIR + "/000001.sst";
+    vector&lt;IndexEntry&gt; index = kv-&gt;flushSSTable(sst, 2);
+    long sstBytes = long(readAll(sst).size());
+    cout &lt;&lt; "  " &lt;&lt; kv-&gt;size() &lt;&lt; " keys, " &lt;&lt; sstBytes &lt;&lt; " bytes, index [";
+    for (size_t i = 0; i &lt; index.size(); i++) cout &lt;&lt; (i ? ", " : "") &lt;&lt; index[i].firstKey &lt;&lt; "@" &lt;&lt; index[i].offset;
+    cout &lt;&lt; "]\n";
+    SstHit hit = DurableKv::sstGet(sst, index, "note");
+    cout &lt;&lt; "  get note: read one block of " &lt;&lt; hit.bytesRead &lt;&lt; " bytes -&gt; " &lt;&lt; (hit.found ? hit.value : "(nil)") &lt;&lt; "\n";
+    SstHit miss = DurableKv::sstGet(sst, index, "aaa");
+    cout &lt;&lt; "  get aaa: read " &lt;&lt; miss.bytesRead &lt;&lt; " bytes -&gt; " &lt;&lt; (miss.found ? miss.value : "(nil)") &lt;&lt; " (before the first key)\n";
+    check(hit.found &amp;&amp; hit.value == "fixed" &amp;&amp; hit.bytesRead &lt; sstBytes &amp;&amp; !miss.found, "sstable lookup");
+    kv-&gt;close();
+    cout &lt;&lt; "all " &lt;&lt; checks &lt;&lt; " checks passed\n";
+    return 0;
+}</code></pre>
+    </div>
+  </div>
+  <p>Build and run. All three print the same lines, and the files they write are byte-for-byte the same. C++ note: the demo is single-threaded, so the Windows build (g++ 6.3, which has no <code>std::mutex</code>) uses a do-nothing lock. On Linux, <code>g++ -std=c++14 -Wall -pthread -DHAVE_STD_MUTEX -o persist main.cpp</code> uses a real <code>std::mutex</code>; it was built and run there too, with the same output.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p>Java 16 or newer (records); tested on Java 17 and 21.</p>
+<pre class="terminal"><code>$ javac -d out *.java &amp;&amp; java -cp out PersistMain
+== 1. Every write goes to the log first ==
+  wal.log: seq 5, 222 bytes, 5 fsyncs
+== 2. Crash, then recover from the log ==
+  recovered: snapshot 0 keys (seq 0), replayed 5, skipped 0, torn 0 bytes
+  user:1=Asha user:2=(nil) cart:7=3 items bal:A=70 bal:B=130
+== 3. Torn tail: power fails in the middle of a write ==
+  record for note = 49 bytes; cut the last 3
+  recovered: snapshot 0 keys (seq 0), replayed 5, skipped 0, torn 46 bytes
+  note=(nil) (the half record is ignored, and cut off the file)
+  recovered: snapshot 0 keys (seq 0), replayed 6, skipped 0, torn 0 bytes
+  note=fixed (a record written after the cut is readable)
+== 4. Snapshot, then empty the log ==
+  snapshot at seq 6: 5 keys, wal.log now 0 bytes
+  recovered: snapshot 5 keys (seq 6), replayed 1, skipped 0, torn 0 bytes
+== 5. Crash after the snapshot rename, before the log is emptied ==
+  recovered: snapshot 7 keys (seq 8), replayed 0, skipped 2, torn 0 bytes
+  city=Pune (old records skipped by seq, nothing applied twice)
+== 6. TTL across a restart ==
+  recovered: snapshot 6 keys (seq 8), replayed 0, skipped 2, torn 0 bytes
+  cart:7=(nil) (the snapshot kept its END time, which has passed)
+== 7. Batched fsync: every 3 writes ==
+  recovered: snapshot 6 keys (seq 8), replayed 0, skipped 0, torn 0 bytes
+  4 writes acknowledged, 1 fsync
+  recovered: snapshot 6 keys (seq 8), replayed 3, skipped 0, torn 0 bytes
+  k3=v3 k4=(nil) (k4 was acknowledged but lost)
+== 8. Optional: flush to an SSTable (sorted file + sparse index) ==
+  9 keys, 191 bytes, index [bal:A@0, city@43, k2@83, note@119, user:3@166]
+  get note: read one block of 47 bytes -&gt; fixed
+  get aaa: read 0 bytes -&gt; (nil) (before the first key)
+all 10 checks passed</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p>Go 1.22 or newer.</p>
+<pre class="terminal"><code>$ go run .
+== 1. Every write goes to the log first ==
+  wal.log: seq 5, 222 bytes, 5 fsyncs
+== 2. Crash, then recover from the log ==
+  recovered: snapshot 0 keys (seq 0), replayed 5, skipped 0, torn 0 bytes
+  user:1=Asha user:2=(nil) cart:7=3 items bal:A=70 bal:B=130
+== 3. Torn tail: power fails in the middle of a write ==
+  record for note = 49 bytes; cut the last 3
+  recovered: snapshot 0 keys (seq 0), replayed 5, skipped 0, torn 46 bytes
+  note=(nil) (the half record is ignored, and cut off the file)
+  recovered: snapshot 0 keys (seq 0), replayed 6, skipped 0, torn 0 bytes
+  note=fixed (a record written after the cut is readable)
+== 4. Snapshot, then empty the log ==
+  snapshot at seq 6: 5 keys, wal.log now 0 bytes
+  recovered: snapshot 5 keys (seq 6), replayed 1, skipped 0, torn 0 bytes
+== 5. Crash after the snapshot rename, before the log is emptied ==
+  recovered: snapshot 7 keys (seq 8), replayed 0, skipped 2, torn 0 bytes
+  city=Pune (old records skipped by seq, nothing applied twice)
+== 6. TTL across a restart ==
+  recovered: snapshot 6 keys (seq 8), replayed 0, skipped 2, torn 0 bytes
+  cart:7=(nil) (the snapshot kept its END time, which has passed)
+== 7. Batched fsync: every 3 writes ==
+  recovered: snapshot 6 keys (seq 8), replayed 0, skipped 0, torn 0 bytes
+  4 writes acknowledged, 1 fsync
+  recovered: snapshot 6 keys (seq 8), replayed 3, skipped 0, torn 0 bytes
+  k3=v3 k4=(nil) (k4 was acknowledged but lost)
+== 8. Optional: flush to an SSTable (sorted file + sparse index) ==
+  9 keys, 191 bytes, index [bal:A@0, city@43, k2@83, note@119, user:3@166]
+  get note: read one block of 47 bytes -&gt; fixed
+  get aaa: read 0 bytes -&gt; (nil) (before the first key)
+all 10 checks passed</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p>C++14.</p>
+<pre class="terminal"><code>$ g++ -std=c++14 -Wall -o persist main.cpp &amp;&amp; ./persist
+== 1. Every write goes to the log first ==
+  wal.log: seq 5, 222 bytes, 5 fsyncs
+== 2. Crash, then recover from the log ==
+  recovered: snapshot 0 keys (seq 0), replayed 5, skipped 0, torn 0 bytes
+  user:1=Asha user:2=(nil) cart:7=3 items bal:A=70 bal:B=130
+== 3. Torn tail: power fails in the middle of a write ==
+  record for note = 49 bytes; cut the last 3
+  recovered: snapshot 0 keys (seq 0), replayed 5, skipped 0, torn 46 bytes
+  note=(nil) (the half record is ignored, and cut off the file)
+  recovered: snapshot 0 keys (seq 0), replayed 6, skipped 0, torn 0 bytes
+  note=fixed (a record written after the cut is readable)
+== 4. Snapshot, then empty the log ==
+  snapshot at seq 6: 5 keys, wal.log now 0 bytes
+  recovered: snapshot 5 keys (seq 6), replayed 1, skipped 0, torn 0 bytes
+== 5. Crash after the snapshot rename, before the log is emptied ==
+  recovered: snapshot 7 keys (seq 8), replayed 0, skipped 2, torn 0 bytes
+  city=Pune (old records skipped by seq, nothing applied twice)
+== 6. TTL across a restart ==
+  recovered: snapshot 6 keys (seq 8), replayed 0, skipped 2, torn 0 bytes
+  cart:7=(nil) (the snapshot kept its END time, which has passed)
+== 7. Batched fsync: every 3 writes ==
+  recovered: snapshot 6 keys (seq 8), replayed 0, skipped 0, torn 0 bytes
+  4 writes acknowledged, 1 fsync
+  recovered: snapshot 6 keys (seq 8), replayed 3, skipped 0, torn 0 bytes
+  k3=v3 k4=(nil) (k4 was acknowledged but lost)
+== 8. Optional: flush to an SSTable (sorted file + sparse index) ==
+  9 keys, 191 bytes, index [bal:A@0, city@43, k2@83, note@119, user:3@166]
+  get note: read one block of 47 bytes -&gt; fixed
+  get aaa: read 0 bytes -&gt; (nil) (before the first key)
+all 10 checks passed</code></pre>
+    </div>
+  </div>
+  <p>What the demo shows:</p>
+  <ul>
+    <li>Scenes 1 and 2: five changes become five records (222 bytes, as counted in worked example 2). After a crash, replay brings back all of them, including the delete and the two-key transaction.</li>
+    <li>Scene 3: the last 3 bytes of a 49-byte record are cut off, as in a power cut. Replay ignores the 46 torn bytes and cuts them off the file, so the next write is readable after the next crash.</li>
+    <li>Scenes 4 and 5: a snapshot empties the log. A crash between the rename and the truncation leaves records 7 and 8 in the log; replay skips them by seq.</li>
+    <li>Scene 6: 61 s pass while the store is down. <code>cart:7</code> had a 60 s TTL, so it is not loaded.</li>
+    <li>Scene 7: with "fsync every 3", the 4th write was acknowledged but not yet synced, and the crash loses it. That is the price of batching.</li>
+    <li>Scene 8: the SSTable lookup from worked example 4.</li>
+  </ul>
+
+  <h3 id="persist-pitfalls">Pitfalls</h3>
+  <ul>
+    <li><b>Replying OK before the fsync</b> (when you promised durability). The client thinks the write is safe; a power cut loses it.</li>
+    <li><b>Changing memory before logging.</b> If the log write then fails, memory holds a change that will vanish on restart. Readers may already have seen it.</li>
+    <li><b>Text records without lengths.</b> A value with a space or a new line breaks the parser. Use length-prefixed fields.</li>
+    <li><b>No checksum.</b> A torn record with a valid-looking length is applied as garbage.</li>
+    <li><b>Appending after a torn tail</b> without truncating it. Every later record becomes unreachable.</li>
+    <li><b>Writing the snapshot straight over the old one.</b> A crash halfway leaves no good snapshot at all. Write a temp file, fsync, then rename.</li>
+    <li><b>Emptying the log before the snapshot is safely renamed</b>, or replaying old records without a seq check (double-applied increments).</li>
+    <li><b>Logging the TTL length</b> instead of the end time: keys never expire across restarts.</li>
+    <li><b>Starting empty when the snapshot is damaged.</b> That quietly deletes all data. Stop and alarm instead.</li>
+    <li><b>Forgetting the folder fsync on Linux</b> after creating or renaming a file: the file's data is on disk, but its name may not be.</li>
+  </ul>
+  <div class="callout note"><p><b>Go deeper:</b> <a href="{{BASE}}hld/hld-21">WAL and B+ tree internals</a> (group commit, checkpoints, PostgreSQL and InnoDB settings), <a href="{{BASE}}hld/hld-22">LSM trees and compaction</a> (memtable, SSTables, Bloom filters, tombstones), and the <a href="{{BASE}}hld/hld-22#kv-design">key-value store design</a> that puts them together.</p></div>

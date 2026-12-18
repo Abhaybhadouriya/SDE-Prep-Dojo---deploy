@@ -1,0 +1,516 @@
+<h3 id="code-demo">2. The demo and its 14 checks</h3>
+  <p class="small">Files: <code>java/Main.java</code>, <code>go/main.go</code>, <code>cpp/main.cpp</code></p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.*;
+
+/** Demo with simple checks. Build: javac -d out *.java   Run: java -cp out Main */
+public class Main {
+    static int checks = 0;
+
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError("FAILED: " + what);
+        checks++;
+    }
+
+    /** Wait until the group has done every message (lag 0), or until timeoutMs passes. */
+    static void awaitDrained(ConsumerGroup g, long timeoutMs) throws InterruptedException {
+        long end = System.currentTimeMillis() + timeoutMs;
+        while (g.lag() &gt; 0 &amp;&amp; System.currentTimeMillis() &lt; end) Thread.sleep(5);
+    }
+
+    /** Remember "key -&gt; values in the order this group handled them". Many threads call it. */
+    static void record(Map&lt;String, List&lt;String&gt;&gt; seen, Message m) {
+        synchronized (seen) {
+            seen.computeIfAbsent(m.key(), k -&gt; new ArrayList&lt;&gt;()).add(m.value());
+        }
+    }
+
+    static String assignment(ConsumerGroup g) {
+        StringBuilder sb = new StringBuilder();
+        g.assignment().forEach((p, name) -&gt; sb.append(" p").append(p).append("-&gt;").append(name));
+        return sb.toString();
+    }
+
+    public static void main(String[] args) throws Exception {
+        Broker broker = new Broker();
+        Topic orders = broker.createTopic("orders", 3);
+
+        // Group 1: billing. Two members share the three partitions.
+        Map&lt;String, List&lt;String&gt;&gt; billingSeen = new TreeMap&lt;&gt;();
+        ConsumerGroup billing = broker.group("orders", "billing", new ExponentialBackoff(3, 5));
+        billing.join("billing-A", m -&gt; record(billingSeen, m));
+        billing.join("billing-B", m -&gt; record(billingSeen, m));
+
+        // Group 2: email. One member. It fails once on o5 (a short outage) and always on "poison".
+        Map&lt;String, List&lt;String&gt;&gt; emailSeen = new TreeMap&lt;&gt;();
+        Set&lt;String&gt; failedOnce = Collections.synchronizedSet(new HashSet&lt;&gt;());
+        ConsumerGroup email = broker.group("orders", "email", new ExponentialBackoff(3, 5));
+        email.join("email-1", m -&gt; {
+            if (m.value().equals("poison")) throw new IllegalStateException("cannot render template");
+            if (m.value().equals("o5") &amp;&amp; failedOnce.add("o5")) throw new RuntimeException("SMTP timeout");
+            record(emailSeen, m);
+        });
+
+        billing.start();
+        email.start();
+
+        String[][] events = {{"u1", "o1"}, {"u2", "o2"}, {"u3", "o3"}, {"u1", "o4"}, {"u2", "o5"},
+                             {"u3", "o6"}, {"u4", "poison"}, {"u1", "o7"}, {"u2", "o8"}, {"u3", "o9"}};
+        Map&lt;String, List&lt;String&gt;&gt; published = new TreeMap&lt;&gt;();
+        for (String[] e : events) {
+            broker.publish("orders", e[0], e[1]);
+            if (!e[1].equals("poison")) published.computeIfAbsent(e[0], k -&gt; new ArrayList&lt;&gt;()).add(e[1]);
+        }
+
+        System.out.println("topic orders: " + orders.partitions().size() + " partitions");
+        for (Partition p : orders.partitions()) {
+            StringBuilder sb = new StringBuilder("  p" + p.id() + ":");
+            for (Message m : p.read(0, 100, 0)) sb.append(' ').append(m.key()).append('=').append(m.value());
+            System.out.println(sb);
+        }
+
+        awaitDrained(billing, 3000);
+        awaitDrained(email, 3000);
+        System.out.println("billing assignment:" + assignment(billing));
+        System.out.println("email   assignment:" + assignment(email));
+        System.out.println("billing: delivered=" + billing.delivered + " retries=" + billing.retries
+                           + " dlq=" + billing.deadLettered);
+        System.out.println("email:   delivered=" + email.delivered + " retries=" + email.retries
+                           + " dlq=" + email.deadLettered);
+
+        synchronized (emailSeen) {
+            StringBuilder sb = new StringBuilder("email per-key order:");
+            emailSeen.forEach((k, v) -&gt; sb.append(' ').append(k).append("=[").append(String.join(" ", v)).append(']'));
+            System.out.println(sb);
+        }
+        for (String k : published.keySet()) {
+            synchronized (emailSeen) { check(published.get(k).equals(emailSeen.get(k)), "email order for " + k); }
+            synchronized (billingSeen) { check(published.get(k).equals(billingSeen.get(k)), "billing order for " + k); }
+        }
+        check(billing.delivered.get() == 10, "billing got all 10 (its own offsets)");
+        check(email.delivered.get() == 9 &amp;&amp; email.retries.get() == 3, "email: 9 ok, 1 + 2 retries");
+        check(email.deadLettered.get() == 1, "one poison message dead-lettered");
+
+        List&lt;Message&gt; parked = broker.topic("orders.dlq").partitions().get(0).read(0, 10, 0);
+        for (Message m : parked) System.out.println("dead letter: " + m);
+        check(parked.size() == 1 &amp;&amp; parked.get(0).value().startsWith("poison"), "DLQ content");
+
+        // Offsets in one partition are 0, 1, 2, 3 with no gaps.
+        StringBuilder offs = new StringBuilder("p1 offsets:");
+        List&lt;Message&gt; p1 = orders.partitions().get(1).read(0, 100, 0);
+        for (Message m : p1) offs.append(' ').append(m.offset());
+        System.out.println(offs);
+        boolean dense = true;
+        for (int i = 0; i &lt; p1.size(); i++) dense &amp;= p1.get(i).offset() == i;
+        check(dense &amp;&amp; p1.size() == 4, "offsets are 0..n-1 in each partition");
+
+        // Unknown topic: a clear error, not a silent drop.
+        try {
+            broker.publish("nope", "u1", "x");
+            check(false, "unknown topic must fail");
+        } catch (IllegalArgumentException e) {
+            System.out.println("publish to unknown topic: rejected (" + e.getMessage() + ")");
+            check(true, "unknown topic rejected");
+        }
+
+        // A slow consumer (200 ms per message) must not slow down the publisher.
+        broker.createTopic("audit", 1);
+        ConsumerGroup slow = broker.group("audit", "slow", new ExponentialBackoff(1, 5));
+        slow.join("slow-1", m -&gt; Thread.sleep(200));
+        slow.start();
+        long t0 = System.nanoTime();
+        for (int i = 0; i &lt; 5; i++) broker.publish("audit", "k", "a" + i);
+        long tookMs = (System.nanoTime() - t0) / 1_000_000;
+        System.out.println("5 publishes with a slow consumer took under 50 ms");
+        check(tookMs &lt; 50, "publish does not wait for consumers (took " + tookMs + " ms)");
+
+        // Replay: billing rewinds partition 1 to offset 0 (for example after fixing a bug in billing).
+        int before = billing.delivered.get();
+        billing.seek(1, 0);
+        awaitDrained(billing, 3000);
+        System.out.println("billing replayed p1 from 0: +" + (billing.delivered.get() - before)
+                           + " messages, lag=" + billing.lag());
+        check(billing.delivered.get() - before == 4, "replay of p1 delivers its 4 messages again");
+
+        broker.shutdown();
+        System.out.println("ALL " + checks + " CHECKS PASSED");
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// Demo with simple checks. Run: go run .
+package main
+
+import (
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+var checks = 0
+
+func check(good bool, what string) {
+	if !good {
+		fmt.Println("FAILED:", what)
+		os.Exit(1)
+	}
+	checks++
+}
+
+// must stops the demo on an unexpected error.
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+// ok stops the demo on an unexpected error from a call that returns only an error.
+func ok(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+// awaitDrained waits until the group has done every message (lag 0), or until the timeout.
+func awaitDrained(g *ConsumerGroup, timeout time.Duration) {
+	end := time.Now().Add(timeout)
+	for g.Lag() &gt; 0 &amp;&amp; time.Now().Before(end) {
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// Seen remembers "key -&gt; values in the order this group handled them". Many goroutines call it.
+type Seen struct {
+	mu    sync.Mutex
+	byKey map[string][]string
+}
+
+func (s *Seen) Record(m Message) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.byKey[m.Key] = append(s.byKey[m.Key], m.Value)
+}
+
+func (s *Seen) Get(key string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.byKey[key]...)
+}
+
+func sortedKeys(m map[string][]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func same(a, b []string) bool { return strings.Join(a, ",") == strings.Join(b, ",") }
+
+func main() {
+	broker := NewBroker()
+	orders := must(broker.CreateTopic("orders", 3))
+
+	// Group 1: billing. Two members share the three partitions.
+	billingSeen := &amp;Seen{byKey: map[string][]string{}}
+	billing := must(broker.Group("orders", "billing", must(NewExponentialBackoff(3, 5))))
+	recordBilling := SubscriberFunc(func(m Message) error { billingSeen.Record(m); return nil })
+	ok(billing.Join("billing-A", recordBilling))
+	ok(billing.Join("billing-B", recordBilling))
+
+	// Group 2: email. One member. It fails once on o5 (a short outage) and always on "poison".
+	emailSeen := &amp;Seen{byKey: map[string][]string{}}
+	var failedOnce atomic.Bool // goroutines may share it, so use an atomic
+	email := must(broker.Group("orders", "email", must(NewExponentialBackoff(3, 5))))
+	ok(email.Join("email-1", SubscriberFunc(func(m Message) error {
+		if m.Value == "poison" {
+			return fmt.Errorf("cannot render template")
+		}
+		if m.Value == "o5" &amp;&amp; failedOnce.CompareAndSwap(false, true) {
+			return fmt.Errorf("SMTP timeout")
+		}
+		emailSeen.Record(m)
+		return nil
+	})))
+
+	ok(billing.Start())
+	ok(email.Start())
+
+	events := [][2]string{{"u1", "o1"}, {"u2", "o2"}, {"u3", "o3"}, {"u1", "o4"}, {"u2", "o5"},
+		{"u3", "o6"}, {"u4", "poison"}, {"u1", "o7"}, {"u2", "o8"}, {"u3", "o9"}}
+	published := map[string][]string{}
+	for _, e := range events {
+		must(broker.Publish("orders", e[0], e[1]))
+		if e[1] != "poison" {
+			published[e[0]] = append(published[e[0]], e[1])
+		}
+	}
+
+	fmt.Printf("topic orders: %d partitions\n", len(orders.Partitions()))
+	for _, p := range orders.Partitions() {
+		fmt.Printf("  p%d:", p.ID())
+		for _, m := range p.Read(0, 100, 0) {
+			fmt.Printf(" %s=%s", m.Key, m.Value)
+		}
+		fmt.Println()
+	}
+
+	awaitDrained(billing, 3*time.Second)
+	awaitDrained(email, 3*time.Second)
+	for _, g := range []struct {
+		label string
+		group *ConsumerGroup
+	}{{"billing", billing}, {"email  ", email}} {
+		fmt.Printf("%s assignment:", g.label)
+		for _, a := range g.group.Assignment() {
+			fmt.Printf(" p%s-&gt;%s", a[0], a[1])
+		}
+		fmt.Println()
+	}
+	fmt.Printf("billing: delivered=%d retries=%d dlq=%d\n", billing.Delivered.Load(), billing.Retries.Load(),
+		billing.DeadLettered.Load())
+	fmt.Printf("email:   delivered=%d retries=%d dlq=%d\n", email.Delivered.Load(), email.Retries.Load(),
+		email.DeadLettered.Load())
+
+	fmt.Print("email per-key order:")
+	for _, k := range sortedKeys(published) {
+		fmt.Printf(" %s=[%s]", k, strings.Join(emailSeen.Get(k), " "))
+	}
+	fmt.Println()
+	for _, k := range sortedKeys(published) {
+		check(same(published[k], emailSeen.Get(k)), "email order for "+k)
+		check(same(published[k], billingSeen.Get(k)), "billing order for "+k)
+	}
+	check(billing.Delivered.Load() == 10, "billing got all 10 (its own offsets)")
+	check(email.Delivered.Load() == 9 &amp;&amp; email.Retries.Load() == 3, "email: 9 ok, 1 + 2 retries")
+	check(email.DeadLettered.Load() == 1, "one poison message dead-lettered")
+
+	parked := must(broker.Topic("orders.dlq")).Partitions()[0].Read(0, 10, 0)
+	for _, m := range parked {
+		fmt.Println("dead letter:", m)
+	}
+	check(len(parked) == 1 &amp;&amp; strings.HasPrefix(parked[0].Value, "poison"), "DLQ content")
+
+	// Offsets in one partition are 0, 1, 2, 3 with no gaps.
+	fmt.Print("p1 offsets:")
+	p1 := orders.Partitions()[1].Read(0, 100, 0)
+	dense := len(p1) == 4
+	for i, m := range p1 {
+		fmt.Printf(" %d", m.Offset)
+		dense = dense &amp;&amp; m.Offset == int64(i)
+	}
+	fmt.Println()
+	check(dense, "offsets are 0..n-1 in each partition")
+
+	// Unknown topic: a clear error, not a silent drop.
+	_, err := broker.Publish("nope", "u1", "x")
+	fmt.Printf("publish to unknown topic: rejected (%v)\n", err)
+	check(err != nil, "unknown topic rejected")
+
+	// A slow consumer (200 ms per message) must not slow down the publisher.
+	must(broker.CreateTopic("audit", 1))
+	slow := must(broker.Group("audit", "slow", must(NewExponentialBackoff(1, 5))))
+	ok(slow.Join("slow-1", SubscriberFunc(func(m Message) error {
+		time.Sleep(200 * time.Millisecond)
+		return nil
+	})))
+	ok(slow.Start())
+	t0 := time.Now()
+	for i := 0; i &lt; 5; i++ {
+		must(broker.Publish("audit", "k", fmt.Sprintf("a%d", i)))
+	}
+	took := time.Since(t0)
+	fmt.Println("5 publishes with a slow consumer took under 50 ms")
+	check(took &lt; 50*time.Millisecond, fmt.Sprintf("publish does not wait for consumers (took %v)", took))
+
+	// Replay: billing rewinds partition 1 to offset 0 (for example after fixing a bug in billing).
+	before := billing.Delivered.Load()
+	ok(billing.Seek(1, 0))
+	awaitDrained(billing, 3*time.Second)
+	fmt.Printf("billing replayed p1 from 0: +%d messages, lag=%d\n", billing.Delivered.Load()-before, billing.Lag())
+	check(billing.Delivered.Load()-before == 4, "replay of p1 delivers its 4 messages again")
+
+	broker.Shutdown()
+	fmt.Printf("ALL %d CHECKS PASSED\n", checks)
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Demo with simple checks.
+// Build: g++ -std=c++14 -O2 -Wall -Wextra -pthread main.cpp -o pubsub &amp;&amp; ./pubsub
+#include "pubsub.h"
+#include &lt;cstdio&gt;
+#include &lt;cstdlib&gt;
+
+static int checks = 0;
+static void check(bool ok, const std::string&amp; what) {
+    if (!ok) { std::printf("FAILED: %s\n", what.c_str()); std::exit(1); }
+    ++checks;
+}
+
+// Wait until the group has done every message (lag 0), or about 3 seconds.
+static void awaitDrained(ConsumerGroup&amp; g) {
+    for (int i = 0; i &lt; 600 &amp;&amp; g.lag() &gt; 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+}
+
+// Remembers "key -&gt; values in the order this group handled them". Many threads call it.
+struct Seen {
+    std::mutex m;
+    std::map&lt;std::string, std::vector&lt;std::string&gt;&gt; byKey;
+    void record(const Message&amp; msg) {
+        std::lock_guard&lt;std::mutex&gt; lk(m);
+        byKey[msg.key].push_back(msg.value);
+    }
+    std::vector&lt;std::string&gt; get(const std::string&amp; key) {
+        std::lock_guard&lt;std::mutex&gt; lk(m);
+        return byKey[key];
+    }
+};
+
+static std::string joined(const std::vector&lt;std::string&gt;&amp; v) {
+    std::string s;
+    for (size_t i = 0; i &lt; v.size(); ++i) s += (i ? " " : "") + v[i];
+    return s;
+}
+
+int main() {
+    Broker broker;
+    Topic&amp; orders = broker.createTopic("orders", 3);
+
+    // Group 1: billing. Two members share the three partitions.
+    Seen billingSeen;
+    ConsumerGroup&amp; billing = broker.group("orders", "billing", std::make_shared&lt;ExponentialBackoff&gt;(3, 5));
+    billing.join("billing-A", [&amp;](const Message&amp; m) { billingSeen.record(m); });
+    billing.join("billing-B", [&amp;](const Message&amp; m) { billingSeen.record(m); });
+
+    // Group 2: email. One member. It fails once on o5 (a short outage) and always on "poison".
+    Seen emailSeen;
+    std::atomic&lt;bool&gt; failedOnce{false};
+    ConsumerGroup&amp; email = broker.group("orders", "email", std::make_shared&lt;ExponentialBackoff&gt;(3, 5));
+    email.join("email-1", [&amp;](const Message&amp; m) {
+        if (m.value == "poison") throw std::runtime_error("cannot render template");
+        if (m.value == "o5" &amp;&amp; !failedOnce.exchange(true)) throw std::runtime_error("SMTP timeout");
+        emailSeen.record(m);
+    });
+
+    billing.start();
+    email.start();
+
+    const char* events[][2] = {{"u1", "o1"}, {"u2", "o2"}, {"u3", "o3"}, {"u1", "o4"}, {"u2", "o5"},
+                               {"u3", "o6"}, {"u4", "poison"}, {"u1", "o7"}, {"u2", "o8"}, {"u3", "o9"}};
+    std::map&lt;std::string, std::vector&lt;std::string&gt;&gt; published;
+    for (auto&amp; e : events) {
+        broker.publish("orders", e[0], e[1]);
+        if (std::string(e[1]) != "poison") published[e[0]].push_back(e[1]);
+    }
+
+    std::printf("topic orders: %d partitions\n", static_cast&lt;int&gt;(orders.partitions().size()));
+    for (auto&amp; p : orders.partitions()) {
+        std::printf("  p%d:", p-&gt;id());
+        for (auto&amp; m : p-&gt;read(0, 100, 0)) std::printf(" %s=%s", m.key.c_str(), m.value.c_str());
+        std::printf("\n");
+    }
+
+    awaitDrained(billing);
+    awaitDrained(email);
+    for (auto* g : {&amp;billing, &amp;email}) {
+        std::printf("%s assignment:", g == &amp;billing ? "billing" : "email  ");
+        for (auto&amp; a : g-&gt;assignment()) std::printf(" p%d-&gt;%s", a.first, a.second.c_str());
+        std::printf("\n");
+    }
+    std::printf("billing: delivered=%d retries=%d dlq=%d\n", billing.delivered.load(), billing.retries.load(),
+                billing.deadLettered.load());
+    std::printf("email:   delivered=%d retries=%d dlq=%d\n", email.delivered.load(), email.retries.load(),
+                email.deadLettered.load());
+
+    std::printf("email per-key order:");
+    for (auto&amp; kv : published) std::printf(" %s=[%s]", kv.first.c_str(), joined(emailSeen.get(kv.first)).c_str());
+    std::printf("\n");
+    for (auto&amp; kv : published) {
+        check(emailSeen.get(kv.first) == kv.second, "email order for " + kv.first);
+        check(billingSeen.get(kv.first) == kv.second, "billing order for " + kv.first);
+    }
+    check(billing.delivered == 10, "billing got all 10 (its own offsets)");
+    check(email.delivered == 9 &amp;&amp; email.retries == 3, "email: 9 ok, 1 + 2 retries");
+    check(email.deadLettered == 1, "one poison message dead-lettered");
+
+    auto parked = broker.topic("orders.dlq").partitions()[0]-&gt;read(0, 10, 0);
+    for (auto&amp; m : parked) std::printf("dead letter: %s\n", m.str().c_str());
+    check(parked.size() == 1 &amp;&amp; parked[0].value.compare(0, 6, "poison") == 0, "DLQ content");
+
+    // Offsets in one partition are 0, 1, 2, 3 with no gaps.
+    std::printf("p1 offsets:");
+    auto p1 = orders.partitions()[1]-&gt;read(0, 100, 0);
+    bool dense = p1.size() == 4;
+    for (size_t i = 0; i &lt; p1.size(); ++i) {
+        std::printf(" %ld", p1[i].offset);
+        dense = dense &amp;&amp; p1[i].offset == static_cast&lt;long&gt;(i);
+    }
+    std::printf("\n");
+    check(dense, "offsets are 0..n-1 in each partition");
+
+    // Unknown topic: a clear error, not a silent drop.
+    try {
+        broker.publish("nope", "u1", "x");
+        check(false, "unknown topic must fail");
+    } catch (const std::invalid_argument&amp; e) {
+        std::printf("publish to unknown topic: rejected (%s)\n", e.what());
+        check(true, "unknown topic rejected");
+    }
+
+    // A slow consumer (200 ms per message) must not slow down the publisher.
+    broker.createTopic("audit", 1);
+    ConsumerGroup&amp; slow = broker.group("audit", "slow", std::make_shared&lt;ExponentialBackoff&gt;(1, 5));
+    slow.join("slow-1", [](const Message&amp;) { std::this_thread::sleep_for(std::chrono::milliseconds(200)); });
+    slow.start();
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i &lt; 5; ++i) broker.publish("audit", "k", "a" + std::to_string(i));
+    long tookMs = static_cast&lt;long&gt;(std::chrono::duration_cast&lt;std::chrono::milliseconds&gt;(
+        std::chrono::steady_clock::now() - t0).count());
+    std::printf("5 publishes with a slow consumer took under 50 ms\n");
+    check(tookMs &lt; 50, "publish does not wait for consumers (took " + std::to_string(tookMs) + " ms)");
+
+    // Replay: billing rewinds partition 1 to offset 0 (for example after fixing a bug in billing).
+    int before = billing.delivered;
+    billing.seek(1, 0);
+    awaitDrained(billing);
+    std::printf("billing replayed p1 from 0: +%d messages, lag=%ld\n", billing.delivered - before, billing.lag());
+    check(billing.delivered - before == 4, "replay of p1 delivers its 4 messages again");
+
+    broker.shutdown();
+    std::printf("ALL %d CHECKS PASSED\n", checks);
+    return 0;
+}</code></pre>
+    </div>
+  </div>
+  <p>Output (the same in all three languages):</p>
+<pre class="terminal"><code>topic orders: 3 partitions
+  p0: u3=o3 u3=o6 u3=o9
+  p1: u1=o1 u1=o4 u4=poison u1=o7
+  p2: u2=o2 u2=o5 u2=o8
+billing assignment: p0-&gt;billing-A p1-&gt;billing-B p2-&gt;billing-A
+email   assignment: p0-&gt;email-1 p1-&gt;email-1 p2-&gt;email-1
+billing: delivered=10 retries=0 dlq=0
+email:   delivered=9 retries=3 dlq=1
+email per-key order: u1=[o1 o4 o7] u2=[o2 o5 o8] u3=[o3 o6 o9]
+dead letter: orders.dlq-0@0 email=poison (from orders-1@2, cannot render template)
+p1 offsets: 0 1 2 3
+publish to unknown topic: rejected (no topic nope)
+5 publishes with a slow consumer took under 50 ms
+billing replayed p1 from 0: +4 messages, lag=0
+ALL 14 CHECKS PASSED</code></pre>
+  <p>What this code does:</p>
+  <ul>
+    <li><b>Partition</b> keeps a list and one lock. <code>append</code> adds at the end and wakes waiting readers. <code>read</code> copies a slice out under the lock, so slow consumer code never runs while the lock is held.</li>
+    <li><b>ConsumerGroup.start</b> gives each partition to one member and starts one worker per partition. That single worker is what keeps per-key order.</li>
+    <li><b>runWorker</b> reads a batch, delivers each message, then commits with compare-and-set. If someone called <code>seek</code> meanwhile, the offset no longer matches, so the worker drops the batch and reads again.</li>
+    <li><b>deliver</b> retries with backoff, then sends the message to <code>orders.dlq</code>. It returns false only when the group is stopping; then the worker exits without committing, so the message is not lost.</li>
+    <li><b>main</b> runs two groups on one topic and checks 14 things: per-key order, counts, the DLQ, offsets with no gaps, an unknown topic, a slow consumer, and replay.</li>
+  </ul>
+  <p>Read the output against the requirements. Every group got its own full copy (billing 10, email 9 plus 1 dead letter). Per-key order holds in both groups, even though billing used two members and email retried in the middle of p1. The poison message cost exactly two retries and then moved to <code>orders.dlq</code>, with where it came from (<code>orders-1@2</code>) and why. Five publishes took almost no time even though the "audit" consumer needs 200 ms per message. Replay of p1 delivered its four messages again: that is <a href="{{BASE}}interview/glossary#at-least-once">at-least-once</a> in action, and why consumers must be <a href="{{BASE}}interview/glossary#idempotent">idempotent</a> (handling the same message twice has the same effect as once).</p>

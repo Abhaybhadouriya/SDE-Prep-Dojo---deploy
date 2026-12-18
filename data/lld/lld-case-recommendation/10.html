@@ -1,0 +1,1262 @@
+
+  <h2>Full code (runs as is)</h2>
+  <p>One file per language, about 300 lines each. Same classes, same data, same output. Read the walk-through below the output first if the file feels long.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+public class RecommendationEngine {
+
+    // ---------- model ----------
+    static final class Item {
+        final String id, category;
+        final int minAge;                                    // 0 = everyone, 18 = adults only
+        Item(String id, String category, int minAge) { this.id = id; this.category = category; this.minAge = minAge; }
+    }
+
+    static final class User {
+        final String id;
+        final int age;
+        User(String id, int age) { this.id = id; this.age = age; }
+    }
+
+    /** One candidate item with a score. */
+    static final class Scored {
+        final String itemId;
+        final double score;
+        Scored(String itemId, double score) { this.itemId = itemId; this.score = score; }
+    }
+
+    // ---------- read-only data that the offline job builds ----------
+    static final class Snapshot {
+        final int version;
+        final Map&lt;String, Set&lt;String&gt;&gt; watched;              // user -&gt; items; never changed after build
+        final Map&lt;String, Integer&gt; watchCount;               // item -&gt; how many users watched it
+
+        Snapshot(int version, Map&lt;String, Set&lt;String&gt;&gt; events) {
+            this.version = version;
+            Map&lt;String, Set&lt;String&gt;&gt; w = new TreeMap&lt;&gt;();
+            Map&lt;String, Integer&gt; c = new TreeMap&lt;&gt;();
+            for (Map.Entry&lt;String, Set&lt;String&gt;&gt; e : events.entrySet()) {
+                w.put(e.getKey(), Collections.unmodifiableSet(new TreeSet&lt;&gt;(e.getValue())));
+                for (String item : e.getValue()) c.merge(item, 1, Integer::sum);
+            }
+            watched = Collections.unmodifiableMap(w);
+            watchCount = Collections.unmodifiableMap(c);
+        }
+
+        Set&lt;String&gt; seenBy(String userId) { return watched.getOrDefault(userId, Collections.emptySet()); }
+    }
+
+    /** Takes watch events all day; rebuild() publishes a new Snapshot with one atomic swap. */
+    static final class InteractionStore {
+        private final Map&lt;String, Set&lt;String&gt;&gt; log = new TreeMap&lt;&gt;();      // guarded by "this"
+        private final AtomicReference&lt;Snapshot&gt; current =
+            new AtomicReference&lt;&gt;(new Snapshot(0, new TreeMap&lt;&gt;()));
+
+        synchronized void watch(String userId, String itemId) {
+            log.computeIfAbsent(userId, k -&gt; new TreeSet&lt;&gt;()).add(itemId);
+        }
+
+        void rebuild() {                                     // the offline job (one at a time)
+            Map&lt;String, Set&lt;String&gt;&gt; copy = new TreeMap&lt;&gt;();
+            synchronized (this) {                            // hold the lock only while copying
+                for (Map.Entry&lt;String, Set&lt;String&gt;&gt; e : log.entrySet()) copy.put(e.getKey(), new TreeSet&lt;&gt;(e.getValue()));
+            }
+            Snapshot next = new Snapshot(current.get().version + 1, copy);   // slow part, no lock held
+            current.set(next);                               // readers see the old or the new one, never half
+        }
+
+        Snapshot current() { return current.get(); }
+    }
+
+    // ---------- sorting helpers ----------
+    static long key(double score) { return Math.round(score * 1_000_000); }  // compare to 6 decimals
+
+    /** Higher score first; equal scores by id, so every run gives the same order. */
+    static final Comparator&lt;Scored&gt; BY_SCORE = (a, b) -&gt; {
+        long x = key(a.score), y = key(b.score);
+        if (x != y) return Long.compare(y, x);
+        return a.itemId.compareTo(b.itemId);
+    };
+
+    static List&lt;Scored&gt; topK(List&lt;Scored&gt; list, int k) {
+        list.sort(BY_SCORE);
+        return new ArrayList&lt;&gt;(list.subList(0, Math.min(k, list.size())));
+    }
+
+    // ---------- Strategy: recommenders (raw scores, any scale) ----------
+    interface Recommender {
+        String name();
+        List&lt;Scored&gt; recommend(User user, Snapshot data, int k);
+    }
+
+    /** Score = number of users who watched the item. */
+    static final class PopularRecommender implements Recommender {
+        public String name() { return "popular"; }
+        public List&lt;Scored&gt; recommend(User user, Snapshot data, int k) {
+            List&lt;Scored&gt; out = new ArrayList&lt;&gt;();
+            for (Map.Entry&lt;String, Integer&gt; e : data.watchCount.entrySet()) out.add(new Scored(e.getKey(), e.getValue()));
+            return topK(out, k);
+        }
+    }
+
+    static double jaccard(Set&lt;String&gt; a, Set&lt;String&gt; b) {
+        int common = 0;
+        for (String x : a) if (b.contains(x)) common++;
+        int union = a.size() + b.size() - common;
+        return union == 0 ? 0 : (double) common / union;
+    }
+
+    /** "People like you": score = sum of Jaccard similarity of every user who watched the item. */
+    static final class SimilarUsersRecommender implements Recommender {
+        public String name() { return "similar"; }
+        public List&lt;Scored&gt; recommend(User user, Snapshot data, int k) {
+            Set&lt;String&gt; mine = data.seenBy(user.id);
+            Map&lt;String, Double&gt; score = new TreeMap&lt;&gt;();
+            for (Map.Entry&lt;String, Set&lt;String&gt;&gt; e : data.watched.entrySet()) {
+                if (e.getKey().equals(user.id)) continue;
+                double sim = jaccard(mine, e.getValue());
+                if (sim == 0) continue;
+                for (String item : e.getValue())
+                    if (!mine.contains(item)) score.merge(item, sim, Double::sum);
+            }
+            List&lt;Scored&gt; out = new ArrayList&lt;&gt;();
+            for (Map.Entry&lt;String, Double&gt; e : score.entrySet()) out.add(new Scored(e.getKey(), e.getValue()));
+            return topK(out, k);
+        }
+    }
+
+    // ---------- Chain of filters ----------
+    interface Filter { boolean keep(User user, Item item, Snapshot data); }
+
+    static final class AlreadyWatchedFilter implements Filter {
+        public boolean keep(User user, Item item, Snapshot data) { return !data.seenBy(user.id).contains(item.id); }
+    }
+
+    static final class AgeRatingFilter implements Filter {
+        public boolean keep(User user, Item item, Snapshot data) { return user.age &gt;= item.minAge; }
+    }
+
+    // ---------- Strategy: blender ----------
+    interface Blender { Map&lt;String, Double&gt; blend(Map&lt;String, List&lt;Scored&gt;&gt; bySource); }
+
+    static final class WeightedBlender implements Blender {
+        private final Map&lt;String, Double&gt; weights;
+        WeightedBlender(Map&lt;String, Double&gt; weights) { this.weights = weights; }
+        public Map&lt;String, Double&gt; blend(Map&lt;String, List&lt;Scored&gt;&gt; bySource) {
+            Map&lt;String, Double&gt; total = new TreeMap&lt;&gt;();
+            for (Map.Entry&lt;String, List&lt;Scored&gt;&gt; e : bySource.entrySet()) {
+                double w = weights.getOrDefault(e.getKey(), 0.0);
+                for (Scored s : e.getValue()) total.merge(s.itemId, w * s.score, Double::sum);
+            }
+            return total;
+        }
+    }
+
+    // ---------- Template Method: the fixed pipeline ----------
+    static abstract class Pipeline {
+        private final List&lt;Filter&gt; filters;
+        private final Blender blender;
+        private final int perCategory;
+
+        Pipeline(List&lt;Filter&gt; filters, Blender blender, int perCategory) {
+            this.filters = filters; this.blender = blender; this.perCategory = perCategory;
+        }
+
+        /** The hook: which recommenders to ask for this user. */
+        protected abstract List&lt;Recommender&gt; sources(User user, Snapshot data);
+
+        /** The template: the order of the steps is fixed here. */
+        final List&lt;Scored&gt; run(User user, Snapshot data, Map&lt;String, Item&gt; catalog, int k) {
+            Map&lt;String, List&lt;Scored&gt;&gt; bySource = new TreeMap&lt;&gt;();
+            for (Recommender r : sources(user, data)) {                    // 1. gather candidates
+                List&lt;Scored&gt; kept = new ArrayList&lt;&gt;();
+                for (Scored s : r.recommend(user, data, k * 3)) {           // over-fetch: filters drop some
+                    Item item = catalog.get(s.itemId);
+                    if (item != null &amp;&amp; passes(user, item, data)) kept.add(s);   // 2. filter
+                }
+                bySource.put(r.name(), normalise(kept));                     // 3. normalise to 0..1
+            }
+            List&lt;Scored&gt; ranked = new ArrayList&lt;&gt;();
+            for (Map.Entry&lt;String, Double&gt; e : blender.blend(bySource).entrySet())   // 4. blend
+                ranked.add(new Scored(e.getKey(), e.getValue()));
+            ranked.sort(BY_SCORE);                                           // 5. rank (with tie-break)
+            return diversify(ranked, catalog, k);                            // 6. diversify + top k
+        }
+
+        private boolean passes(User user, Item item, Snapshot data) {
+            for (Filter f : filters) if (!f.keep(user, item, data)) return false;   // first "no" stops
+            return true;
+        }
+
+        /** Divide by the biggest score, so every source is on the same 0..1 scale. */
+        static List&lt;Scored&gt; normalise(List&lt;Scored&gt; list) {
+            double max = 0;
+            for (Scored s : list) max = Math.max(max, s.score);
+            List&lt;Scored&gt; out = new ArrayList&lt;&gt;();
+            if (max &lt;= 0) return out;
+            for (Scored s : list) out.add(new Scored(s.itemId, s.score / max));
+            return out;
+        }
+
+        /** At most perCategory items per category; if that leaves fewer than k, fill from the skipped ones. */
+        List&lt;Scored&gt; diversify(List&lt;Scored&gt; ranked, Map&lt;String, Item&gt; catalog, int k) {
+            List&lt;Scored&gt; picked = new ArrayList&lt;&gt;(), skipped = new ArrayList&lt;&gt;();
+            Map&lt;String, Integer&gt; perCat = new HashMap&lt;&gt;();
+            for (Scored s : ranked) {
+                if (picked.size() == k) break;
+                String cat = catalog.get(s.itemId).category;
+                int used = perCat.getOrDefault(cat, 0);
+                if (used &lt; perCategory) { picked.add(s); perCat.put(cat, used + 1); }
+                else skipped.add(s);
+            }
+            for (Scored s : skipped) { if (picked.size() == k) break; picked.add(s); }
+            return picked;
+        }
+    }
+
+    /** Home page: cold-start users (fewer than 2 items watched) get popular items only. */
+    static final class HomePagePipeline extends Pipeline {
+        private final Recommender popular, similar;
+        HomePagePipeline(Recommender popular, Recommender similar, List&lt;Filter&gt; filters, Blender blender, int perCategory) {
+            super(filters, blender, perCategory);
+            this.popular = popular; this.similar = similar;
+        }
+        protected List&lt;Recommender&gt; sources(User user, Snapshot data) {
+            if (data.seenBy(user.id).size() &lt; 2) return List.of(popular);
+            return List.of(popular, similar);
+        }
+    }
+
+    // ---------- the service, and a caching Decorator around it ----------
+    interface RecService { List&lt;Scored&gt; recommend(String userId, int k); }
+
+    static final class RecommendationService implements RecService {
+        private final InteractionStore store;
+        private final Map&lt;String, User&gt; users;
+        private final Map&lt;String, Item&gt; catalog;
+        private final Pipeline pipeline;
+
+        RecommendationService(InteractionStore store, Map&lt;String, User&gt; users, Map&lt;String, Item&gt; catalog, Pipeline pipeline) {
+            this.store = store; this.users = users; this.catalog = catalog; this.pipeline = pipeline;
+        }
+
+        public List&lt;Scored&gt; recommend(String userId, int k) {
+            User user = users.get(userId);
+            if (user == null) throw new IllegalArgumentException("unknown user " + userId);
+            Snapshot data = store.current();                 // read ONCE: the whole request uses one version
+            return pipeline.run(user, data, catalog, k);
+        }
+    }
+
+    interface Clock { long nowSeconds(); }
+
+    static final class ManualClock implements Clock {
+        private long now;
+        public long nowSeconds() { return now; }
+        void advance(long seconds) { now += seconds; }
+    }
+
+    static final class CachedRecService implements RecService {
+        private static final class Entry {
+            final List&lt;Scored&gt; items; final long expiresAt;
+            Entry(List&lt;Scored&gt; items, long expiresAt) { this.items = items; this.expiresAt = expiresAt; }
+        }
+        private final RecService inner;
+        private final Clock clock;
+        private final long ttlSeconds;
+        private final Map&lt;String, Entry&gt; cache = new ConcurrentHashMap&lt;&gt;();
+        final AtomicInteger hits = new AtomicInteger(), misses = new AtomicInteger();
+
+        CachedRecService(RecService inner, Clock clock, long ttlSeconds) {
+            this.inner = inner; this.clock = clock; this.ttlSeconds = ttlSeconds;
+        }
+
+        public List&lt;Scored&gt; recommend(String userId, int k) {
+            String key = userId + "|" + k;
+            long now = clock.nowSeconds();
+            Entry e = cache.get(key);
+            if (e != null &amp;&amp; now &lt; e.expiresAt) { hits.incrementAndGet(); return e.items; }
+            misses.incrementAndGet();
+            List&lt;Scored&gt; items = inner.recommend(userId, k);
+            cache.put(key, new Entry(items, now + ttlSeconds));
+            return items;
+        }
+    }
+
+    // ---------- demo ----------
+    static String show(List&lt;Scored&gt; list) {
+        StringBuilder sb = new StringBuilder();
+        for (Scored s : list) sb.append(sb.length() == 0 ? "" : ", ").append(s.itemId).append(String.format(" %.2f", s.score));
+        return sb.length() == 0 ? "(none)" : sb.toString();
+    }
+
+    public static void main(String[] args) {
+        Map&lt;String, Item&gt; catalog = new TreeMap&lt;&gt;();
+        String[][] items = {
+            {"Dune", "scifi", "13"}, {"Arrival", "scifi", "13"}, {"Alien", "scifi", "18"},
+            {"Gravity", "scifi", "13"}, {"Interstellar", "scifi", "13"}, {"Heat", "crime", "18"},
+            {"Up", "kids", "0"}, {"Coco", "kids", "0"}, {"Frozen", "kids", "0"}
+        };
+        for (String[] it : items) catalog.put(it[0], new Item(it[0], it[1], Integer.parseInt(it[2])));
+
+        Map&lt;String, User&gt; users = new TreeMap&lt;&gt;();
+        String[][] people = {{"ana", "25"}, {"bo", "30"}, {"cy", "12"}, {"dee", "40"}, {"eve", "15"}, {"fay", "35"}};
+        for (String[] p : people) users.put(p[0], new User(p[0], Integer.parseInt(p[1])));
+
+        InteractionStore store = new InteractionStore();
+        String[][] watches = {
+            {"ana", "Dune"}, {"ana", "Arrival"},
+            {"bo", "Dune"}, {"bo", "Arrival"}, {"bo", "Alien"}, {"bo", "Interstellar"}, {"bo", "Gravity"},
+            {"cy", "Up"}, {"cy", "Coco"},
+            {"dee", "Dune"}, {"dee", "Heat"}, {"dee", "Alien"},
+            {"fay", "Arrival"}, {"fay", "Interstellar"}, {"fay", "Frozen"}
+        };
+        for (String[] w : watches) store.watch(w[0], w[1]);
+        store.rebuild();                                     // offline job publishes snapshot v1
+
+        Map&lt;String, Double&gt; weights = new HashMap&lt;&gt;();
+        weights.put("popular", 0.4);
+        weights.put("similar", 0.6);
+        Pipeline home = new HomePagePipeline(new PopularRecommender(), new SimilarUsersRecommender(),
+            List.of(new AlreadyWatchedFilter(), new AgeRatingFilter()), new WeightedBlender(weights), 2);
+        RecommendationService service = new RecommendationService(store, users, catalog, home);
+
+        Snapshot v1 = store.current();
+        System.out.println("snapshot v" + v1.version);
+        System.out.println("jaccard(ana, bo)  = " + String.format("%.2f", jaccard(v1.seenBy("ana"), v1.seenBy("bo"))));
+        System.out.println("jaccard(ana, dee) = " + String.format("%.2f", jaccard(v1.seenBy("ana"), v1.seenBy("dee"))));
+        System.out.println("jaccard(ana, fay) = " + String.format("%.2f", jaccard(v1.seenBy("ana"), v1.seenBy("fay"))));
+        System.out.println("popular raw: " + show(new PopularRecommender().recommend(users.get("ana"), v1, 4)));
+        System.out.println("similar raw for ana: " + show(new SimilarUsersRecommender().recommend(users.get("ana"), v1, 4)));
+
+        System.out.println("ana (25): " + show(service.recommend("ana", 3)));
+        System.out.println("cy  (12): " + show(service.recommend("cy", 3)));
+        System.out.println("eve (15, new user): " + show(service.recommend("eve", 3)));
+
+        ManualClock clock = new ManualClock();
+        CachedRecService cached = new CachedRecService(service, clock, 300);   // TTL 5 minutes
+        System.out.println("cached eve: " + show(cached.recommend("eve", 3)));
+        store.watch("eve", "Up");                            // eve watches two films...
+        store.watch("eve", "Coco");
+        store.rebuild();                                     // ...and the job swaps in snapshot v2
+        clock.advance(120);
+        System.out.println("t=120s eve: " + show(cached.recommend("eve", 3)) + "  (cache, still v1)");
+        clock.advance(181);
+        System.out.println("t=301s eve: " + show(cached.recommend("eve", 3)) + "  (expired, v" + store.current().version + ")");
+        System.out.println("cache hits=" + cached.hits.get() + " misses=" + cached.misses.get());
+
+        try {
+            service.recommend("zed", 3);
+        } catch (IllegalArgumentException ex) {
+            System.out.println("error: " + ex.getMessage());
+        }
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+// ---------- model ----------
+
+type Item struct {
+	ID, Category string
+	MinAge       int // 0 = everyone, 18 = adults only
+}
+
+type User struct {
+	ID  string
+	Age int
+}
+
+// Scored is one candidate item with a score.
+type Scored struct {
+	ItemID string
+	Score  float64
+}
+
+// ---------- read-only data that the offline job builds ----------
+
+type Snapshot struct {
+	Version    int
+	Watched    map[string]map[string]bool // user -&gt; items; never changed after build
+	WatchCount map[string]int             // item -&gt; how many users watched it
+}
+
+func NewSnapshot(version int, events map[string]map[string]bool) *Snapshot {
+	s := &amp;Snapshot{Version: version, Watched: map[string]map[string]bool{}, WatchCount: map[string]int{}}
+	for user, items := range events {
+		copySet := map[string]bool{}
+		for item := range items {
+			copySet[item] = true
+			s.WatchCount[item]++
+		}
+		s.Watched[user] = copySet
+	}
+	return s
+}
+
+func (s *Snapshot) SeenBy(userID string) map[string]bool { return s.Watched[userID] } // nil map reads as empty
+
+// InteractionStore takes watch events all day; Rebuild publishes a new Snapshot with one atomic swap.
+type InteractionStore struct {
+	mu      sync.Mutex
+	log     map[string]map[string]bool // guarded by mu
+	current atomic.Pointer[Snapshot]
+}
+
+func NewInteractionStore() *InteractionStore {
+	st := &amp;InteractionStore{log: map[string]map[string]bool{}}
+	st.current.Store(NewSnapshot(0, nil))
+	return st
+}
+
+func (st *InteractionStore) Watch(userID, itemID string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.log[userID] == nil {
+		st.log[userID] = map[string]bool{}
+	}
+	st.log[userID][itemID] = true
+}
+
+func (st *InteractionStore) Rebuild() { // the offline job (one at a time)
+	copyLog := map[string]map[string]bool{}
+	st.mu.Lock() // hold the lock only while copying
+	for user, items := range st.log {
+		c := map[string]bool{}
+		for item := range items {
+			c[item] = true
+		}
+		copyLog[user] = c
+	}
+	st.mu.Unlock()
+	next := NewSnapshot(st.current.Load().Version+1, copyLog) // slow part, no lock held
+	st.current.Store(next)                                    // readers see the old or the new one, never half
+}
+
+func (st *InteractionStore) Current() *Snapshot { return st.current.Load() }
+
+// ---------- sorting helpers ----------
+
+func key(score float64) int64 { return int64(math.Round(score * 1000000)) } // compare to 6 decimals
+
+// sortByScore: higher score first; equal scores by id, so every run gives the same order.
+func sortByScore(list []Scored) {
+	sort.Slice(list, func(i, j int) bool {
+		x, y := key(list[i].Score), key(list[j].Score)
+		if x != y {
+			return x &gt; y
+		}
+		return list[i].ItemID &lt; list[j].ItemID
+	})
+}
+
+func topK(list []Scored, k int) []Scored {
+	sortByScore(list)
+	if len(list) &gt; k {
+		list = list[:k]
+	}
+	return list
+}
+
+// ---------- Strategy: recommenders (raw scores, any scale) ----------
+
+type Recommender interface {
+	Name() string
+	Recommend(user User, data *Snapshot, k int) []Scored
+}
+
+// PopularRecommender: score = number of users who watched the item.
+type PopularRecommender struct{}
+
+func (PopularRecommender) Name() string { return "popular" }
+func (PopularRecommender) Recommend(user User, data *Snapshot, k int) []Scored {
+	out := []Scored{}
+	for item, n := range data.WatchCount {
+		out = append(out, Scored{item, float64(n)})
+	}
+	return topK(out, k)
+}
+
+func jaccard(a, b map[string]bool) float64 {
+	common := 0
+	for x := range a {
+		if b[x] {
+			common++
+		}
+	}
+	union := len(a) + len(b) - common
+	if union == 0 {
+		return 0
+	}
+	return float64(common) / float64(union)
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// SimilarUsersRecommender: "people like you"; score = sum of Jaccard similarity of every user who watched the item.
+type SimilarUsersRecommender struct{}
+
+func (SimilarUsersRecommender) Name() string { return "similar" }
+func (SimilarUsersRecommender) Recommend(user User, data *Snapshot, k int) []Scored {
+	mine := data.SeenBy(user.ID)
+	score := map[string]float64{}
+	for _, other := range sortedKeys(data.Watched) { // fixed order, so the float sums are the same every run
+		if other == user.ID {
+			continue
+		}
+		theirs := data.Watched[other]
+		sim := jaccard(mine, theirs)
+		if sim == 0 {
+			continue
+		}
+		for _, item := range sortedKeys(theirs) {
+			if !mine[item] {
+				score[item] += sim
+			}
+		}
+	}
+	out := []Scored{}
+	for item, s := range score {
+		out = append(out, Scored{item, s})
+	}
+	return topK(out, k)
+}
+
+// ---------- Chain of filters ----------
+
+type Filter interface {
+	Keep(user User, item Item, data *Snapshot) bool
+}
+
+type AlreadyWatchedFilter struct{}
+
+func (AlreadyWatchedFilter) Keep(user User, item Item, data *Snapshot) bool {
+	return !data.SeenBy(user.ID)[item.ID]
+}
+
+type AgeRatingFilter struct{}
+
+func (AgeRatingFilter) Keep(user User, item Item, data *Snapshot) bool {
+	return user.Age &gt;= item.MinAge
+}
+
+// ---------- Strategy: blender ----------
+
+type Blender interface {
+	Blend(bySource map[string][]Scored) map[string]float64
+}
+
+type WeightedBlender struct{ Weights map[string]float64 }
+
+func (b WeightedBlender) Blend(bySource map[string][]Scored) map[string]float64 {
+	total := map[string]float64{}
+	for _, source := range sortedKeys(bySource) {
+		w := b.Weights[source] // missing source -&gt; weight 0
+		for _, s := range bySource[source] {
+			total[s.ItemID] += w * s.Score
+		}
+	}
+	return total
+}
+
+// ---------- Template Method, the Go way ----------
+// Go has no inheritance, so the fixed steps live in Pipeline and the "hook" is a small interface.
+
+type SourcePicker interface {
+	Sources(user User, data *Snapshot) []Recommender
+}
+
+type Pipeline struct {
+	Picker      SourcePicker
+	Filters     []Filter
+	Blender     Blender
+	PerCategory int
+}
+
+// Run is the template: the order of the steps is fixed here.
+func (p *Pipeline) Run(user User, data *Snapshot, catalog map[string]Item, k int) []Scored {
+	bySource := map[string][]Scored{}
+	for _, r := range p.Picker.Sources(user, data) { // 1. gather candidates
+		kept := []Scored{}
+		for _, s := range r.Recommend(user, data, k*3) { // over-fetch: filters drop some
+			item, ok := catalog[s.ItemID]
+			if ok &amp;&amp; p.passes(user, item, data) { // 2. filter
+				kept = append(kept, s)
+			}
+		}
+		bySource[r.Name()] = normalise(kept) // 3. normalise to 0..1
+	}
+	ranked := []Scored{}
+	for item, s := range p.Blender.Blend(bySource) { // 4. blend
+		ranked = append(ranked, Scored{item, s})
+	}
+	sortByScore(ranked)                    // 5. rank (with tie-break)
+	return p.diversify(ranked, catalog, k) // 6. diversify + top k
+}
+
+func (p *Pipeline) passes(user User, item Item, data *Snapshot) bool {
+	for _, f := range p.Filters {
+		if !f.Keep(user, item, data) { // first "no" stops
+			return false
+		}
+	}
+	return true
+}
+
+// normalise divides by the biggest score, so every source is on the same 0..1 scale.
+func normalise(list []Scored) []Scored {
+	max := 0.0
+	for _, s := range list {
+		max = math.Max(max, s.Score)
+	}
+	out := []Scored{}
+	if max &lt;= 0 {
+		return out
+	}
+	for _, s := range list {
+		out = append(out, Scored{s.ItemID, s.Score / max})
+	}
+	return out
+}
+
+// diversify: at most PerCategory items per category; if that leaves fewer than k, fill from the skipped ones.
+func (p *Pipeline) diversify(ranked []Scored, catalog map[string]Item, k int) []Scored {
+	picked, skipped := []Scored{}, []Scored{}
+	perCat := map[string]int{}
+	for _, s := range ranked {
+		if len(picked) == k {
+			break
+		}
+		cat := catalog[s.ItemID].Category
+		if perCat[cat] &lt; p.PerCategory {
+			picked = append(picked, s)
+			perCat[cat]++
+		} else {
+			skipped = append(skipped, s)
+		}
+	}
+	for _, s := range skipped {
+		if len(picked) == k {
+			break
+		}
+		picked = append(picked, s)
+	}
+	return picked
+}
+
+// HomePagePicker: cold-start users (fewer than 2 items watched) get popular items only.
+type HomePagePicker struct{ Popular, Similar Recommender }
+
+func (h HomePagePicker) Sources(user User, data *Snapshot) []Recommender {
+	if len(data.SeenBy(user.ID)) &lt; 2 {
+		return []Recommender{h.Popular}
+	}
+	return []Recommender{h.Popular, h.Similar}
+}
+
+// ---------- the service, and a caching Decorator around it ----------
+
+type RecService interface {
+	Recommend(userID string, k int) ([]Scored, error)
+}
+
+type RecommendationService struct {
+	store    *InteractionStore
+	users    map[string]User
+	catalog  map[string]Item
+	pipeline *Pipeline
+}
+
+func (s *RecommendationService) Recommend(userID string, k int) ([]Scored, error) {
+	user, ok := s.users[userID]
+	if !ok {
+		return nil, errors.New("unknown user " + userID)
+	}
+	data := s.store.Current() // read ONCE: the whole request uses one version
+	return s.pipeline.Run(user, data, s.catalog, k), nil
+}
+
+type Clock interface{ NowSeconds() int64 }
+
+type ManualClock struct{ now int64 }
+
+func (c *ManualClock) NowSeconds() int64  { return c.now }
+func (c *ManualClock) Advance(secs int64) { c.now += secs }
+
+type cacheEntry struct {
+	items     []Scored
+	expiresAt int64
+}
+
+type CachedRecService struct {
+	inner        RecService
+	clock        Clock
+	ttlSeconds   int64
+	mu           sync.Mutex
+	cache        map[string]cacheEntry // guarded by mu
+	hits, misses atomic.Int64
+}
+
+func NewCachedRecService(inner RecService, clock Clock, ttl int64) *CachedRecService {
+	return &amp;CachedRecService{inner: inner, clock: clock, ttlSeconds: ttl, cache: map[string]cacheEntry{}}
+}
+
+func (c *CachedRecService) Recommend(userID string, k int) ([]Scored, error) {
+	key := fmt.Sprintf("%s|%d", userID, k)
+	now := c.clock.NowSeconds()
+	c.mu.Lock()
+	e, ok := c.cache[key]
+	c.mu.Unlock()
+	if ok &amp;&amp; now &lt; e.expiresAt {
+		c.hits.Add(1)
+		return e.items, nil
+	}
+	c.misses.Add(1)
+	items, err := c.inner.Recommend(userID, k)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	c.cache[key] = cacheEntry{items, now + c.ttlSeconds}
+	c.mu.Unlock()
+	return items, nil
+}
+
+// ---------- demo ----------
+
+func show(list []Scored) string {
+	parts := []string{}
+	for _, s := range list {
+		parts = append(parts, fmt.Sprintf("%s %.2f", s.ItemID, s.Score))
+	}
+	if len(parts) == 0 {
+		return "(none)"
+	}
+	return strings.Join(parts, ", ")
+}
+
+func must(list []Scored, err error) []Scored {
+	if err != nil {
+		panic(err)
+	}
+	return list
+}
+
+func main() {
+	catalog := map[string]Item{}
+	for _, it := range []Item{
+		{"Dune", "scifi", 13}, {"Arrival", "scifi", 13}, {"Alien", "scifi", 18},
+		{"Gravity", "scifi", 13}, {"Interstellar", "scifi", 13}, {"Heat", "crime", 18},
+		{"Up", "kids", 0}, {"Coco", "kids", 0}, {"Frozen", "kids", 0},
+	} {
+		catalog[it.ID] = it
+	}
+
+	users := map[string]User{}
+	for _, u := range []User{{"ana", 25}, {"bo", 30}, {"cy", 12}, {"dee", 40}, {"eve", 15}, {"fay", 35}} {
+		users[u.ID] = u
+	}
+
+	store := NewInteractionStore()
+	watches := [][2]string{
+		{"ana", "Dune"}, {"ana", "Arrival"},
+		{"bo", "Dune"}, {"bo", "Arrival"}, {"bo", "Alien"}, {"bo", "Interstellar"}, {"bo", "Gravity"},
+		{"cy", "Up"}, {"cy", "Coco"},
+		{"dee", "Dune"}, {"dee", "Heat"}, {"dee", "Alien"},
+		{"fay", "Arrival"}, {"fay", "Interstellar"}, {"fay", "Frozen"},
+	}
+	for _, w := range watches {
+		store.Watch(w[0], w[1])
+	}
+	store.Rebuild() // offline job publishes snapshot v1
+
+	home := &amp;Pipeline{
+		Picker:      HomePagePicker{PopularRecommender{}, SimilarUsersRecommender{}},
+		Filters:     []Filter{AlreadyWatchedFilter{}, AgeRatingFilter{}},
+		Blender:     WeightedBlender{map[string]float64{"popular": 0.4, "similar": 0.6}},
+		PerCategory: 2,
+	}
+	service := &amp;RecommendationService{store, users, catalog, home}
+
+	v1 := store.Current()
+	fmt.Printf("snapshot v%d\n", v1.Version)
+	fmt.Printf("jaccard(ana, bo)  = %.2f\n", jaccard(v1.SeenBy("ana"), v1.SeenBy("bo")))
+	fmt.Printf("jaccard(ana, dee) = %.2f\n", jaccard(v1.SeenBy("ana"), v1.SeenBy("dee")))
+	fmt.Printf("jaccard(ana, fay) = %.2f\n", jaccard(v1.SeenBy("ana"), v1.SeenBy("fay")))
+	fmt.Println("popular raw: " + show(PopularRecommender{}.Recommend(users["ana"], v1, 4)))
+	fmt.Println("similar raw for ana: " + show(SimilarUsersRecommender{}.Recommend(users["ana"], v1, 4)))
+
+	fmt.Println("ana (25): " + show(must(service.Recommend("ana", 3))))
+	fmt.Println("cy  (12): " + show(must(service.Recommend("cy", 3))))
+	fmt.Println("eve (15, new user): " + show(must(service.Recommend("eve", 3))))
+
+	clock := &amp;ManualClock{}
+	cached := NewCachedRecService(service, clock, 300) // TTL 5 minutes
+	fmt.Println("cached eve: " + show(must(cached.Recommend("eve", 3))))
+	store.Watch("eve", "Up") // eve watches two films...
+	store.Watch("eve", "Coco")
+	store.Rebuild() // ...and the job swaps in snapshot v2
+	clock.Advance(120)
+	fmt.Println("t=120s eve: " + show(must(cached.Recommend("eve", 3))) + "  (cache, still v1)")
+	clock.Advance(181)
+	fmt.Printf("t=301s eve: %s  (expired, v%d)\n", show(must(cached.Recommend("eve", 3))), store.Current().Version)
+	fmt.Printf("cache hits=%d misses=%d\n", cached.hits.Load(), cached.misses.Load())
+
+	if _, err := service.Recommend("zed", 3); err != nil {
+		fmt.Println("error: " + err.Error())
+	}
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Build (Windows MinGW, no threads):  g++ -std=c++14 -Wall -pedantic-errors recommendation_engine.cpp
+// Build (Linux/WSL, with locks):      g++ -std=c++14 -Wall -pedantic-errors -pthread -DHAVE_STD_MUTEX recommendation_engine.cpp
+#include &lt;algorithm&gt;
+#include &lt;atomic&gt;
+#include &lt;cmath&gt;
+#include &lt;cstdio&gt;
+#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;set&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+#ifdef HAVE_STD_MUTEX
+#include &lt;mutex&gt;
+#define LOCK(m) std::lock_guard&lt;std::mutex&gt; guard(m)
+#else
+#define LOCK(m)   // single-threaded build: no lock needed
+#endif
+using namespace std;
+
+// ---------- model ----------
+struct Item {
+    string id, category;
+    int minAge;                                       // 0 = everyone, 18 = adults only
+};
+
+struct User {
+    string id;
+    int age;
+};
+
+struct Scored {                                       // one candidate item with a score
+    string itemId;
+    double score;
+};
+
+// ---------- read-only data that the offline job builds ----------
+struct Snapshot {
+    int version;
+    map&lt;string, set&lt;string&gt;&gt; watched;                 // user -&gt; items; never changed after build
+    map&lt;string, int&gt; watchCount;                      // item -&gt; how many users watched it
+
+    Snapshot(int v, const map&lt;string, set&lt;string&gt;&gt;&amp; events) : version(v), watched(events) {
+        for (const auto&amp; e : events)
+            for (const string&amp; item : e.second) watchCount[item]++;
+    }
+    const set&lt;string&gt;&amp; seenBy(const string&amp; userId) const {
+        static const set&lt;string&gt; none;
+        auto it = watched.find(userId);
+        return it == watched.end() ? none : it-&gt;second;
+    }
+};
+typedef shared_ptr&lt;const Snapshot&gt; SnapshotPtr;
+
+// Takes watch events all day; rebuild() publishes a new Snapshot with one atomic swap.
+class InteractionStore {
+    map&lt;string, set&lt;string&gt;&gt; log_;                    // guarded by mu_
+#ifdef HAVE_STD_MUTEX
+    mutex mu_;
+#endif
+    SnapshotPtr current_ = make_shared&lt;const Snapshot&gt;(0, map&lt;string, set&lt;string&gt;&gt;());
+public:
+    void watch(const string&amp; userId, const string&amp; itemId) {
+        LOCK(mu_);
+        log_[userId].insert(itemId);
+    }
+    void rebuild() {                                  // the offline job (one at a time)
+        map&lt;string, set&lt;string&gt;&gt; copy;
+        {
+            LOCK(mu_);                                // hold the lock only while copying
+            copy = log_;
+        }
+        SnapshotPtr next = make_shared&lt;const Snapshot&gt;(current()-&gt;version + 1, copy);  // slow part, no lock held
+        atomic_store(&amp;current_, next);                // readers see the old or the new one, never half
+    }
+    SnapshotPtr current() const { return atomic_load(&amp;current_); }
+};
+
+// ---------- sorting helpers ----------
+long long key(double score) { return llround(score * 1000000); }   // compare to 6 decimals
+
+// Higher score first; equal scores by id, so every run gives the same order.
+bool byScore(const Scored&amp; a, const Scored&amp; b) {
+    long long x = key(a.score), y = key(b.score);
+    if (x != y) return x &gt; y;
+    return a.itemId &lt; b.itemId;
+}
+
+vector&lt;Scored&gt; topK(vector&lt;Scored&gt; list, size_t k) {
+    sort(list.begin(), list.end(), byScore);
+    if (list.size() &gt; k) list.resize(k);
+    return list;
+}
+
+// ---------- Strategy: recommenders (raw scores, any scale) ----------
+class Recommender {
+public:
+    virtual ~Recommender() {}
+    virtual string name() const = 0;
+    virtual vector&lt;Scored&gt; recommend(const User&amp; user, const Snapshot&amp; data, size_t k) const = 0;
+};
+
+// Score = number of users who watched the item.
+class PopularRecommender : public Recommender {
+public:
+    string name() const override { return "popular"; }
+    vector&lt;Scored&gt; recommend(const User&amp;, const Snapshot&amp; data, size_t k) const override {
+        vector&lt;Scored&gt; out;
+        for (const auto&amp; e : data.watchCount) out.push_back({e.first, (double)e.second});
+        return topK(out, k);
+    }
+};
+
+double jaccard(const set&lt;string&gt;&amp; a, const set&lt;string&gt;&amp; b) {
+    int common = 0;
+    for (const string&amp; x : a) if (b.count(x)) common++;
+    int unionSize = (int)a.size() + (int)b.size() - common;
+    return unionSize == 0 ? 0 : (double)common / unionSize;
+}
+
+// "People like you": score = sum of Jaccard similarity of every user who watched the item.
+class SimilarUsersRecommender : public Recommender {
+public:
+    string name() const override { return "similar"; }
+    vector&lt;Scored&gt; recommend(const User&amp; user, const Snapshot&amp; data, size_t k) const override {
+        const set&lt;string&gt;&amp; mine = data.seenBy(user.id);
+        map&lt;string, double&gt; score;
+        for (const auto&amp; e : data.watched) {
+            if (e.first == user.id) continue;
+            double sim = jaccard(mine, e.second);
+            if (sim == 0) continue;
+            for (const string&amp; item : e.second)
+                if (!mine.count(item)) score[item] += sim;
+        }
+        vector&lt;Scored&gt; out;
+        for (const auto&amp; e : score) out.push_back({e.first, e.second});
+        return topK(out, k);
+    }
+};
+
+// ---------- Chain of filters ----------
+class Filter {
+public:
+    virtual ~Filter() {}
+    virtual bool keep(const User&amp; user, const Item&amp; item, const Snapshot&amp; data) const = 0;
+};
+
+class AlreadyWatchedFilter : public Filter {
+public:
+    bool keep(const User&amp; user, const Item&amp; item, const Snapshot&amp; data) const override {
+        return !data.seenBy(user.id).count(item.id);
+    }
+};
+
+class AgeRatingFilter : public Filter {
+public:
+    bool keep(const User&amp; user, const Item&amp; item, const Snapshot&amp;) const override { return user.age &gt;= item.minAge; }
+};
+
+// ---------- Strategy: blender ----------
+class Blender {
+public:
+    virtual ~Blender() {}
+    virtual map&lt;string, double&gt; blend(const map&lt;string, vector&lt;Scored&gt;&gt;&amp; bySource) const = 0;
+};
+
+class WeightedBlender : public Blender {
+    map&lt;string, double&gt; weights_;
+public:
+    explicit WeightedBlender(map&lt;string, double&gt; w) : weights_(w) {}
+    map&lt;string, double&gt; blend(const map&lt;string, vector&lt;Scored&gt;&gt;&amp; bySource) const override {
+        map&lt;string, double&gt; total;
+        for (const auto&amp; e : bySource) {
+            auto it = weights_.find(e.first);
+            double w = it == weights_.end() ? 0.0 : it-&gt;second;   // missing source -&gt; weight 0
+            for (const Scored&amp; s : e.second) total[s.itemId] += w * s.score;
+        }
+        return total;
+    }
+};
+
+// ---------- Template Method: the fixed pipeline ----------
+class Pipeline {
+    vector&lt;shared_ptr&lt;Filter&gt;&gt; filters_;
+    shared_ptr&lt;Blender&gt; blender_;
+    int perCategory_;
+protected:
+    // The hook: which recommenders to ask for this user.
+    virtual vector&lt;const Recommender*&gt; sources(const User&amp; user, const Snapshot&amp; data) const = 0;
+public:
+    Pipeline(vector&lt;shared_ptr&lt;Filter&gt;&gt; f, shared_ptr&lt;Blender&gt; b, int perCategory)
+        : filters_(f), blender_(b), perCategory_(perCategory) {}
+    virtual ~Pipeline() {}
+
+    // The template: the order of the steps is fixed here (not virtual).
+    vector&lt;Scored&gt; run(const User&amp; user, const Snapshot&amp; data, const map&lt;string, Item&gt;&amp; catalog, size_t k) const {
+        map&lt;string, vector&lt;Scored&gt;&gt; bySource;
+        for (const Recommender* r : sources(user, data)) {             // 1. gather candidates
+            vector&lt;Scored&gt; kept;
+            for (const Scored&amp; s : r-&gt;recommend(user, data, k * 3)) {  // over-fetch: filters drop some
+                auto it = catalog.find(s.itemId);
+                if (it != catalog.end() &amp;&amp; passes(user, it-&gt;second, data)) kept.push_back(s);   // 2. filter
+            }
+            bySource[r-&gt;name()] = normalise(kept);                      // 3. normalise to 0..1
+        }
+        vector&lt;Scored&gt; ranked;
+        for (const auto&amp; e : blender_-&gt;blend(bySource)) ranked.push_back({e.first, e.second});   // 4. blend
+        sort(ranked.begin(), ranked.end(), byScore);                    // 5. rank (with tie-break)
+        return diversify(ranked, catalog, k);                           // 6. diversify + top k
+    }
+
+private:
+    bool passes(const User&amp; user, const Item&amp; item, const Snapshot&amp; data) const {
+        for (const auto&amp; f : filters_) if (!f-&gt;keep(user, item, data)) return false;   // first "no" stops
+        return true;
+    }
+
+    // Divide by the biggest score, so every source is on the same 0..1 scale.
+    static vector&lt;Scored&gt; normalise(const vector&lt;Scored&gt;&amp; list) {
+        double mx = 0;
+        for (const Scored&amp; s : list) mx = max(mx, s.score);
+        vector&lt;Scored&gt; out;
+        if (mx &lt;= 0) return out;
+        for (const Scored&amp; s : list) out.push_back({s.itemId, s.score / mx});
+        return out;
+    }
+
+    // At most perCategory items per category; if that leaves fewer than k, fill from the skipped ones.
+    vector&lt;Scored&gt; diversify(const vector&lt;Scored&gt;&amp; ranked, const map&lt;string, Item&gt;&amp; catalog, size_t k) const {
+        vector&lt;Scored&gt; picked, skipped;
+        map&lt;string, int&gt; perCat;
+        for (const Scored&amp; s : ranked) {
+            if (picked.size() == k) break;
+            const string&amp; cat = catalog.at(s.itemId).category;
+            if (perCat[cat] &lt; perCategory_) { picked.push_back(s); perCat[cat]++; }
+            else skipped.push_back(s);
+        }
+        for (const Scored&amp; s : skipped) { if (picked.size() == k) break; picked.push_back(s); }
+        return picked;
+    }
+};
+
+// Home page: cold-start users (fewer than 2 items watched) get popular items only.
+class HomePagePipeline : public Pipeline {
+    shared_ptr&lt;Recommender&gt; popular_, similar_;
+public:
+    HomePagePipeline(shared_ptr&lt;Recommender&gt; p, shared_ptr&lt;Recommender&gt; s,
+                     vector&lt;shared_ptr&lt;Filter&gt;&gt; f, shared_ptr&lt;Blender&gt; b, int perCategory)
+        : Pipeline(f, b, perCategory), popular_(p), similar_(s) {}
+protected:
+    vector&lt;const Recommender*&gt; sources(const User&amp; user, const Snapshot&amp; data) const override {
+        if (data.seenBy(user.id).size() &lt; 2) return {popular_.get()};
+        return {popular_.get(), similar_.get()};
+    }
+};
+
+// ---------- the service, and a caching Decorator around it ----------
+class RecService {
+public:
+    virtual ~RecService() {}
+    virtual vector&lt;Scored&gt; recommend(const string&amp; userId, size_t k) = 0;
+};
+
+class RecommendationService : public RecService {
+    InteractionStore&amp; store_;
+    map&lt;string, User&gt; users_;
+    map&lt;string, Item&gt; catalog_;
+    const Pipeline&amp; pipeline_;
+public:
+    RecommendationService(InteractionStore&amp; st, map&lt;string, User&gt; u, map&lt;string, Item&gt; c, const Pipeline&amp; p)
+        : store_(st), users_(u), catalog_(c), pipeline_(p) {}
+    vector&lt;Scored&gt; recommend(const string&amp; userId, size_t k) override {
+        auto it = users_.find(userId);
+        if (it == users_.end()) throw invalid_argument("unknown user " + userId);
+        SnapshotPtr data = store_.current();          // read ONCE: the whole request uses one version
+        return pipeline_.run(it-&gt;second, *data, catalog_, k);
+    }
+};
+
+class Clock {
+public:
+    virtual ~Clock() {}
+    virtual long long nowSeconds() const = 0;
+};
+
+class ManualClock : public Clock {
+    long long now_ = 0;
+public:
+    long long nowSeconds() const override { return now_; }
+    void advance(long long secs) { now_ += secs; }
+};
+
+class CachedRecService : public RecService {
+    struct Entry { vector&lt;Scored&gt; items; long long expiresAt; };
+    RecService&amp; inner_;
+    const Clock&amp; clock_;
+    long long ttlSeconds_;
+    map&lt;string, Entry&gt; cache_;                        // guarded by mu_
+#ifdef HAVE_STD_MUTEX
+    mutex mu_;
+#endif
+public:
+    atomic&lt;int&gt; hits{0}, misses{0};
+    CachedRecService(RecService&amp; inner, const Clock&amp; clock, long long ttl) : inner_(inner), clock_(clock), ttlSeconds_(ttl) {}
+
+    vector&lt;Scored&gt; recommend(const string&amp; userId, size_t k) override {
+        string key = userId + "|" + to_string(k);
+        long long now = clock_.nowSeconds();
+        {
+            LOCK(mu_);
+            auto it = cache_.find(key);
+            if (it != cache_.end() &amp;&amp; now &lt; it-&gt;second.expiresAt) { hits++; return it-&gt;second.items; }
+        }
+        misses++;
+        vector&lt;Scored&gt; items = inner_.recommend(userId, k);
+        {
+            LOCK(mu_);
+            cache_[key] = Entry{items, now + ttlSeconds_};
+        }
+        return items;
+    }
+};
+
+// ---------- demo ----------
+string fmt2(double x) { char buf[32]; snprintf(buf, sizeof buf, "%.2f", x); return buf; }
+
+string show(const vector&lt;Scored&gt;&amp; list) {
+    string out;
+    for (const Scored&amp; s : list) out += (out.empty() ? "" : ", ") + s.itemId + " " + fmt2(s.score);
+    return out.empty() ? "(none)" : out;
+}
+
+int main() {
+    map&lt;string, Item&gt; catalog;
+    vector&lt;Item&gt; items = {
+        {"Dune", "scifi", 13}, {"Arrival", "scifi", 13}, {"Alien", "scifi", 18},
+        {"Gravity", "scifi", 13}, {"Interstellar", "scifi", 13}, {"Heat", "crime", 18},
+        {"Up", "kids", 0}, {"Coco", "kids", 0}, {"Frozen", "kids", 0}};
+    for (const Item&amp; it : items) catalog[it.id] = it;
+
+    map&lt;string, User&gt; users;
+    vector&lt;User&gt; people = {{"ana", 25}, {"bo", 30}, {"cy", 12}, {"dee", 40}, {"eve", 15}, {"fay", 35}};
+    for (const User&amp; u : people) users[u.id] = u;
+
+    InteractionStore store;
+    vector&lt;pair&lt;string, string&gt;&gt; watches = {
+        {"ana", "Dune"}, {"ana", "Arrival"},
+        {"bo", "Dune"}, {"bo", "Arrival"}, {"bo", "Alien"}, {"bo", "Interstellar"}, {"bo", "Gravity"},
+        {"cy", "Up"}, {"cy", "Coco"},
+        {"dee", "Dune"}, {"dee", "Heat"}, {"dee", "Alien"},
+        {"fay", "Arrival"}, {"fay", "Interstellar"}, {"fay", "Frozen"}};
+    for (const auto&amp; w : watches) store.watch(w.first, w.second);
+    store.rebuild();                                  // offline job publishes snapshot v1
+
+    auto popular = make_shared&lt;PopularRecommender&gt;();
+    auto similar = make_shared&lt;SimilarUsersRecommender&gt;();
+    vector&lt;shared_ptr&lt;Filter&gt;&gt; filters = {make_shared&lt;AlreadyWatchedFilter&gt;(), make_shared&lt;AgeRatingFilter&gt;()};
+    auto blender = make_shared&lt;WeightedBlender&gt;(map&lt;string, double&gt;{{"popular", 0.4}, {"similar", 0.6}});
+    HomePagePipeline home(popular, similar, filters, blender, 2);
+    RecommendationService service(store, users, catalog, home);
+
+    SnapshotPtr v1 = store.current();
+    cout &lt;&lt; "snapshot v" &lt;&lt; v1-&gt;version &lt;&lt; "\n";
+    cout &lt;&lt; "jaccard(ana, bo)  = " &lt;&lt; fmt2(jaccard(v1-&gt;seenBy("ana"), v1-&gt;seenBy("bo"))) &lt;&lt; "\n";
+    cout &lt;&lt; "jaccard(ana, dee) = " &lt;&lt; fmt2(jaccard(v1-&gt;seenBy("ana"), v1-&gt;seenBy("dee"))) &lt;&lt; "\n";
+    cout &lt;&lt; "jaccard(ana, fay) = " &lt;&lt; fmt2(jaccard(v1-&gt;seenBy("ana"), v1-&gt;seenBy("fay"))) &lt;&lt; "\n";
+    cout &lt;&lt; "popular raw: " &lt;&lt; show(popular-&gt;recommend(users["ana"], *v1, 4)) &lt;&lt; "\n";
+    cout &lt;&lt; "similar raw for ana: " &lt;&lt; show(similar-&gt;recommend(users["ana"], *v1, 4)) &lt;&lt; "\n";
+
+    cout &lt;&lt; "ana (25): " &lt;&lt; show(service.recommend("ana", 3)) &lt;&lt; "\n";
+    cout &lt;&lt; "cy  (12): " &lt;&lt; show(service.recommend("cy", 3)) &lt;&lt; "\n";
+    cout &lt;&lt; "eve (15, new user): " &lt;&lt; show(service.recommend("eve", 3)) &lt;&lt; "\n";
+
+    ManualClock clock;
+    CachedRecService cached(service, clock, 300);     // TTL 5 minutes
+    cout &lt;&lt; "cached eve: " &lt;&lt; show(cached.recommend("eve", 3)) &lt;&lt; "\n";
+    store.watch("eve", "Up");                         // eve watches two films...
+    store.watch("eve", "Coco");
+    store.rebuild();                                  // ...and the job swaps in snapshot v2
+    clock.advance(120);
+    cout &lt;&lt; "t=120s eve: " &lt;&lt; show(cached.recommend("eve", 3)) &lt;&lt; "  (cache, still v1)\n";
+    clock.advance(181);
+    cout &lt;&lt; "t=301s eve: " &lt;&lt; show(cached.recommend("eve", 3)) &lt;&lt; "  (expired, v" &lt;&lt; store.current()-&gt;version &lt;&lt; ")\n";
+    cout &lt;&lt; "cache hits=" &lt;&lt; cached.hits &lt;&lt; " misses=" &lt;&lt; cached.misses &lt;&lt; "\n";
+
+    try {
+        service.recommend("zed", 3);
+    } catch (const invalid_argument&amp; ex) {
+        cout &lt;&lt; "error: " &lt;&lt; ex.what() &lt;&lt; "\n";
+    }
+}</code></pre>
+    </div>
+  </div>
+  <p>Run it: <code>javac RecommendationEngine.java &amp;&amp; java RecommendationEngine</code> (Java 11+), <code>go run main.go</code> (Go 1.22+; it uses <code>atomic.Pointer</code> and generics: code that works for any type, like a list of anything), <code>g++ -std=c++14 -Wall recommendation_engine.cpp &amp;&amp; ./a.out</code>. For the C++ version with real locks, build on Linux or WSL with <code>-pthread -DHAVE_STD_MUTEX</code>; the output is the same.</p>
+<pre class="terminal"><code>snapshot v1
+jaccard(ana, bo)  = 0.40
+jaccard(ana, dee) = 0.25
+jaccard(ana, fay) = 0.25
+popular raw: Arrival 3.00, Dune 3.00, Alien 2.00, Interstellar 2.00
+similar raw for ana: Alien 0.65, Interstellar 0.65, Gravity 0.40, Frozen 0.25
+ana (25): Alien 1.00, Interstellar 1.00, Frozen 0.43
+cy  (12): Frozen 0.40
+eve (15, new user): Arrival 0.40, Dune 0.40, Coco 0.13
+cached eve: Arrival 0.40, Dune 0.40, Coco 0.13
+t=120s eve: Arrival 0.40, Dune 0.40, Coco 0.13  (cache, still v1)
+t=301s eve: Arrival 0.40, Dune 0.40, Frozen 0.13  (expired, v2)
+cache hits=1 misses=2
+error: unknown user zed</code></pre>
+  <h3>Walk-through</h3>
+  <ul>
+    <li><b>Model.</b> <code>Item</code>, <code>User</code> and <code>Scored</code> are plain data. <code>Scored</code> is one candidate: an item id and a score.</li>
+    <li><b>Snapshot.</b> Built once from the event log, then never changed. It also counts watchers per item, so the popular recommender does not count again on every request.</li>
+    <li><b>InteractionStore.</b> <code>watch()</code> adds to the live log under a lock. <code>rebuild()</code> copies the log under the lock, builds the new snapshot <i>without</i> the lock, then swaps it in with one atomic write.</li>
+    <li><b>Recommenders.</b> Each returns raw scores on its own scale and knows nothing about weights, filters or other recommenders. <code>topK</code> sorts with <code>BY_SCORE</code>: higher score first, then item id.</li>
+    <li><b>Pipeline.run()</b> is the template: gather (ask each recommender for 3 times more items than we need, k &times; 3 = 9 for k = 3, because filters will remove some; this is called over-fetching), filter, normalise, blend, sort, diversify. It is <code>final</code> in Java and not virtual in C++ (in C++ only methods marked <code>virtual</code> can be replaced by a child class), so a subclass cannot reorder the steps. Go has no inheritance, so the hook is a small <code>SourcePicker</code> interface that the pipeline holds.</li>
+    <li><b>RecommendationService</b> reads the snapshot once and passes it down. Every recommender and filter in one request sees the same version.</li>
+    <li><b>CachedRecService</b> has the same interface as the service it wraps. It stores <code>expiresAt = now + TTL</code> and serves a hit only while <code>now &lt; expiresAt</code>. Time comes from a <code>Clock</code> interface, so the demo moves time forward by hand.</li>
+    <li><b>The demo's cache lines.</b> At t = 120 s Eve still gets the v1 answer from the cache, even though v2 exists: that is the price of a cache. At t = 301 s the entry has expired, the service runs on v2, and Coco (which Eve has now watched) is replaced by Frozen.</li>
+  </ul>
+  <div class="callout tip"><p><b>Why the code sorts instead of using a heap.</b> With 9 items, sorting is clearest. With n candidates and a small k, a heap of size k (keep the k best seen so far, drop the worst) costs about n &times; log k steps instead of n &times; log n. For n = 1,000,000 and k = 10: log<sub>2</sub> 10 &asymp; 3.3 vs log<sub>2</sub> 1,000,000 &asymp; 20, so about 6 times less work. See the <a href="{{BASE}}hld/d35">Top-K design</a>.</p></div>

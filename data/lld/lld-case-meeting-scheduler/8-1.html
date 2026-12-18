@@ -1,0 +1,1203 @@
+<h3>Part 2: the request, the service and the demo</h3>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// Part 2 of the meeting room scheduler: the request (Builder), the service (Facade) and the demo.
+// Build and run (both files together):  javac -d out *.java &amp;&amp; java -cp out Main
+import java.time.Duration;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+
+// ---------- 5. The request (Builder) and the service (Facade) ----------
+
+/** Builder: a request has 3 required parts and several optional ones. */
+final class MeetingRequest {
+    final String title, organizerId, roomId;        // roomId null = "any room"
+    final List&lt;String&gt; participantIds;
+    final TimeSlot slot;
+    final Recurrence recurrence;
+
+    private MeetingRequest(Builder b) {
+        title = b.title; organizerId = b.organizerId; roomId = b.roomId;
+        participantIds = List.copyOf(b.participants); slot = b.slot; recurrence = b.recurrence;
+    }
+    static Builder builder(String title, String organizerId, TimeSlot slot) { return new Builder(title, organizerId, slot); }
+
+    static final class Builder {
+        private final String title, organizerId;
+        private final TimeSlot slot;
+        private final List&lt;String&gt; participants = new ArrayList&lt;&gt;();
+        private Recurrence recurrence = Recurrence.none();
+        private String roomId;
+        private Builder(String t, String o, TimeSlot s) { title = t; organizerId = o; slot = s; }
+        Builder invite(String... userIds) { participants.addAll(List.of(userIds)); return this; }
+        Builder repeat(Recurrence r) { recurrence = r; return this; }
+        Builder inRoom(String id) { roomId = id; return this; }
+        MeetingRequest build() {
+            if (title == null || title.isBlank()) throw new IllegalArgumentException("title required");
+            if (slot == null) throw new IllegalArgumentException("slot required");
+            return new MeetingRequest(this);
+        }
+    }
+}
+
+/** The one class callers use. It owns rooms, people and meetings, and it decides the lock order. */
+final class MeetingScheduler {
+    private final Map&lt;String, RoomCalendar&gt; rooms = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, UserCalendar&gt; users = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Meeting&gt; meetings = new ConcurrentHashMap&lt;&gt;();
+    private final List&lt;MeetingListener&gt; listeners = new CopyOnWriteArrayList&lt;&gt;();
+    private final AtomicLong nextId = new AtomicLong();
+    private volatile RoomSelectionStrategy strategy;
+    private final ParticipantConflictPolicy policy;
+
+    MeetingScheduler(RoomSelectionStrategy strategy, ParticipantConflictPolicy policy) {
+        this.strategy = strategy; this.policy = policy;
+    }
+
+    void addRoom(Room r) { if (rooms.putIfAbsent(r.id(), new RoomCalendar(r)) != null) throw new IllegalArgumentException("duplicate room " + r.id()); }
+    void addUser(User u) { if (users.putIfAbsent(u.id(), new UserCalendar(u)) != null) throw new IllegalArgumentException("duplicate user " + u.id()); }
+    void addListener(MeetingListener l) { listeners.add(l); }
+    void setStrategy(RoomSelectionStrategy s) { strategy = s; }
+    String strategyName() { return strategy.name(); }
+
+    private UserCalendar userCal(String id) {
+        UserCalendar c = users.get(id);
+        if (c == null) throw new NotFoundException("no user " + id);
+        return c;
+    }
+
+    Meeting schedule(MeetingRequest req) {
+        // 1. Everyone in the meeting, without repeats, sorted by user id (the lock order).
+        Set&lt;String&gt; ids = new TreeSet&lt;&gt;(req.participantIds);
+        ids.add(req.organizerId);
+        List&lt;UserCalendar&gt; people = new ArrayList&lt;&gt;();
+        for (String id : ids) people.add(userCal(id));
+        User organizer = userCal(req.organizerId).user;
+        List&lt;TimeSlot&gt; occ = req.recurrence.occurrences(req.slot);
+
+        // 2. Candidate rooms: the named room, or every room that is big enough, in strategy order.
+        List&lt;Room&gt; candidates = new ArrayList&lt;&gt;();
+        if (req.roomId != null) {
+            RoomCalendar rc = rooms.get(req.roomId);
+            if (rc == null) throw new NotFoundException("no room " + req.roomId);
+            if (rc.room.capacity() &lt; people.size())
+                throw new NoRoomAvailableException(rc.room.name() + " seats " + rc.room.capacity() + ", need " + people.size());
+            candidates.add(rc.room);
+        } else {
+            for (RoomCalendar rc : rooms.values()) if (rc.room.capacity() &gt;= people.size()) candidates.add(rc.room);
+            candidates = strategy.rank(candidates);
+        }
+
+        // 3. Lock people in id order, then try rooms (each room locks itself inside tryReserveAll).
+        String id = "M" + nextId.incrementAndGet();
+        Meeting m = null;
+        for (UserCalendar c : people) c.lock.lock();
+        try {
+            if (policy == ParticipantConflictPolicy.REJECT)
+                for (UserCalendar c : people)
+                    if (c.clashesLocked(occ)) throw new ConflictException(c.user.name() + " is busy at " + req.slot);
+            for (Room r : candidates) {
+                if (rooms.get(r.id()).tryReserveAll(occ, id)) {
+                    List&lt;User&gt; who = new ArrayList&lt;&gt;();
+                    for (UserCalendar c : people) { c.addLocked(occ, id); who.add(c.user); }
+                    m = new Meeting(id, req.title, organizer, who, r, occ);
+                    meetings.put(id, m);
+                    break;
+                }
+            }
+        } finally {
+            for (UserCalendar c : people) c.lock.unlock();
+        }
+        if (m == null)
+            throw new NoRoomAvailableException("no room for " + people.size() + " at " + req.slot + (occ.size() &gt; 1 ? " x" + occ.size() : ""));
+        for (MeetingListener l : listeners) l.onScheduled(m);       // 4. tell listeners AFTER unlocking
+        return m;
+    }
+
+    void cancel(String meetingId, String byUserId) {
+        Meeting m = meetings.get(meetingId);
+        if (m == null) throw new NotFoundException("no meeting " + meetingId);
+        if (!m.organizer().id().equals(byUserId)) throw new IllegalStateException("only the organizer can cancel " + meetingId);
+        if (!meetings.remove(meetingId, m)) throw new NotFoundException("no meeting " + meetingId);   // only one cancel wins
+        m.markCancelled();
+        rooms.get(m.room().id()).release(m.slots(), meetingId);
+        for (User u : m.participants()) {
+            UserCalendar c = users.get(u.id());
+            c.lock.lock();
+            try { c.removeLocked(meetingId); } finally { c.lock.unlock(); }
+        }
+        for (MeetingListener l : listeners) l.onCancelled(m);
+    }
+
+    void respond(String meetingId, String userId, RsvpStatus s) {
+        Meeting m = meetings.get(meetingId);
+        if (m == null) throw new NotFoundException("no meeting " + meetingId);
+        User u = userCal(userId).user;
+        m.respond(u, s);
+        for (MeetingListener l : listeners) l.onRsvp(m, u, s);
+    }
+
+    List&lt;Room&gt; availableRooms(TimeSlot slot, int attendees) {
+        List&lt;Room&gt; out = new ArrayList&lt;&gt;();
+        for (RoomCalendar rc : rooms.values()) if (rc.room.capacity() &gt;= attendees &amp;&amp; rc.isFree(slot)) out.add(rc.room);
+        return strategy.rank(out);
+    }
+
+    int bookingsOn(String roomId, LocalDate day) { return rooms.get(roomId).countOn(day); }
+
+    /** Find a time: sort everyone's busy times, walk a cursor through them, keep gaps that are long enough. */
+    List&lt;TimeSlot&gt; findFreeSlots(List&lt;String&gt; userIds, LocalDateTime from, LocalDateTime to, Duration length) {
+        List&lt;TimeSlot&gt; busy = new ArrayList&lt;&gt;();
+        for (String id : userIds) busy.addAll(userCal(id).busyBetween(from, to));
+        busy.sort((a, b) -&gt; a.start().compareTo(b.start()));
+        List&lt;TimeSlot&gt; free = new ArrayList&lt;&gt;();
+        LocalDateTime cursor = from;
+        for (TimeSlot b : busy) {
+            if (b.start().isAfter(cursor) &amp;&amp; !cursor.plus(length).isAfter(b.start())) free.add(new TimeSlot(cursor, b.start()));
+            if (b.end().isAfter(cursor)) cursor = b.end();          // max(cursor, end): handles overlapping busy times
+        }
+        if (cursor.isBefore(to) &amp;&amp; !cursor.plus(length).isAfter(to)) free.add(new TimeSlot(cursor, to));
+        return free;
+    }
+}
+
+// ---------- 6. The demo: 9 steps, 22 checks ----------
+
+public class Main {
+    static int checks = 0;
+    static void check(boolean ok, String what) { if (!ok) throw new AssertionError("FAILED: " + what); checks++; }
+    static void expectThrows(Class&lt;? extends RuntimeException&gt; type, Runnable r, String what) {
+        try { r.run(); }
+        catch (RuntimeException e) {
+            check(type.isInstance(e), what + " (got " + e.getClass().getSimpleName() + ")");
+            System.out.println("  rejected as expected: " + e.getMessage());
+            return;
+        }
+        throw new AssertionError("FAILED: expected " + type.getSimpleName() + " for " + what);
+    }
+    static final LocalDate DAY = LocalDate.of(2026, 11, 24);              // a Tuesday
+    static TimeSlot slot(int day, int h1, int m1, int h2, int m2) {
+        return new TimeSlot(DAY.plusDays(day).atTime(h1, m1), DAY.plusDays(day).atTime(h2, m2));
+    }
+    static TimeSlot slot(int h1, int m1, int h2, int m2) { return slot(0, h1, m1, h2, m2); }
+    static String names(List&lt;Room&gt; rooms) {
+        List&lt;String&gt; out = new ArrayList&lt;&gt;();
+        for (Room r : rooms) out.add(r.name());
+        return out.toString();
+    }
+
+    public static void main(String[] args) throws Exception {
+        MeetingScheduler s = new MeetingScheduler(new BestFitCapacity(), ParticipantConflictPolicy.REJECT);
+        NotificationService notifier = new NotificationService();
+        s.addListener(notifier);
+        s.addRoom(new Room("R1", "Focus", 4, 1));
+        s.addRoom(new Room("R2", "Huddle", 6, 2));
+        s.addRoom(new Room("R3", "Board", 20, 3));
+        for (String n : List.of("alice", "bob", "chen", "dev", "eva", "fay")) s.addUser(new User(n, n));
+
+        System.out.println("== 1. book with " + s.strategyName() + " ==");
+        Meeting review = s.schedule(MeetingRequest.builder("Design review", "alice", slot(10, 0, 11, 0)).invite("bob", "chen").build());
+        System.out.println("  " + review);
+        check(review.room().id().equals("R1"), "3 people get the smallest room that fits (Focus, 4 seats)");
+        Meeting standup = s.schedule(MeetingRequest.builder("Standup", "dev", slot(10, 30, 11, 0)).invite("eva").build());
+        System.out.println("  " + standup);
+        check(standup.room().id().equals("R2"), "Focus is taken at 10:30, so the next best fit is Huddle");
+
+        System.out.println("== 2. overlaps and the half-open boundary ==");
+        expectThrows(NoRoomAvailableException.class,
+            () -&gt; s.schedule(MeetingRequest.builder("Sync", "fay", slot(10, 30, 11, 30)).inRoom("R1").build()),
+            "Focus 10:30-11:30 overlaps 10:00-11:00");
+        Meeting retro = s.schedule(MeetingRequest.builder("Retro", "eva", slot(11, 0, 12, 0)).inRoom("R1").build());
+        System.out.println("  " + retro + "  (starts exactly when the review ends: allowed)");
+        check(retro.room().id().equals("R1"), "[10,11) and [11,12) do not overlap");
+        expectThrows(ConflictException.class,
+            () -&gt; s.schedule(MeetingRequest.builder("Hiring", "dev", slot(10, 15, 10, 45)).invite("chen").build()),
+            "chen is already in the design review");
+        expectThrows(IllegalArgumentException.class, () -&gt; slot(12, 0, 11, 0), "end before start");
+        expectThrows(NoRoomAvailableException.class,
+            () -&gt; s.schedule(MeetingRequest.builder("Tiny", "bob", slot(14, 0, 15, 0)).inRoom("R1").invite("alice", "chen", "dev", "eva").build()),
+            "5 people do not fit in a 4-seat room");
+
+        System.out.println("== 3. weekly recurring meeting, all-or-nothing per room ==");
+        // Block Focus in week 3 first, then ask for a 4-week series in Focus: it must fail as a whole.
+        s.schedule(MeetingRequest.builder("Offsite prep", "dev", slot(14, 15, 0, 16, 0)).inRoom("R1").build());
+        expectThrows(NoRoomAvailableException.class,
+            () -&gt; s.schedule(MeetingRequest.builder("1:1", "alice", slot(15, 0, 15, 30)).invite("bob").repeat(Recurrence.weekly(4)).inRoom("R1").build()),
+            "week 3 clashes, so no week is booked in Focus");
+        check(s.bookingsOn("R1", DAY) == 2, "the failed series left nothing behind on day 1");
+        Meeting oneOnOne = s.schedule(MeetingRequest.builder("1:1", "alice", slot(15, 0, 15, 30)).invite("bob").repeat(Recurrence.weekly(4)).build());
+        System.out.println("  " + oneOnOne + " -&gt; " + oneOnOne.slots());
+        check(oneOnOne.room().id().equals("R2") &amp;&amp; oneOnOne.slots().size() == 4, "without a fixed room the series moves to Huddle, all 4 weeks");
+
+        System.out.println("== 4. RSVP ==");
+        s.respond(review.id(), "bob", RsvpStatus.ACCEPTED);
+        s.respond(review.id(), "chen", RsvpStatus.DECLINED);
+        check(review.rsvpOf("chen") == RsvpStatus.DECLINED, "chen declined");
+        expectThrows(IllegalArgumentException.class, () -&gt; s.respond(review.id(), "eva", RsvpStatus.ACCEPTED), "eva was never invited");
+
+        System.out.println("== 5. find a free time for alice + bob, 09:00-16:00, 30 min ==");
+        List&lt;TimeSlot&gt; free = s.findFreeSlots(List.of("alice", "bob"), DAY.atTime(9, 0), DAY.atTime(16, 0), Duration.ofMinutes(30));
+        System.out.println("  free: " + free);
+        check(free.equals(List.of(slot(9, 0, 10, 0), slot(11, 0, 15, 0), slot(15, 30, 16, 0))), "busy 10-11 and 15:00-15:30 are left out");
+
+        System.out.println("== 6. cancel ==");
+        expectThrows(IllegalStateException.class, () -&gt; s.cancel(review.id(), "bob"), "only the organizer cancels");
+        s.cancel(review.id(), "alice");
+        check(review.status() == MeetingStatus.CANCELLED, "status is CANCELLED");
+        expectThrows(NotFoundException.class, () -&gt; s.cancel(review.id(), "alice"), "double cancel");
+        Meeting sync = s.schedule(MeetingRequest.builder("Sync", "eva", slot(10, 0, 10, 30)).inRoom("R1").build());
+        check(sync.room().id().equals("R1"), "the freed slot can be booked again");
+        System.out.println("  " + sync);
+
+        System.out.println("== 7. switch strategy at runtime ==");
+        s.setStrategy(new NearestFloor(3));
+        Meeting near = s.schedule(MeetingRequest.builder("Coffee", "chen", slot(13, 0, 13, 30)).build());
+        System.out.println("  " + s.strategyName() + ": " + near);
+        check(near.room().id().equals("R3"), "nearest floor 3 picks Board even for one person");
+        s.setStrategy(new BestFitCapacity());
+        System.out.println("  rooms free 13:00-13:30 for 2: " + names(s.availableRooms(slot(13, 0, 13, 30), 2)));
+
+        System.out.println("== 8. concurrency: 50 bookers, one room, one slot ==");
+        notifier.quiet();
+        for (int i = 0; i &lt; 60; i++) s.addUser(new User("u" + i, "u" + i));
+        TimeSlot hot = slot(1, 9, 0, 10, 0);
+        List&lt;Meeting&gt; won = race(s, 50, i -&gt; MeetingRequest.builder("race", "u" + i, hot).inRoom("R2").build());
+        check(won.size() == 1, "exactly one booking wins Huddle (got " + won.size() + ")");
+        System.out.println("  50 tries on Huddle -&gt; " + won.size() + " booked, " + (50 - won.size()) + " told the room is taken");
+
+        TimeSlot hot2 = slot(2, 9, 0, 10, 0);
+        List&lt;Meeting&gt; any = race(s, 40, i -&gt; MeetingRequest.builder("any", "u" + i, hot2).build());
+        Set&lt;String&gt; roomsUsed = new TreeSet&lt;&gt;();
+        for (Meeting m : any) roomsUsed.add(m.room().id());
+        check(any.size() == 3 &amp;&amp; roomsUsed.size() == 3, "40 tries, 3 rooms -&gt; 3 bookings in 3 different rooms");
+        System.out.println("  40 tries on any room -&gt; " + any.size() + " booked in " + roomsUsed);
+
+        System.out.println("== 9. no deadlock: 200 meetings with participants locked in opposite orders ==");
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        CountDownLatch done = new CountDownLatch(200);
+        for (int i = 0; i &lt; 200; i++) {
+            final int k = i;
+            pool.submit(() -&gt; {
+                try {
+                    LocalDateTime st = DAY.plusDays(3).atStartOfDay().plusMinutes(5L * k);
+                    String a = k % 2 == 0 ? "u50" : "u51", b = k % 2 == 0 ? "u51" : "u50";
+                    s.schedule(MeetingRequest.builder("pair", a, new TimeSlot(st, st.plusMinutes(5))).invite(b).build());
+                } finally { done.countDown(); }
+            });
+        }
+        check(done.await(10, TimeUnit.SECONDS), "all 200 finished (no deadlock)");
+        pool.shutdown();
+        check(s.findFreeSlots(List.of("u50"), DAY.plusDays(3).atStartOfDay(), DAY.plusDays(3).atTime(16, 40), Duration.ofMinutes(5)).isEmpty(),
+              "u50 is busy for all 200 back-to-back 5-minute slots");
+        System.out.println("  200 finished; notifications sent so far: " + notifier.sent.size());
+        System.out.println("ALL " + checks + " CHECKS PASSED");
+    }
+
+    interface Req { MeetingRequest make(int i); }
+
+    /** Start n bookings at the same moment on 8 threads; return the ones that won. */
+    static List&lt;Meeting&gt; race(MeetingScheduler s, int n, Req req) throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        CountDownLatch start = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(n);
+        ConcurrentLinkedQueue&lt;Meeting&gt; won = new ConcurrentLinkedQueue&lt;&gt;();
+        for (int i = 0; i &lt; n; i++) {
+            final int k = i;
+            pool.submit(() -&gt; {
+                try { start.await(); won.add(s.schedule(req.make(k))); }
+                catch (NoRoomAvailableException e) { /* lost the race: fine */ }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                finally { done.countDown(); }
+            });
+        }
+        start.countDown();                                           // let them all go at once
+        done.await();
+        pool.shutdown();
+        return new ArrayList&lt;&gt;(won);
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// Part 2 of the meeting room scheduler: the request (Builder), the service (Facade) and the demo.
+// Build and run (the whole folder):  go vet . &amp;&amp; go run .
+package main
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// ---------- 5. The request (Builder) and the service (Facade) ----------
+
+// MeetingRequest has 3 required parts and several optional ones. Go has no overloaded constructors,
+// so the builder is a struct with methods that return the same builder.
+type MeetingRequest struct {
+	Title, OrganizerID, RoomID string // RoomID "" = "any room"
+	ParticipantIDs             []string
+	Slot                       TimeSlot
+	Recurrence                 Recurrence
+}
+
+type RequestBuilder struct{ req MeetingRequest }
+
+func NewRequest(title, organizerID string, slot TimeSlot) *RequestBuilder {
+	return &amp;RequestBuilder{MeetingRequest{Title: title, OrganizerID: organizerID, Slot: slot, Recurrence: NoRepeat()}}
+}
+func (b *RequestBuilder) Invite(ids ...string) *RequestBuilder {
+	b.req.ParticipantIDs = append(b.req.ParticipantIDs, ids...)
+	return b
+}
+func (b *RequestBuilder) Repeat(r Recurrence) *RequestBuilder { b.req.Recurrence = r; return b }
+func (b *RequestBuilder) InRoom(id string) *RequestBuilder    { b.req.RoomID = id; return b }
+func (b *RequestBuilder) Build() MeetingRequest {
+	if strings.TrimSpace(b.req.Title) == "" {
+		panic("title required") // a programming mistake, not a user error
+	}
+	return b.req
+}
+
+// MeetingScheduler is the one type callers use. It owns rooms, people and meetings,
+// and it decides the lock order.
+type MeetingScheduler struct {
+	mu        sync.Mutex // guards the maps, the strategy and the listener list (held only briefly)
+	rooms     map[string]*RoomCalendar
+	users     map[string]*UserCalendar
+	meetings  map[string]*Meeting
+	listeners []MeetingListener
+	strategy  RoomSelectionStrategy
+	policy    ParticipantConflictPolicy
+	nextID    atomic.Int64
+}
+
+func NewMeetingScheduler(s RoomSelectionStrategy, p ParticipantConflictPolicy) *MeetingScheduler {
+	return &amp;MeetingScheduler{rooms: map[string]*RoomCalendar{}, users: map[string]*UserCalendar{},
+		meetings: map[string]*Meeting{}, strategy: s, policy: p}
+}
+
+func (s *MeetingScheduler) AddRoom(r Room) {
+	s.mu.Lock()
+	s.rooms[r.ID] = &amp;RoomCalendar{Room: r}
+	s.mu.Unlock()
+}
+func (s *MeetingScheduler) AddUser(u User) {
+	s.mu.Lock()
+	s.users[u.ID] = &amp;UserCalendar{User: u}
+	s.mu.Unlock()
+}
+func (s *MeetingScheduler) AddListener(l MeetingListener) {
+	s.mu.Lock()
+	s.listeners = append(s.listeners, l)
+	s.mu.Unlock()
+}
+func (s *MeetingScheduler) SetStrategy(st RoomSelectionStrategy) {
+	s.mu.Lock()
+	s.strategy = st
+	s.mu.Unlock()
+}
+func (s *MeetingScheduler) StrategyName() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.strategy.Name()
+}
+
+func (s *MeetingScheduler) userCal(id string) (*UserCalendar, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.users[id]
+	if !ok {
+		return nil, &amp;SchedError{NotFound, "no user " + id}
+	}
+	return c, nil
+}
+
+func (s *MeetingScheduler) listenersCopy() []MeetingListener {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]MeetingListener{}, s.listeners...)
+}
+
+func (s *MeetingScheduler) Schedule(req MeetingRequest) (*Meeting, error) {
+	// 1. Everyone in the meeting, without repeats, sorted by user id (the lock order).
+	seen := map[string]bool{req.OrganizerID: true}
+	ids := []string{req.OrganizerID}
+	for _, id := range req.ParticipantIDs {
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	people := []*UserCalendar{}
+	for _, id := range ids {
+		c, err := s.userCal(id)
+		if err != nil {
+			return nil, err
+		}
+		people = append(people, c)
+	}
+	org, _ := s.userCal(req.OrganizerID)
+	occ := req.Recurrence.Occurrences(req.Slot)
+
+	// 2. Candidate rooms: the named room, or every room that is big enough, in strategy order.
+	candidates := []*RoomCalendar{}
+	s.mu.Lock()
+	if req.RoomID != "" {
+		rc, ok := s.rooms[req.RoomID]
+		if !ok {
+			s.mu.Unlock()
+			return nil, &amp;SchedError{NotFound, "no room " + req.RoomID}
+		}
+		if rc.Room.Capacity &lt; len(people) {
+			s.mu.Unlock()
+			return nil, &amp;SchedError{NoRoomAvailable, fmt.Sprintf("%s seats %d, need %d", rc.Room.Name, rc.Room.Capacity, len(people))}
+		}
+		candidates = append(candidates, rc)
+	} else {
+		bigEnough := []Room{}
+		for _, rc := range s.rooms {
+			if rc.Room.Capacity &gt;= len(people) {
+				bigEnough = append(bigEnough, rc.Room)
+			}
+		}
+		for _, r := range s.strategy.Rank(bigEnough) {
+			candidates = append(candidates, s.rooms[r.ID])
+		}
+	}
+	s.mu.Unlock()
+
+	// 3. Lock people in id order, then try rooms (each room locks itself inside TryReserveAll).
+	id := fmt.Sprintf("M%d", s.nextID.Add(1))
+	var m *Meeting
+	for _, c := range people {
+		c.mu.Lock()
+	}
+	err := func() error {
+		defer func() { // unlock everyone on every path
+			for _, c := range people {
+				c.mu.Unlock()
+			}
+		}()
+		if s.policy == Reject {
+			for _, c := range people {
+				if c.clashesLocked(occ) {
+					return &amp;SchedError{Conflict, c.User.Name + " is busy at " + req.Slot.String()}
+				}
+			}
+		}
+		for _, rc := range candidates {
+			if rc.TryReserveAll(occ, id) {
+				who := []User{}
+				for _, c := range people {
+					c.addLocked(occ, id)
+					who = append(who, c.User)
+				}
+				m = NewMeeting(id, req.Title, org.User, who, rc.Room, occ)
+				s.mu.Lock()
+				s.meetings[id] = m
+				s.mu.Unlock()
+				return nil
+			}
+		}
+		return nil
+	}()
+	if err != nil {
+		return nil, err
+	}
+	if m == nil {
+		msg := fmt.Sprintf("no room for %d at %s", len(people), req.Slot)
+		if len(occ) &gt; 1 {
+			msg += fmt.Sprintf(" x%d", len(occ))
+		}
+		return nil, &amp;SchedError{NoRoomAvailable, msg}
+	}
+	for _, l := range s.listenersCopy() { // 4. tell listeners AFTER unlocking
+		l.OnScheduled(m)
+	}
+	return m, nil
+}
+
+func (s *MeetingScheduler) Cancel(meetingID, byUserID string) error {
+	s.mu.Lock()
+	m, ok := s.meetings[meetingID]
+	if !ok {
+		s.mu.Unlock()
+		return &amp;SchedError{NotFound, "no meeting " + meetingID}
+	}
+	if m.Organizer.ID != byUserID {
+		s.mu.Unlock()
+		return &amp;SchedError{NotAllowed, "only the organizer can cancel " + meetingID}
+	}
+	delete(s.meetings, meetingID) // check and delete under one lock: only one cancel wins
+	rc := s.rooms[m.Room.ID]
+	s.mu.Unlock()
+
+	m.markCancelled()
+	rc.Release(meetingID)
+	for _, u := range m.Participants {
+		c, _ := s.userCal(u.ID)
+		c.mu.Lock()
+		c.removeLocked(meetingID)
+		c.mu.Unlock()
+	}
+	for _, l := range s.listenersCopy() {
+		l.OnCancelled(m)
+	}
+	return nil
+}
+
+func (s *MeetingScheduler) Respond(meetingID, userID string, st RsvpStatus) error {
+	s.mu.Lock()
+	m, ok := s.meetings[meetingID]
+	s.mu.Unlock()
+	if !ok {
+		return &amp;SchedError{NotFound, "no meeting " + meetingID}
+	}
+	c, err := s.userCal(userID)
+	if err != nil {
+		return err
+	}
+	if err := m.respond(c.User, st); err != nil {
+		return err
+	}
+	for _, l := range s.listenersCopy() {
+		l.OnRsvp(m, c.User, st)
+	}
+	return nil
+}
+
+func (s *MeetingScheduler) AvailableRooms(slot TimeSlot, attendees int) []Room {
+	s.mu.Lock()
+	cals := []*RoomCalendar{}
+	for _, rc := range s.rooms {
+		cals = append(cals, rc)
+	}
+	st := s.strategy
+	s.mu.Unlock()
+	out := []Room{}
+	for _, rc := range cals {
+		if rc.Room.Capacity &gt;= attendees &amp;&amp; rc.IsFree(slot) {
+			out = append(out, rc.Room)
+		}
+	}
+	return st.Rank(out)
+}
+
+func (s *MeetingScheduler) BookingsOn(roomID string, day time.Time) int {
+	s.mu.Lock()
+	rc := s.rooms[roomID]
+	s.mu.Unlock()
+	return rc.CountOn(day)
+}
+
+// FindFreeSlots: sort everyone's busy times, walk a cursor through them, keep gaps that are long enough.
+func (s *MeetingScheduler) FindFreeSlots(userIDs []string, from, to time.Time, length time.Duration) ([]TimeSlot, error) {
+	busy := []TimeSlot{}
+	for _, id := range userIDs {
+		c, err := s.userCal(id)
+		if err != nil {
+			return nil, err
+		}
+		busy = append(busy, c.BusyBetween(from, to)...)
+	}
+	sort.Slice(busy, func(i, j int) bool { return busy[i].Start.Before(busy[j].Start) })
+	free := []TimeSlot{}
+	cursor := from
+	for _, b := range busy {
+		if b.Start.After(cursor) &amp;&amp; !cursor.Add(length).After(b.Start) {
+			free = append(free, TimeSlot{cursor, b.Start})
+		}
+		if b.End.After(cursor) { // max(cursor, end): handles overlapping busy times
+			cursor = b.End
+		}
+	}
+	if cursor.Before(to) &amp;&amp; !cursor.Add(length).After(to) {
+		free = append(free, TimeSlot{cursor, to})
+	}
+	return free, nil
+}
+
+// ---------- 6. The demo: 9 steps, 22 checks ----------
+
+var checks = 0
+
+func check(ok bool, what string) {
+	if !ok {
+		panic("FAILED: " + what)
+	}
+	checks++
+}
+
+func expectErr(kind Kind, err error, what string) {
+	e, ok := err.(*SchedError)
+	if !ok {
+		panic(fmt.Sprintf("FAILED: expected an error for %s, got %v", what, err))
+	}
+	check(e.Kind == kind, what)
+	fmt.Println("  rejected as expected: " + e.Msg)
+}
+
+var day = time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC) // a Tuesday
+
+func at(d, h, m int) time.Time {
+	return day.AddDate(0, 0, d).Add(time.Duration(h)*time.Hour + time.Duration(m)*time.Minute)
+}
+
+func slotOn(d, h1, m1, h2, m2 int) TimeSlot {
+	s, err := NewTimeSlot(at(d, h1, m1), at(d, h2, m2))
+	if err != nil {
+		panic(err)
+	}
+	return s
+}
+func slot(h1, m1, h2, m2 int) TimeSlot { return slotOn(0, h1, m1, h2, m2) }
+
+// must stops the demo if a booking that should work fails.
+func must(m *Meeting, err error) *Meeting {
+	if err != nil {
+		panic("FAILED: " + err.Error())
+	}
+	return m
+}
+
+func list[T fmt.Stringer](xs []T) string {
+	parts := []string{}
+	for _, x := range xs {
+		parts = append(parts, x.String())
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+func names(rooms []Room) string {
+	parts := []string{}
+	for _, r := range rooms {
+		parts = append(parts, r.Name)
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+func main() {
+	s := NewMeetingScheduler(BestFitCapacity{}, Reject)
+	notifier := &amp;NotificationService{print: true}
+	s.AddListener(notifier)
+	s.AddRoom(Room{"R1", "Focus", 4, 1})
+	s.AddRoom(Room{"R2", "Huddle", 6, 2})
+	s.AddRoom(Room{"R3", "Board", 20, 3})
+	for _, n := range []string{"alice", "bob", "chen", "dev", "eva", "fay"} {
+		s.AddUser(User{n, n})
+	}
+
+	fmt.Println("== 1. book with " + s.StrategyName() + " ==")
+	review := must(s.Schedule(NewRequest("Design review", "alice", slot(10, 0, 11, 0)).Invite("bob", "chen").Build()))
+	fmt.Println("  " + review.String())
+	check(review.Room.ID == "R1", "3 people get the smallest room that fits (Focus, 4 seats)")
+	standup := must(s.Schedule(NewRequest("Standup", "dev", slot(10, 30, 11, 0)).Invite("eva").Build()))
+	fmt.Println("  " + standup.String())
+	check(standup.Room.ID == "R2", "Focus is taken at 10:30, so the next best fit is Huddle")
+
+	fmt.Println("== 2. overlaps and the half-open boundary ==")
+	_, err := s.Schedule(NewRequest("Sync", "fay", slot(10, 30, 11, 30)).InRoom("R1").Build())
+	expectErr(NoRoomAvailable, err, "Focus 10:30-11:30 overlaps 10:00-11:00")
+	retro := must(s.Schedule(NewRequest("Retro", "eva", slot(11, 0, 12, 0)).InRoom("R1").Build()))
+	fmt.Println("  " + retro.String() + "  (starts exactly when the review ends: allowed)")
+	check(retro.Room.ID == "R1", "[10,11) and [11,12) do not overlap")
+	_, err = s.Schedule(NewRequest("Hiring", "dev", slot(10, 15, 10, 45)).Invite("chen").Build())
+	expectErr(Conflict, err, "chen is already in the design review")
+	_, err = NewTimeSlot(at(0, 12, 0), at(0, 11, 0))
+	expectErr(BadInput, err, "end before start")
+	_, err = s.Schedule(NewRequest("Tiny", "bob", slot(14, 0, 15, 0)).InRoom("R1").Invite("alice", "chen", "dev", "eva").Build())
+	expectErr(NoRoomAvailable, err, "5 people do not fit in a 4-seat room")
+
+	fmt.Println("== 3. weekly recurring meeting, all-or-nothing per room ==")
+	// Block Focus in week 3 first, then ask for a 4-week series in Focus: it must fail as a whole.
+	must(s.Schedule(NewRequest("Offsite prep", "dev", slotOn(14, 15, 0, 16, 0)).InRoom("R1").Build()))
+	_, err = s.Schedule(NewRequest("1:1", "alice", slot(15, 0, 15, 30)).Invite("bob").Repeat(Weekly(4)).InRoom("R1").Build())
+	expectErr(NoRoomAvailable, err, "week 3 clashes, so no week is booked in Focus")
+	check(s.BookingsOn("R1", day) == 2, "the failed series left nothing behind on day 1")
+	oneOnOne := must(s.Schedule(NewRequest("1:1", "alice", slot(15, 0, 15, 30)).Invite("bob").Repeat(Weekly(4)).Build()))
+	fmt.Println("  " + oneOnOne.String() + " -&gt; " + list(oneOnOne.Slots))
+	check(oneOnOne.Room.ID == "R2" &amp;&amp; len(oneOnOne.Slots) == 4, "without a fixed room the series moves to Huddle, all 4 weeks")
+
+	fmt.Println("== 4. RSVP ==")
+	errBob := s.Respond(review.ID, "bob", Accepted)
+	errChen := s.Respond(review.ID, "chen", Declined)
+	check(errBob == nil &amp;&amp; errChen == nil &amp;&amp; review.RsvpOf("chen") == Declined, "chen declined")
+	expectErr(BadInput, s.Respond(review.ID, "eva", Accepted), "eva was never invited")
+
+	fmt.Println("== 5. find a free time for alice + bob, 09:00-16:00, 30 min ==")
+	free, _ := s.FindFreeSlots([]string{"alice", "bob"}, at(0, 9, 0), at(0, 16, 0), 30*time.Minute)
+	fmt.Println("  free: " + list(free))
+	check(list(free) == list([]TimeSlot{slot(9, 0, 10, 0), slot(11, 0, 15, 0), slot(15, 30, 16, 0)}), "busy 10-11 and 15:00-15:30 are left out")
+
+	fmt.Println("== 6. cancel ==")
+	expectErr(NotAllowed, s.Cancel(review.ID, "bob"), "only the organizer cancels")
+	check(s.Cancel(review.ID, "alice") == nil &amp;&amp; review.Status() == Cancelled, "status is CANCELLED")
+	expectErr(NotFound, s.Cancel(review.ID, "alice"), "double cancel")
+	sync1 := must(s.Schedule(NewRequest("Sync", "eva", slot(10, 0, 10, 30)).InRoom("R1").Build()))
+	check(sync1.Room.ID == "R1", "the freed slot can be booked again")
+	fmt.Println("  " + sync1.String())
+
+	fmt.Println("== 7. switch strategy at runtime ==")
+	s.SetStrategy(NearestFloor{3})
+	near := must(s.Schedule(NewRequest("Coffee", "chen", slot(13, 0, 13, 30)).Build()))
+	fmt.Println("  " + s.StrategyName() + ": " + near.String())
+	check(near.Room.ID == "R3", "nearest floor 3 picks Board even for one person")
+	s.SetStrategy(BestFitCapacity{})
+	fmt.Println("  rooms free 13:00-13:30 for 2: " + names(s.AvailableRooms(slot(13, 0, 13, 30), 2)))
+
+	fmt.Println("== 8. concurrency: 50 bookers, one room, one slot ==")
+	notifier.Quiet()
+	for i := 0; i &lt; 60; i++ {
+		s.AddUser(User{fmt.Sprintf("u%d", i), fmt.Sprintf("u%d", i)})
+	}
+	hot := slotOn(1, 9, 0, 10, 0)
+	won := race(s, 50, func(i int) MeetingRequest { return NewRequest("race", fmt.Sprintf("u%d", i), hot).InRoom("R2").Build() })
+	check(len(won) == 1, fmt.Sprintf("exactly one booking wins Huddle (got %d)", len(won)))
+	fmt.Printf("  50 tries on Huddle -&gt; %d booked, %d told the room is taken\n", len(won), 50-len(won))
+
+	hot2 := slotOn(2, 9, 0, 10, 0)
+	anyRoom := race(s, 40, func(i int) MeetingRequest { return NewRequest("any", fmt.Sprintf("u%d", i), hot2).Build() })
+	used := []string{}
+	for _, m := range anyRoom {
+		used = append(used, m.Room.ID)
+	}
+	sort.Strings(used)
+	check(len(anyRoom) == 3 &amp;&amp; len(used) == 3 &amp;&amp; used[0] != used[1] &amp;&amp; used[1] != used[2], "40 tries, 3 rooms -&gt; 3 bookings in 3 different rooms")
+	fmt.Printf("  40 tries on any room -&gt; %d booked in [%s]\n", len(anyRoom), strings.Join(used, ", "))
+
+	fmt.Println("== 9. no deadlock: 200 meetings with participants locked in opposite orders ==")
+	var wg sync.WaitGroup
+	workers := make(chan struct{}, 8) // at most 8 goroutines book at the same time, like Java's 8 threads
+	for k := 0; k &lt; 200; k++ {
+		wg.Add(1)
+		go func(k int) {
+			defer wg.Done()
+			workers &lt;- struct{}{}
+			defer func() { &lt;-workers }()
+			st := at(3, 0, 0).Add(time.Duration(5*k) * time.Minute)
+			a, b := "u50", "u51"
+			if k%2 == 1 {
+				a, b = "u51", "u50"
+			}
+			s.Schedule(NewRequest("pair", a, TimeSlot{st, st.Add(5 * time.Minute)}).Invite(b).Build())
+		}(k)
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case &lt;-done:
+		check(true, "all 200 finished (no deadlock)")
+	case &lt;-time.After(10 * time.Second):
+		check(false, "all 200 finished (no deadlock)")
+	}
+	left, _ := s.FindFreeSlots([]string{"u50"}, at(3, 0, 0), at(3, 16, 40), 5*time.Minute)
+	check(len(left) == 0, "u50 is busy for all 200 back-to-back 5-minute slots")
+	fmt.Printf("  200 finished; notifications sent so far: %d\n", notifier.Count())
+	fmt.Printf("ALL %d CHECKS PASSED\n", checks)
+}
+
+// race starts n bookings at the same moment and returns the ones that won.
+func race(s *MeetingScheduler, n int, req func(i int) MeetingRequest) []*Meeting {
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	won := []*Meeting{}
+	start := make(chan struct{})
+	for i := 0; i &lt; n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			&lt;-start // wait for the starting gun
+			if m, err := s.Schedule(req(i)); err == nil {
+				mu.Lock()
+				won = append(won, m)
+				mu.Unlock()
+			}
+		}(i)
+	}
+	close(start) // let them all go at once
+	wg.Wait()
+	return won
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Part 2 of the meeting room scheduler: the request (Builder), the service (Facade) and the demo. C++14.
+// Windows (MinGW g++ 6.3, no threads): g++ -std=c++14 -Wall -Wextra main.cpp -o main &amp;&amp; ./main
+// Linux (real locks and threads):      g++ -std=c++14 -Wall -Wextra -pthread -DHAVE_STD_MUTEX main.cpp -o main &amp;&amp; ./main
+#include "model.h"
+
+// ---------- 5. The request (Builder) and the service (Facade) ----------
+
+// A request has 3 required parts and several optional ones.
+struct MeetingRequest {
+    string title, organizerId, roomId;      // roomId "" = "any room"
+    vector&lt;string&gt; participantIds;
+    TimeSlot slot;
+    shared_ptr&lt;Recurrence&gt; recurrence;
+
+    struct Builder {
+        string title, organizerId, roomId;
+        vector&lt;string&gt; participants;
+        TimeSlot slot;
+        shared_ptr&lt;Recurrence&gt; recurrence = noRepeat();
+        Builder(string t, string o, TimeSlot s) : title(t), organizerId(o), slot(s) {}
+        Builder&amp; invite(const vector&lt;string&gt;&amp; ids) { participants.insert(participants.end(), ids.begin(), ids.end()); return *this; }
+        Builder&amp; repeat(shared_ptr&lt;Recurrence&gt; r) { recurrence = r; return *this; }
+        Builder&amp; inRoom(const string&amp; id) { roomId = id; return *this; }
+        MeetingRequest build() const {
+            if (title.empty()) throw BadInput("title required");
+            return MeetingRequest{title, organizerId, roomId, participants, slot, recurrence};
+        }
+    };
+    static Builder builder(string title, string organizerId, TimeSlot slot) { return Builder(title, organizerId, slot); }
+};
+
+// The one class callers use. It owns rooms, people and meetings, and it decides the lock order.
+class MeetingScheduler {
+    mutable Mutex mu_;   // guards the maps, the strategy and the listener list (held only briefly)
+    map&lt;string, unique_ptr&lt;RoomCalendar&gt;&gt; rooms_;
+    map&lt;string, unique_ptr&lt;UserCalendar&gt;&gt; users_;
+    map&lt;string, shared_ptr&lt;Meeting&gt;&gt; meetings_;
+    vector&lt;MeetingListener*&gt; listeners_;
+    shared_ptr&lt;RoomSelectionStrategy&gt; strategy_;
+    ParticipantConflictPolicy policy_;
+    long nextId_ = 0;
+
+    UserCalendar* userCal(const string&amp; id) const {
+        LockGuard g(mu_);
+        auto it = users_.find(id);
+        if (it == users_.end()) throw NotFound("no user " + id);
+        return it-&gt;second.get();
+    }
+    vector&lt;MeetingListener*&gt; listenersCopy() const { LockGuard g(mu_); return listeners_; }
+public:
+    MeetingScheduler(shared_ptr&lt;RoomSelectionStrategy&gt; s, ParticipantConflictPolicy p) : strategy_(s), policy_(p) {}
+
+    void addRoom(const Room&amp; r) { LockGuard g(mu_); rooms_[r.id].reset(new RoomCalendar(r)); }
+    void addUser(const User&amp; u) { LockGuard g(mu_); users_[u.id].reset(new UserCalendar(u)); }
+    void addListener(MeetingListener* l) { LockGuard g(mu_); listeners_.push_back(l); }
+    void setStrategy(shared_ptr&lt;RoomSelectionStrategy&gt; s) { LockGuard g(mu_); strategy_ = s; }
+    string strategyName() const { LockGuard g(mu_); return strategy_-&gt;name(); }
+
+    shared_ptr&lt;Meeting&gt; schedule(const MeetingRequest&amp; req) {
+        // 1. Everyone in the meeting, without repeats, sorted by user id (the lock order).
+        set&lt;string&gt; ids(req.participantIds.begin(), req.participantIds.end());
+        ids.insert(req.organizerId);
+        vector&lt;UserCalendar*&gt; people;
+        for (const string&amp; id : ids) people.push_back(userCal(id));
+        User organizer = userCal(req.organizerId)-&gt;user;
+        vector&lt;TimeSlot&gt; occ = req.recurrence-&gt;occurrences(req.slot);
+        int n = (int)people.size();
+
+        // 2. Candidate rooms: the named room, or every room that is big enough, in strategy order.
+        vector&lt;RoomCalendar*&gt; candidates;
+        {
+            LockGuard g(mu_);
+            if (!req.roomId.empty()) {
+                auto it = rooms_.find(req.roomId);
+                if (it == rooms_.end()) throw NotFound("no room " + req.roomId);
+                const Room&amp; r = it-&gt;second-&gt;room;
+                if (r.capacity &lt; n)
+                    throw NoRoomAvailable(r.name + " seats " + to_string(r.capacity) + ", need " + to_string(n));
+                candidates.push_back(it-&gt;second.get());
+            } else {
+                vector&lt;Room&gt; bigEnough;
+                for (auto&amp; kv : rooms_) if (kv.second-&gt;room.capacity &gt;= n) bigEnough.push_back(kv.second-&gt;room);
+                for (const Room&amp; r : strategy_-&gt;rank(bigEnough)) candidates.push_back(rooms_[r.id].get());
+            }
+        }
+
+        // 3. Lock people in id order, then try rooms (each room locks itself inside tryReserveAll).
+        string id;
+        { LockGuard g(mu_); id = "M" + to_string(++nextId_); }
+        shared_ptr&lt;Meeting&gt; m;
+        {
+            LockAll lockPeople(people);                          // unlocked at the end of this block
+            if (policy_ == ParticipantConflictPolicy::REJECT)
+                for (UserCalendar* c : people)
+                    if (c-&gt;clashesLocked(occ)) throw Conflict(c-&gt;user.name + " is busy at " + req.slot.str());
+            for (RoomCalendar* rc : candidates) {
+                if (rc-&gt;tryReserveAll(occ, id)) {
+                    vector&lt;User&gt; who;
+                    for (UserCalendar* c : people) { c-&gt;addLocked(occ, id); who.push_back(c-&gt;user); }
+                    m = make_shared&lt;Meeting&gt;(id, req.title, organizer, who, rc-&gt;room, occ);
+                    LockGuard g(mu_);
+                    meetings_[id] = m;
+                    break;
+                }
+            }
+        }
+        if (!m) {
+            string msg = "no room for " + to_string(n) + " at " + req.slot.str();
+            if (occ.size() &gt; 1) msg += " x" + to_string(occ.size());
+            throw NoRoomAvailable(msg);
+        }
+        for (MeetingListener* l : listenersCopy()) l-&gt;onScheduled(*m);   // 4. tell listeners AFTER unlocking
+        return m;
+    }
+
+    void cancel(const string&amp; meetingId, const string&amp; byUserId) {
+        shared_ptr&lt;Meeting&gt; m;
+        RoomCalendar* rc;
+        {
+            LockGuard g(mu_);
+            auto it = meetings_.find(meetingId);
+            if (it == meetings_.end()) throw NotFound("no meeting " + meetingId);
+            m = it-&gt;second;
+            if (m-&gt;organizer.id != byUserId) throw NotAllowed("only the organizer can cancel " + meetingId);
+            meetings_.erase(it);                                 // check and erase under one lock: one cancel wins
+            rc = rooms_[m-&gt;room.id].get();
+        }
+        m-&gt;markCancelled();
+        rc-&gt;release(meetingId);
+        for (const User&amp; u : m-&gt;participants) {
+            UserCalendar* c = userCal(u.id);
+            LockGuard g(c-&gt;mu);
+            c-&gt;removeLocked(meetingId);
+        }
+        for (MeetingListener* l : listenersCopy()) l-&gt;onCancelled(*m);
+    }
+
+    void respond(const string&amp; meetingId, const string&amp; userId, RsvpStatus s) {
+        shared_ptr&lt;Meeting&gt; m;
+        {
+            LockGuard g(mu_);
+            auto it = meetings_.find(meetingId);
+            if (it == meetings_.end()) throw NotFound("no meeting " + meetingId);
+            m = it-&gt;second;
+        }
+        User u = userCal(userId)-&gt;user;
+        m-&gt;respond(u, s);
+        for (MeetingListener* l : listenersCopy()) l-&gt;onRsvp(*m, u, s);
+    }
+
+    vector&lt;Room&gt; availableRooms(const TimeSlot&amp; slot, int attendees) const {
+        vector&lt;RoomCalendar*&gt; cals;
+        shared_ptr&lt;RoomSelectionStrategy&gt; st;
+        {
+            LockGuard g(mu_);
+            for (auto&amp; kv : rooms_) cals.push_back(kv.second.get());
+            st = strategy_;
+        }
+        vector&lt;Room&gt; out;
+        for (RoomCalendar* rc : cals)
+            if (rc-&gt;room.capacity &gt;= attendees &amp;&amp; rc-&gt;isFree(slot)) out.push_back(rc-&gt;room);
+        return st-&gt;rank(out);
+    }
+
+    int bookingsOn(const string&amp; roomId, Minutes dayStart) const {
+        RoomCalendar* rc;
+        { LockGuard g(mu_); rc = rooms_.at(roomId).get(); }
+        return rc-&gt;countOn(dayStart);
+    }
+
+    // Find a time: sort everyone's busy times, walk a cursor through them, keep gaps that are long enough.
+    vector&lt;TimeSlot&gt; findFreeSlots(const vector&lt;string&gt;&amp; userIds, Minutes from, Minutes to, Minutes length) const {
+        vector&lt;TimeSlot&gt; busy;
+        for (const string&amp; id : userIds) {
+            vector&lt;TimeSlot&gt; b = userCal(id)-&gt;busyBetween(from, to);
+            busy.insert(busy.end(), b.begin(), b.end());
+        }
+        sort(busy.begin(), busy.end(), [](const TimeSlot&amp; a, const TimeSlot&amp; b) { return a.start &lt; b.start; });
+        vector&lt;TimeSlot&gt; freeSlots;
+        Minutes cursor = from;
+        for (const TimeSlot&amp; b : busy) {
+            if (b.start &gt; cursor &amp;&amp; cursor + length &lt;= b.start) freeSlots.push_back(TimeSlot(cursor, b.start));
+            if (b.end &gt; cursor) cursor = b.end;                  // max(cursor, end): handles overlapping busy times
+        }
+        if (cursor &lt; to &amp;&amp; cursor + length &lt;= to) freeSlots.push_back(TimeSlot(cursor, to));
+        return freeSlots;
+    }
+};
+
+// ---------- 6. The demo: 9 steps, 22 checks ----------
+
+static int checks = 0;
+static void check(bool ok, const string&amp; what) {
+    if (!ok) { cout &lt;&lt; "FAILED: " &lt;&lt; what &lt;&lt; "\n"; exit(1); }
+    checks++;
+}
+// Runs f and expects it to throw an error of type E.
+template &lt;typename E, typename F&gt;
+static void expectThrows(F f, const string&amp; what) {
+    try { f(); }
+    catch (const E&amp; e) { check(true, what); cout &lt;&lt; "  rejected as expected: " &lt;&lt; e.what() &lt;&lt; "\n"; return; }
+    catch (const exception&amp; e) { check(false, what + " (got: " + e.what() + ")"); }
+    check(false, "expected an error for " + what);
+}
+
+static const Minutes DAY = dateTime(2026, 11, 24, 0, 0);    // a Tuesday
+static Minutes at(int day, int h, int m) { return DAY + day * 1440LL + h * 60 + m; }
+static TimeSlot slotOn(int day, int h1, int m1, int h2, int m2) { return TimeSlot(at(day, h1, m1), at(day, h2, m2)); }
+static TimeSlot slot(int h1, int m1, int h2, int m2) { return slotOn(0, h1, m1, h2, m2); }
+
+static string listStr(const vector&lt;TimeSlot&gt;&amp; xs) {
+    string s = "[";
+    for (size_t i = 0; i &lt; xs.size(); i++) s += (i ? ", " : "") + xs[i].str();
+    return s + "]";
+}
+static string names(const vector&lt;Room&gt;&amp; rooms) {
+    string s = "[";
+    for (size_t i = 0; i &lt; rooms.size(); i++) s += (i ? ", " : "") + rooms[i].name;
+    return s + "]";
+}
+
+// Starts n bookings at once (threads on Linux; one after another on MinGW) and returns the winners.
+template &lt;typename MakeReq&gt;
+static vector&lt;shared_ptr&lt;Meeting&gt;&gt; race(MeetingScheduler&amp; s, int n, MakeReq make) {
+    vector&lt;shared_ptr&lt;Meeting&gt;&gt; won;
+    Mutex mu;
+    auto one = [&amp;](int i) {
+        try {
+            shared_ptr&lt;Meeting&gt; m = s.schedule(make(i));
+            LockGuard g(mu);
+            won.push_back(m);
+        } catch (const NoRoomAvailable&amp;) { /* lost the race: fine */ }
+    };
+#ifdef HAVE_STD_MUTEX
+    std::atomic&lt;bool&gt; go(false);
+    vector&lt;thread&gt; ts;
+    for (int i = 0; i &lt; n; i++) ts.emplace_back([&amp;, i] { while (!go) this_thread::yield(); one(i); });
+    go = true;                                                   // let them all go at once
+    for (thread&amp; t : ts) t.join();
+#else
+    for (int i = 0; i &lt; n; i++) one(i);
+#endif
+    return won;
+}
+
+int main() {
+    MeetingScheduler s(make_shared&lt;BestFitCapacity&gt;(), ParticipantConflictPolicy::REJECT);
+    NotificationService notifier;
+    s.addListener(&amp;notifier);
+    s.addRoom(Room{"R1", "Focus", 4, 1});
+    s.addRoom(Room{"R2", "Huddle", 6, 2});
+    s.addRoom(Room{"R3", "Board", 20, 3});
+    for (string n : {"alice", "bob", "chen", "dev", "eva", "fay"}) s.addUser(User{n, n});
+    typedef MeetingRequest R;
+
+    cout &lt;&lt; "== 1. book with " &lt;&lt; s.strategyName() &lt;&lt; " ==\n";
+    auto review = s.schedule(R::builder("Design review", "alice", slot(10, 0, 11, 0)).invite({"bob", "chen"}).build());
+    cout &lt;&lt; "  " &lt;&lt; review-&gt;str() &lt;&lt; "\n";
+    check(review-&gt;room.id == "R1", "3 people get the smallest room that fits (Focus, 4 seats)");
+    auto standup = s.schedule(R::builder("Standup", "dev", slot(10, 30, 11, 0)).invite({"eva"}).build());
+    cout &lt;&lt; "  " &lt;&lt; standup-&gt;str() &lt;&lt; "\n";
+    check(standup-&gt;room.id == "R2", "Focus is taken at 10:30, so the next best fit is Huddle");
+
+    cout &lt;&lt; "== 2. overlaps and the half-open boundary ==\n";
+    expectThrows&lt;NoRoomAvailable&gt;([&amp;] { s.schedule(R::builder("Sync", "fay", slot(10, 30, 11, 30)).inRoom("R1").build()); },
+                                  "Focus 10:30-11:30 overlaps 10:00-11:00");
+    auto retro = s.schedule(R::builder("Retro", "eva", slot(11, 0, 12, 0)).inRoom("R1").build());
+    cout &lt;&lt; "  " &lt;&lt; retro-&gt;str() &lt;&lt; "  (starts exactly when the review ends: allowed)\n";
+    check(retro-&gt;room.id == "R1", "[10,11) and [11,12) do not overlap");
+    expectThrows&lt;Conflict&gt;([&amp;] { s.schedule(R::builder("Hiring", "dev", slot(10, 15, 10, 45)).invite({"chen"}).build()); },
+                           "chen is already in the design review");
+    expectThrows&lt;BadInput&gt;([&amp;] { slot(12, 0, 11, 0); }, "end before start");
+    expectThrows&lt;NoRoomAvailable&gt;([&amp;] { s.schedule(R::builder("Tiny", "bob", slot(14, 0, 15, 0)).inRoom("R1").invite({"alice", "chen", "dev", "eva"}).build()); },
+                                  "5 people do not fit in a 4-seat room");
+
+    cout &lt;&lt; "== 3. weekly recurring meeting, all-or-nothing per room ==\n";
+    // Block Focus in week 3 first, then ask for a 4-week series in Focus: it must fail as a whole.
+    s.schedule(R::builder("Offsite prep", "dev", slotOn(14, 15, 0, 16, 0)).inRoom("R1").build());
+    expectThrows&lt;NoRoomAvailable&gt;([&amp;] { s.schedule(R::builder("1:1", "alice", slot(15, 0, 15, 30)).invite({"bob"}).repeat(weekly(4)).inRoom("R1").build()); },
+                                  "week 3 clashes, so no week is booked in Focus");
+    check(s.bookingsOn("R1", DAY) == 2, "the failed series left nothing behind on day 1");
+    auto oneOnOne = s.schedule(R::builder("1:1", "alice", slot(15, 0, 15, 30)).invite({"bob"}).repeat(weekly(4)).build());
+    cout &lt;&lt; "  " &lt;&lt; oneOnOne-&gt;str() &lt;&lt; " -&gt; " &lt;&lt; listStr(oneOnOne-&gt;slots) &lt;&lt; "\n";
+    check(oneOnOne-&gt;room.id == "R2" &amp;&amp; oneOnOne-&gt;slots.size() == 4, "without a fixed room the series moves to Huddle, all 4 weeks");
+
+    cout &lt;&lt; "== 4. RSVP ==\n";
+    s.respond(review-&gt;id, "bob", RsvpStatus::ACCEPTED);
+    s.respond(review-&gt;id, "chen", RsvpStatus::DECLINED);
+    check(review-&gt;rsvpOf("chen") == RsvpStatus::DECLINED, "chen declined");
+    expectThrows&lt;BadInput&gt;([&amp;] { s.respond(review-&gt;id, "eva", RsvpStatus::ACCEPTED); }, "eva was never invited");
+
+    cout &lt;&lt; "== 5. find a free time for alice + bob, 09:00-16:00, 30 min ==\n";
+    vector&lt;TimeSlot&gt; freeSlots = s.findFreeSlots({"alice", "bob"}, at(0, 9, 0), at(0, 16, 0), 30);
+    cout &lt;&lt; "  free: " &lt;&lt; listStr(freeSlots) &lt;&lt; "\n";
+    check(listStr(freeSlots) == listStr({slot(9, 0, 10, 0), slot(11, 0, 15, 0), slot(15, 30, 16, 0)}), "busy 10-11 and 15:00-15:30 are left out");
+
+    cout &lt;&lt; "== 6. cancel ==\n";
+    expectThrows&lt;NotAllowed&gt;([&amp;] { s.cancel(review-&gt;id, "bob"); }, "only the organizer cancels");
+    s.cancel(review-&gt;id, "alice");
+    check(review-&gt;status() == MeetingStatus::CANCELLED, "status is CANCELLED");
+    expectThrows&lt;NotFound&gt;([&amp;] { s.cancel(review-&gt;id, "alice"); }, "double cancel");
+    auto sync = s.schedule(R::builder("Sync", "eva", slot(10, 0, 10, 30)).inRoom("R1").build());
+    check(sync-&gt;room.id == "R1", "the freed slot can be booked again");
+    cout &lt;&lt; "  " &lt;&lt; sync-&gt;str() &lt;&lt; "\n";
+
+    cout &lt;&lt; "== 7. switch strategy at runtime ==\n";
+    s.setStrategy(make_shared&lt;NearestFloor&gt;(3));
+    auto near = s.schedule(R::builder("Coffee", "chen", slot(13, 0, 13, 30)).build());
+    cout &lt;&lt; "  " &lt;&lt; s.strategyName() &lt;&lt; ": " &lt;&lt; near-&gt;str() &lt;&lt; "\n";
+    check(near-&gt;room.id == "R3", "nearest floor 3 picks Board even for one person");
+    s.setStrategy(make_shared&lt;BestFitCapacity&gt;());
+    cout &lt;&lt; "  rooms free 13:00-13:30 for 2: " &lt;&lt; names(s.availableRooms(slot(13, 0, 13, 30), 2)) &lt;&lt; "\n";
+
+    cout &lt;&lt; "== 8. concurrency: 50 bookers, one room, one slot ==\n";
+    notifier.quiet();
+    for (int i = 0; i &lt; 60; i++) s.addUser(User{"u" + to_string(i), "u" + to_string(i)});
+    TimeSlot hot = slotOn(1, 9, 0, 10, 0);
+    auto won = race(s, 50, [&amp;](int i) { return R::builder("race", "u" + to_string(i), hot).inRoom("R2").build(); });
+    check(won.size() == 1, "exactly one booking wins Huddle (got " + to_string(won.size()) + ")");
+    cout &lt;&lt; "  50 tries on Huddle -&gt; " &lt;&lt; won.size() &lt;&lt; " booked, " &lt;&lt; 50 - won.size() &lt;&lt; " told the room is taken\n";
+
+    TimeSlot hot2 = slotOn(2, 9, 0, 10, 0);
+    auto anyRoom = race(s, 40, [&amp;](int i) { return R::builder("any", "u" + to_string(i), hot2).build(); });
+    set&lt;string&gt; used;
+    for (auto&amp; m : anyRoom) used.insert(m-&gt;room.id);
+    check(anyRoom.size() == 3 &amp;&amp; used.size() == 3, "40 tries, 3 rooms -&gt; 3 bookings in 3 different rooms");
+    string usedStr;
+    for (const string&amp; r : used) usedStr += (usedStr.empty() ? "" : ", ") + r;
+    cout &lt;&lt; "  40 tries on any room -&gt; " &lt;&lt; anyRoom.size() &lt;&lt; " booked in [" &lt;&lt; usedStr &lt;&lt; "]\n";
+
+    cout &lt;&lt; "== 9. no deadlock: 200 meetings with participants locked in opposite orders ==\n";
+    auto bookPair = [&amp;](int k) {
+        Minutes st = at(3, 0, 0) + 5 * k;
+        string a = k % 2 == 0 ? "u50" : "u51", b = k % 2 == 0 ? "u51" : "u50";
+        s.schedule(R::builder("pair", a, TimeSlot(st, st + 5)).invite({b}).build());
+    };
+    int finished = 0;
+#ifdef HAVE_STD_MUTEX
+    vector&lt;thread&gt; pool;                                         // 8 threads share the 200 jobs
+    std::atomic&lt;int&gt; nextJob(0), doneJobs(0);
+    for (int t = 0; t &lt; 8; t++)
+        pool.emplace_back([&amp;] { for (int k; (k = nextJob++) &lt; 200;) { bookPair(k); doneJobs++; } });
+    for (thread&amp; t : pool) t.join();
+    finished = doneJobs;
+#else
+    for (int k = 0; k &lt; 200; k++) { bookPair(k); finished++; }
+#endif
+    check(finished == 200, "all 200 finished (no deadlock)");
+    check(s.findFreeSlots({"u50"}, at(3, 0, 0), at(3, 16, 40), 5).empty(), "u50 is busy for all 200 back-to-back 5-minute slots");
+    cout &lt;&lt; "  200 finished; notifications sent so far: " &lt;&lt; notifier.count() &lt;&lt; "\n";
+    cout &lt;&lt; "ALL " &lt;&lt; checks &lt;&lt; " CHECKS PASSED\n";
+    return 0;
+}</code></pre>
+    </div>
+  </div>
+  <p>What this code does:</p>
+  <ul>
+    <li><code>TimeSlot</code> holds the overlap rule. <code>Recurrence</code> turns one slot into all its weeks.</li>
+    <li><code>RoomCalendar</code> keeps one room's bookings sorted and checks only two neighbours. <code>tryReserveAll</code> books all weeks or none under the room's lock.</li>
+    <li><code>schedule</code> locks the people in id order, checks their clashes (REJECT policy), then tries the rooms in the order the strategy gives. The first room that accepts every week wins.</li>
+    <li>Listeners (<code>NotificationService</code>) hear about a booking, a cancel or an RSVP only after all locks are released.</li>
+    <li><code>findFreeSlots</code> is the merge-intervals loop from the tiny example, on real dates.</li>
+    <li>Times are fixed (24 November 2026), so every run prints the same lines. Step 8 starts 50 bookings at the same moment (threads in Java, goroutines in Go); exactly one wins. Step 9 books 200 meetings whose people come in opposite orders; none of them gets stuck.</li>
+  </ul>
+  

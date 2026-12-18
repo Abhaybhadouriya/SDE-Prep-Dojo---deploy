@@ -1,0 +1,288 @@
+
+        <h2>Data model</h2>
+        <p>Everyday example: a bank passbook. Each line shows a date, what happened and the amount. The "balance" column at the end is just a running total of the lines above it. If the balance ever looks wrong, the bank adds the lines again to check.</p>
+        <p>Square's Books service shows the smallest useful shape. It has three tables:</p>
+        <ul>
+          <li>A <b>book</b> (an account) holds a cached balance and a version number. "Cached" means a saved copy of the total, so we do not add up every line on each read.</li>
+          <li>A <b>journal entry</b> is one all-or-nothing money movement.</li>
+          <li><b>Book entries</b> (postings) link the two and carry the +/- amounts.</li>
+        </ul>
+        <p>Only the balance row is ever updated. Every other row is only ever inserted.</p>
+        <figure class="diagram">
+          <svg viewBox="0 0 800 300" role="img" aria-label="Ledger tables: account, journal_entry, posting">
+            <rect class="box db" x="20" y="30" width="230" height="130"/>
+            <text class="label" x="135" y="55">account</text>
+            <text class="label small" x="135" y="80">account_id (shard key)</text>
+            <text class="label small" x="135" y="100">type: user / shop / clearing</text>
+            <text class="label small" x="135" y="120">balance (saved total)</text>
+            <text class="label small" x="135" y="140">version</text>
+            <rect class="box svc" x="290" y="30" width="220" height="110"/>
+            <text class="label" x="400" y="55">journal_entry</text>
+            <text class="label small" x="400" y="80">entry_id</text>
+            <text class="label small" x="400" y="100">idempotency_key (unique)</text>
+            <text class="label small" x="400" y="120">type, created_at</text>
+            <rect class="box queue" x="550" y="30" width="230" height="130"/>
+            <text class="label" x="665" y="55">posting (add-only)</text>
+            <text class="label small" x="665" y="80">entry_id, account_id</text>
+            <text class="label small" x="665" y="100">amount in paise (+/-)</text>
+            <text class="label small" x="665" y="120">currency, account_version</text>
+            <text class="label small" x="665" y="140">sum per entry = 0</text>
+            <path class="arrow" d="M510 85 L542 85"/>
+            <path class="arrow" d="M610 160 L610 180 L135 180 L135 168"/>
+            <rect class="box cache" x="160" y="200" width="480" height="60"/>
+            <text class="label" x="400" y="225">saved balance = sum of the account's postings</text>
+            <text class="label small" x="400" y="247">a nightly job adds them again and compares</text>
+          </svg>
+          <figcaption>Three tables: an entry has postings, each posting points at an account, and the saved balance must equal the sum of postings.</figcaption>
+        </figure>
+        <p>A few database words used here:</p>
+        <ul>
+          <li><b>PK</b> (primary key: the column that uniquely names a row, such as <code>entry_id</code>) and <b>FK</b> (foreign key: a column that points at a row in another table, such as <code>posting.account_id</code>).</li>
+          <li><b>UNIQUE</b>: the database refuses a second row with the same value. On <code>idempotency_key</code>, this is the last guard against paying twice.</li>
+          <li><b>Shard key</b>: the column that decides which shard a row lives on. Here it is <code>account_id</code>.</li>
+          <li><b>Reversing entry</b>: to fix a wrong entry, add a new entry with the opposite amounts. Postings are never updated or deleted.</li>
+        </ul>
+        <p>When both accounts are on the same shard, a transfer is one <a href="{{BASE}}interview/glossary#acid">ACID</a> transaction. ACID = Atomic (all or nothing), Consistent (rules hold), Isolated (others do not see it half-done), Durable (once saved, it stays saved). In SQL (the language of relational databases), it looks like this:</p>
+<pre><code class="language-sql">-- one transfer inside ONE shard: a single ACID transaction
+BEGIN;
+INSERT INTO journal_entry (entry_id, idempotency_key, type)
+     VALUES (:eid, :idem, 'P2P');                         -- duplicate key -&gt; already done, return stored result
+UPDATE account SET balance = balance - :amt, version = version + 1
+ WHERE account_id = :from AND balance &gt;= :amt;           -- 0 rows -&gt; not enough money -&gt; ROLLBACK
+UPDATE account SET balance = balance + :amt, version = version + 1
+ WHERE account_id = :to;
+INSERT INTO posting (entry_id, account_id, amount) VALUES (:eid, :from, -:amt), (:eid, :to, :amt);
+COMMIT;</code></pre>
+        <ul>
+          <li><code>BEGIN</code> starts the transaction. <code>COMMIT</code> saves everything at once. <code>ROLLBACK</code> throws everything away.</li>
+          <li>The first <code>INSERT</code> fails if the idempotency key was already used. Then we return the answer we saved the first time.</li>
+          <li><code>WHERE ... balance &gt;= :amt</code> debits only if there is enough money. If it changes 0 rows, we roll back.</li>
+          <li>The two <code>UPDATE</code>s change the saved balances; the last <code>INSERT</code> writes the two postings (-amt and +amt).</li>
+          <li><code>version + 1</code> counts changes to the account. It helps spot lost updates and orders the postings.</li>
+        </ul>
+
+        <h4>Try it: a tiny ledger in memory</h4>
+        <p>This small program keeps an append-only list of postings, a saved balance per account and a map of idempotency keys. Money first comes in from a <code>bank</code> account (a top-up), so the total of all postings is zero. Then Aanya pays Rohan Rs 10 (1,000 paise), the app retries the same request, and Rohan tries to send more than he has.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.*;
+
+public class Ledger {
+    // One line in the notebook: which entry, which account, how much (+ or -).
+    record Posting(int entry, String account, long paise) {}
+
+    static List&lt;Posting&gt; postings = new ArrayList&lt;&gt;();          // append-only
+    static Map&lt;String, Long&gt; balance = new TreeMap&lt;&gt;();         // cached balances
+    static Map&lt;String, String&gt; done = new HashMap&lt;&gt;();          // idempotency key -&gt; stored answer
+    static int nextEntry = 1;
+
+    // Move money: two postings that sum to zero, written together.
+    static String transfer(String key, String from, String to, long paise) {
+        if (done.containsKey(key)) return done.get(key);         // a retry: same answer, no new money
+        String answer;
+        if (balance.getOrDefault(from, 0L) &lt; paise &amp;&amp; !from.equals("bank")) {
+            answer = "FAILED: not enough money";
+        } else {
+            int e = nextEntry++;
+            postings.add(new Posting(e, from, -paise));          // debit
+            postings.add(new Posting(e, to, paise));             // credit
+            balance.merge(from, -paise, Long::sum);
+            balance.merge(to, paise, Long::sum);
+            answer = "COMPLETED entry " + e;
+        }
+        done.put(key, answer);                                   // store the answer for retries
+        return answer;
+    }
+
+    public static void main(String[] args) {
+        transfer("top-1", "bank", "Aanya", 5000);                // Aanya adds Rs 50
+        transfer("top-2", "bank", "Rohan", 500);                 // Rohan adds Rs 5
+        System.out.println("pay     : " + transfer("k1", "Aanya", "Rohan", 1000));
+        System.out.println("retry   : " + transfer("k1", "Aanya", "Rohan", 1000));
+        System.out.println("too much: " + transfer("k2", "Rohan", "Aanya", 9999));
+        long sum = 0;
+        Map&lt;String, Long&gt; rebuilt = new TreeMap&lt;&gt;();
+        for (Posting p : postings) {
+            sum += p.paise();
+            rebuilt.merge(p.account(), p.paise(), Long::sum);
+        }
+        System.out.println("postings: " + postings.size());
+        System.out.println("balances: " + balance);
+        System.out.println("rebuilt : " + rebuilt);
+        System.out.println("sum of all postings = " + sum);
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// Posting is one line in the notebook: which entry, which account, how much (+ or -).
+type Posting struct {
+	Entry   int
+	Account string
+	Paise   int64
+}
+
+var (
+	postings  []Posting             // append-only
+	balance   = map[string]int64{}  // cached balances
+	done      = map[string]string{} // idempotency key -&gt; stored answer
+	nextEntry = 1
+)
+
+// Transfer moves money: two postings that sum to zero, written together.
+func Transfer(key, from, to string, paise int64) string {
+	if ans, ok := done[key]; ok {
+		return ans // a retry: same answer, no new money
+	}
+	var answer string
+	if balance[from] &lt; paise &amp;&amp; from != "bank" {
+		answer = "FAILED: not enough money"
+	} else {
+		e := nextEntry
+		nextEntry++
+		postings = append(postings, Posting{e, from, -paise}) // debit
+		postings = append(postings, Posting{e, to, paise})    // credit
+		balance[from] -= paise
+		balance[to] += paise
+		answer = fmt.Sprintf("COMPLETED entry %d", e)
+	}
+	done[key] = answer // store the answer for retries
+	return answer
+}
+
+// show prints a map in sorted key order, like Java's TreeMap.
+func show(m map[string]int64) string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, m[k]))
+	}
+	return "{" + strings.Join(parts, ", ") + "}"
+}
+
+func main() {
+	Transfer("top-1", "bank", "Aanya", 5000) // Aanya adds Rs 50
+	Transfer("top-2", "bank", "Rohan", 500)  // Rohan adds Rs 5
+	fmt.Println("pay     : " + Transfer("k1", "Aanya", "Rohan", 1000))
+	fmt.Println("retry   : " + Transfer("k1", "Aanya", "Rohan", 1000))
+	fmt.Println("too much: " + Transfer("k2", "Rohan", "Aanya", 9999))
+	var sum int64
+	rebuilt := map[string]int64{}
+	for _, p := range postings {
+		sum += p.Paise
+		rebuilt[p.Account] += p.Paise
+	}
+	fmt.Println("postings:", len(postings))
+	fmt.Println("balances: " + show(balance))
+	fmt.Println("rebuilt : " + show(rebuilt))
+	fmt.Println("sum of all postings =", sum)
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;cstdio&gt;
+#include &lt;map&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+
+// One line in the notebook: which entry, which account, how much (+ or -).
+struct Posting {
+    int entry;
+    std::string account;
+    long long paise;
+};
+
+std::vector&lt;Posting&gt; postings;                    // append-only
+std::map&lt;std::string, long long&gt; balance;         // cached balances (sorted by name)
+std::map&lt;std::string, std::string&gt; done;          // idempotency key -&gt; stored answer
+int nextEntry = 1;
+
+// Move money: two postings that sum to zero, written together.
+std::string transfer(const std::string&amp; key, const std::string&amp; from,
+                     const std::string&amp; to, long long paise) {
+    if (done.count(key)) return done[key];        // a retry: same answer, no new money
+    std::string answer;
+    if (balance[from] &lt; paise &amp;&amp; from != "bank") {
+        answer = "FAILED: not enough money";
+    } else {
+        int e = nextEntry++;
+        postings.push_back(Posting{e, from, -paise});   // debit
+        postings.push_back(Posting{e, to, paise});      // credit
+        balance[from] -= paise;
+        balance[to] += paise;
+        answer = "COMPLETED entry " + std::to_string(e);
+    }
+    done[key] = answer;                           // store the answer for retries
+    return answer;
+}
+
+std::string show(const std::map&lt;std::string, long long&gt;&amp; m) {
+    std::string s = "{";
+    for (auto it = m.begin(); it != m.end(); ++it) {
+        if (it != m.begin()) s += ", ";
+        s += it-&gt;first + "=" + std::to_string(it-&gt;second);
+    }
+    return s + "}";
+}
+
+int main() {
+    transfer("top-1", "bank", "Aanya", 5000);     // Aanya adds Rs 50
+    transfer("top-2", "bank", "Rohan", 500);      // Rohan adds Rs 5
+    std::printf("pay     : %s\n", transfer("k1", "Aanya", "Rohan", 1000).c_str());
+    std::printf("retry   : %s\n", transfer("k1", "Aanya", "Rohan", 1000).c_str());
+    std::printf("too much: %s\n", transfer("k2", "Rohan", "Aanya", 9999).c_str());
+    long long sum = 0;
+    std::map&lt;std::string, long long&gt; rebuilt;
+    for (const Posting&amp; p : postings) {
+        sum += p.paise;
+        rebuilt[p.account] += p.paise;
+    }
+    std::printf("postings: %d\n", (int)postings.size());
+    std::printf("balances: %s\n", show(balance).c_str());
+    std::printf("rebuilt : %s\n", show(rebuilt).c_str());
+    std::printf("sum of all postings = %s\n", std::to_string(sum).c_str());
+    return 0;
+}</code></pre>
+  </div>
+</div>
+<pre class="terminal"><code>$ java Ledger.java      # or: go run main.go   or: g++ -std=c++14 ledger.cpp &amp;&amp; ./a.out
+pay     : COMPLETED entry 3
+retry   : COMPLETED entry 3
+too much: FAILED: not enough money
+postings: 6
+balances: {Aanya=4000, Rohan=1500, bank=-5500}
+rebuilt : {Aanya=4000, Rohan=1500, bank=-5500}
+sum of all postings = 0</code></pre>
+        <ul>
+          <li><code>transfer</code> first looks up the idempotency key. A retry gets the stored answer ("COMPLETED entry 3") and no new postings are written.</li>
+          <li>The balance check refuses to overdraw a user. The <code>bank</code> account is allowed to go negative, because it stands for money outside our system.</li>
+          <li>Every transfer appends exactly two postings: a debit (-) and a credit (+) with the same entry number.</li>
+          <li>The "rebuilt" balances come only from the postings. They match the saved balances, and the sum of all postings is 0. That is the invariant.</li>
+          <li><code>bank = -5500</code> is a simple <b>clearing account</b>: it shows that Rs 55 came in from outside.</li>
+        </ul>
+
+        <h3>Why SQL (or NewSQL)</h3>
+        <p><b>SQL databases</b> (MySQL, Postgres) are relational databases with ACID transactions. <b>NewSQL</b> databases (Spanner, CockroachDB, YugabyteDB) look like SQL but spread data over many servers by themselves and still give ACID across them.</p>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Option</th><th>Fit</th><th>Notes</th></tr></thead>
+            <tbody>
+              <tr><td>Sharded MySQL / Postgres</td><td>Good</td><td>ACID inside each shard. A transfer across shards needs a distributed transaction (2PC, TC/C or a saga, compared in deep dive 1). This is the most common interview answer.</td></tr>
+              <tr><td>Spanner / CockroachDB / YugabyteDB</td><td>Very good</td><td>Distributed ACID transactions hide the sharding from you. Square's Books is a purpose-built ledger service, reported to run on Cloud Spanner (per StackShare; Square's own post does not say). They cost more and each commit is a little slower.</td></tr>
+              <tr><td>Redis as the balance store</td><td>Bad as the <b>source of truth</b> (the one record everyone trusts)</td><td><a href="{{BASE}}interview/glossary#redis">Redis</a> is a fast in-memory store, but two updates on two Redis nodes are not all-or-nothing. ByteByteGo's first design fails here: a crash between the debit and the credit loses money.</td></tr>
+              <tr><td>Event log + state machine (event sourcing)</td><td>Best for audit and peak speed</td><td>An append-only log of commands and events, replayed the same way every time, plus snapshots. ByteByteGo's final design (deep dive 3).</td></tr>
+              <tr><td>Purpose-built ledger database</td><td>At huge scale</td><td>Uber's LedgerStore: records cannot be changed (and this can be checked), old data moves to cheaper storage, trillions of index entries.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      

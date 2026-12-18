@@ -1,0 +1,360 @@
+
+        <h2>Cache-aside in code</h2>
+        <p>The program below shows <code>getPost</code> with a TTL, an edit that deletes the key, and a soft delete. It needs no Redis server: a small <code>Cache</code> class plays Redis (a value and an expiry time per key). Time is a plain number of seconds, so we can jump forward. All three versions print the same output.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">import java.util.HashMap;
+import java.util.Map;
+
+public class CacheAside {
+    // One blog post (a row in the "posts" table).
+    static class Post {
+        long id;
+        String title;
+        boolean isDeleted;
+        Post(long id, String title) { this.id = id; this.title = title; }
+    }
+
+    // The slow source of truth. reads counts trips to the database.
+    static class Database {
+        private final Map&lt;Long, Post&gt; rows = new HashMap&lt;&gt;();
+        int reads = 0;
+
+        void insert(Post p) { rows.put(p.id, p); }
+
+        // SELECT ... WHERE id = ? AND deleted_at IS NULL
+        Post findLive(long id) {
+            reads++;
+            Post p = rows.get(id);
+            if (p == null || p.isDeleted) return null;
+            return new Post(p.id, p.title); // a copy, like a row read over the network
+        }
+
+        void updateTitle(long id, String title) { rows.get(id).title = title; }
+        void softDelete(long id) { rows.get(id).isDeleted = true; }
+    }
+
+    // A tiny stand-in for Redis: each key has a value and an expiry time.
+    static class Cache {
+        private final Map&lt;String, Post&gt; values = new HashMap&lt;&gt;();
+        private final Map&lt;String, Long&gt; expiresAt = new HashMap&lt;&gt;();
+
+        Post get(String key, long now) {
+            Long exp = expiresAt.get(key);
+            if (exp == null) return null;
+            if (now &gt;= exp) {            // expired: treat as missing
+                values.remove(key);
+                expiresAt.remove(key);
+                return null;
+            }
+            return values.get(key);
+        }
+
+        void set(String key, Post value, long ttlSeconds, long now) {
+            values.put(key, value);
+            expiresAt.put(key, now + ttlSeconds);
+        }
+
+        void delete(String key) {
+            values.remove(key);
+            expiresAt.remove(key);
+        }
+    }
+
+    static class PostService {
+        static final long TTL_SECONDS = 300; // safety net if a delete is ever missed
+        private final Database db;
+        private final Cache cache;
+
+        PostService(Database db, Cache cache) { this.db = db; this.cache = cache; }
+
+        // Cache-aside read: cache first, database on a miss, then fill the cache.
+        Post getPost(long id, long now) {
+            String key = "post:" + id;
+            Post cached = cache.get(key, now);
+            if (cached != null) {
+                System.out.println("t=" + now + " get " + id + ": HIT  \"" + cached.title + "\"");
+                return cached;
+            }
+            Post fromDb = db.findLive(id);
+            if (fromDb == null) {
+                System.out.println("t=" + now + " get " + id + ": MISS not found");
+                return null;
+            }
+            cache.set(key, fromDb, TTL_SECONDS, now);
+            System.out.println("t=" + now + " get " + id + ": MISS \"" + fromDb.title + "\" (cached until t=" + (now + TTL_SECONDS) + ")");
+            return fromDb;
+        }
+
+        // Write path: change the database first, then delete the cached copy.
+        void updateTitle(long id, String title, long now) {
+            db.updateTitle(id, title);
+            cache.delete("post:" + id);
+            System.out.println("t=" + now + " update " + id + ": DB written, cache key deleted");
+        }
+
+        void softDelete(long id, long now) {
+            db.softDelete(id);
+            cache.delete("post:" + id);
+            System.out.println("t=" + now + " delete " + id + ": deleted_at set, cache key deleted");
+        }
+    }
+
+    public static void main(String[] args) {
+        Database db = new Database();
+        db.insert(new Post(981, "My first post"));
+        PostService svc = new PostService(db, new Cache());
+
+        svc.getPost(981, 0);    // miss: goes to the database
+        svc.getPost(981, 10);   // hit
+        svc.getPost(981, 20);   // hit
+        svc.updateTitle(981, "My first post (edited)", 30);
+        svc.getPost(981, 40);   // miss: reloads the new title
+        svc.getPost(981, 339);  // hit: still inside the TTL
+        svc.getPost(981, 340);  // miss: the TTL ran out at 340
+        svc.softDelete(981, 350);
+        svc.getPost(981, 360);  // not found: deleted rows are filtered
+        System.out.println("7 reads, " + db.reads + " went to the database");
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">package main
+
+import "fmt"
+
+// Post is one blog post (a row in the "posts" table).
+type Post struct {
+	ID        int64
+	Title     string
+	IsDeleted bool
+}
+
+// Database is the slow source of truth. Reads counts trips to it.
+type Database struct {
+	rows  map[int64]*Post
+	Reads int
+}
+
+// FindLive is SELECT ... WHERE id = ? AND deleted_at IS NULL.
+func (d *Database) FindLive(id int64) *Post {
+	d.Reads++
+	p, ok := d.rows[id]
+	if !ok || p.IsDeleted {
+		return nil
+	}
+	cp := *p // a copy, like a row read over the network
+	return &amp;cp
+}
+
+// entry is one cached value with its expiry time.
+type entry struct {
+	value     *Post
+	expiresAt int64
+}
+
+// Cache is a tiny stand-in for Redis.
+type Cache struct{ items map[string]entry }
+
+func (c *Cache) Get(key string, now int64) *Post {
+	e, ok := c.items[key]
+	if !ok {
+		return nil
+	}
+	if now &gt;= e.expiresAt { // expired: treat as missing
+		delete(c.items, key)
+		return nil
+	}
+	return e.value
+}
+
+func (c *Cache) Set(key string, v *Post, ttl, now int64) {
+	c.items[key] = entry{value: v, expiresAt: now + ttl}
+}
+
+func (c *Cache) Delete(key string) { delete(c.items, key) }
+
+const ttlSeconds = 300 // safety net if a delete is ever missed
+
+// PostService uses the cache-aside pattern.
+type PostService struct {
+	db    *Database
+	cache *Cache
+}
+
+// GetPost: cache first, database on a miss, then fill the cache.
+func (s *PostService) GetPost(id, now int64) *Post {
+	key := fmt.Sprintf("post:%d", id)
+	if p := s.cache.Get(key, now); p != nil {
+		fmt.Printf("t=%d get %d: HIT  \"%s\"\n", now, id, p.Title)
+		return p
+	}
+	p := s.db.FindLive(id)
+	if p == nil {
+		fmt.Printf("t=%d get %d: MISS not found\n", now, id)
+		return nil
+	}
+	s.cache.Set(key, p, ttlSeconds, now)
+	fmt.Printf("t=%d get %d: MISS \"%s\" (cached until t=%d)\n", now, id, p.Title, now+ttlSeconds)
+	return p
+}
+
+// UpdateTitle: change the database first, then delete the cached copy.
+func (s *PostService) UpdateTitle(id int64, title string, now int64) {
+	s.db.rows[id].Title = title
+	s.cache.Delete(fmt.Sprintf("post:%d", id))
+	fmt.Printf("t=%d update %d: DB written, cache key deleted\n", now, id)
+}
+
+func (s *PostService) SoftDelete(id, now int64) {
+	s.db.rows[id].IsDeleted = true
+	s.cache.Delete(fmt.Sprintf("post:%d", id))
+	fmt.Printf("t=%d delete %d: deleted_at set, cache key deleted\n", now, id)
+}
+
+func main() {
+	db := &amp;Database{rows: map[int64]*Post{981: {ID: 981, Title: "My first post"}}}
+	svc := &amp;PostService{db: db, cache: &amp;Cache{items: map[string]entry{}}}
+
+	svc.GetPost(981, 0)  // miss: goes to the database
+	svc.GetPost(981, 10) // hit
+	svc.GetPost(981, 20) // hit
+	svc.UpdateTitle(981, "My first post (edited)", 30)
+	svc.GetPost(981, 40)  // miss: reloads the new title
+	svc.GetPost(981, 339) // hit: still inside the TTL
+	svc.GetPost(981, 340) // miss: the TTL ran out at 340
+	svc.SoftDelete(981, 350)
+	svc.GetPost(981, 360) // not found: deleted rows are filtered
+	fmt.Printf("7 reads, %d went to the database\n", db.Reads)
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;string&gt;
+
+// One blog post (a row in the "posts" table).
+struct Post {
+    long long id;
+    std::string title;
+    bool isDeleted;
+};
+
+// The slow source of truth. reads counts trips to the database.
+class Database {
+public:
+    std::map&lt;long long, Post&gt; rows;
+    int reads = 0;
+
+    // SELECT ... WHERE id = ? AND deleted_at IS NULL
+    // Returns false when there is no live row.
+    bool findLive(long long id, Post&amp; out) {
+        reads++;
+        auto it = rows.find(id);
+        if (it == rows.end() || it-&gt;second.isDeleted) return false;
+        out = it-&gt;second; // a copy, like a row read over the network
+        return true;
+    }
+};
+
+// A tiny stand-in for Redis: each key has a value and an expiry time.
+class Cache {
+    struct Entry { Post value; long long expiresAt; };
+    std::map&lt;std::string, Entry&gt; items;
+public:
+    bool get(const std::string&amp; key, long long now, Post&amp; out) {
+        auto it = items.find(key);
+        if (it == items.end()) return false;
+        if (now &gt;= it-&gt;second.expiresAt) { // expired: treat as missing
+            items.erase(it);
+            return false;
+        }
+        out = it-&gt;second.value;
+        return true;
+    }
+    void set(const std::string&amp; key, const Post&amp; v, long long ttl, long long now) {
+        items[key] = Entry{v, now + ttl};
+    }
+    void remove(const std::string&amp; key) { items.erase(key); }
+};
+
+class PostService {
+    static const long long TTL_SECONDS = 300; // safety net if a delete is ever missed
+    Database&amp; db;
+    Cache&amp; cache;
+    static std::string keyOf(long long id) { return "post:" + std::to_string(id); }
+public:
+    PostService(Database&amp; d, Cache&amp; c) : db(d), cache(c) {}
+
+    // Cache-aside read: cache first, database on a miss, then fill the cache.
+    bool getPost(long long id, long long now, Post&amp; out) {
+        if (cache.get(keyOf(id), now, out)) {
+            std::cout &lt;&lt; "t=" &lt;&lt; now &lt;&lt; " get " &lt;&lt; id &lt;&lt; ": HIT  \"" &lt;&lt; out.title &lt;&lt; "\"\n";
+            return true;
+        }
+        if (!db.findLive(id, out)) {
+            std::cout &lt;&lt; "t=" &lt;&lt; now &lt;&lt; " get " &lt;&lt; id &lt;&lt; ": MISS not found\n";
+            return false;
+        }
+        cache.set(keyOf(id), out, TTL_SECONDS, now);
+        std::cout &lt;&lt; "t=" &lt;&lt; now &lt;&lt; " get " &lt;&lt; id &lt;&lt; ": MISS \"" &lt;&lt; out.title
+                  &lt;&lt; "\" (cached until t=" &lt;&lt; now + TTL_SECONDS &lt;&lt; ")\n";
+        return true;
+    }
+
+    // Write path: change the database first, then delete the cached copy.
+    void updateTitle(long long id, const std::string&amp; title, long long now) {
+        db.rows[id].title = title;
+        cache.remove(keyOf(id));
+        std::cout &lt;&lt; "t=" &lt;&lt; now &lt;&lt; " update " &lt;&lt; id &lt;&lt; ": DB written, cache key deleted\n";
+    }
+
+    void softDelete(long long id, long long now) {
+        db.rows[id].isDeleted = true;
+        cache.remove(keyOf(id));
+        std::cout &lt;&lt; "t=" &lt;&lt; now &lt;&lt; " delete " &lt;&lt; id &lt;&lt; ": deleted_at set, cache key deleted\n";
+    }
+};
+
+int main() {
+    Database db;
+    db.rows[981] = Post{981, "My first post", false};
+    Cache cache;
+    PostService svc(db, cache);
+    Post p;
+
+    svc.getPost(981, 0, p);    // miss: goes to the database
+    svc.getPost(981, 10, p);   // hit
+    svc.getPost(981, 20, p);   // hit
+    svc.updateTitle(981, "My first post (edited)", 30);
+    svc.getPost(981, 40, p);   // miss: reloads the new title
+    svc.getPost(981, 339, p);  // hit: still inside the TTL
+    svc.getPost(981, 340, p);  // miss: the TTL ran out at 340
+    svc.softDelete(981, 350);
+    svc.getPost(981, 360, p);  // not found: deleted rows are filtered
+    std::cout &lt;&lt; "7 reads, " &lt;&lt; db.reads &lt;&lt; " went to the database\n";
+    return 0;
+}</code></pre>
+  </div>
+</div>
+        <p>Output (the same for all three; run with <code>javac CacheAside.java &amp;&amp; java CacheAside</code>, <code>go run main.go</code>, or <code>g++ -std=c++14 cache_aside.cpp &amp;&amp; ./a.out</code>):</p>
+<pre><code class="language-bash">t=0 get 981: MISS "My first post" (cached until t=300)
+t=10 get 981: HIT  "My first post"
+t=20 get 981: HIT  "My first post"
+t=30 update 981: DB written, cache key deleted
+t=40 get 981: MISS "My first post (edited)" (cached until t=340)
+t=339 get 981: HIT  "My first post (edited)"
+t=340 get 981: MISS "My first post (edited)" (cached until t=640)
+t=350 delete 981: deleted_at set, cache key deleted
+t=360 get 981: MISS not found
+7 reads, 4 went to the database</code></pre>
+        <ul>
+          <li><b>t=0</b>: a miss. The post is read from the database and cached until t=300.</li>
+          <li><b>t=10, t=20</b>: hits. The database is not touched.</li>
+          <li><b>t=30</b>: the edit writes the database first, then deletes the key. The order matters: if we deleted first, a reader could refill the cache with the old row before our write lands.</li>
+          <li><b>t=40</b>: a miss that loads the new title. Nobody ever sees the old title after the edit.</li>
+          <li><b>t=339 / t=340</b>: the TTL counts from the fill at t=40, so the copy dies at exactly 340.</li>
+          <li><b>t=360</b>: after the soft delete, the database query filters the row out, so the post is "not found".</li>
+          <li>Real code would use a Redis client (<code>GET</code>, <code>SET key value EX 300</code>, <code>DEL</code>), turn the post into JSON (text) to store it, and fall back to the database if Redis is down instead of failing the request.</li>
+        </ul>
+      

@@ -1,0 +1,125 @@
+
+        <h2>Idempotent consumers and idempotency keys</h2>
+        <p><b>Simple example first.</b> Pressing a lift's "floor 5" button twice still takes you to floor 5 once: that is idempotent. Pressing "add 1 coffee" twice in a shopping app gives two coffees: that is not.</p>
+        <p>An operation is <strong>idempotent</strong> if doing it twice has the same effect as doing it once. Every at-least-once system (outbox relays, CDC, Kafka consumers, HTTP retries, saga steps) depends on it. There are three common techniques:</p>
+        <ol class="steps">
+          <li><strong>Naturally idempotent writes.</strong> <code>SET status = 'PAID'</code>, or an upsert keyed by ID, is safe to repeat. <code>balance = balance - 10</code> is not.</li>
+          <li><strong>Processed-message table.</strong> Store each handled event ID in the same transaction as the business change. A <b>unique constraint</b> (a database rule that forbids two equal values) turns a duplicate into a "do nothing".</li>
+          <li><strong>Idempotency keys on APIs.</strong> The client makes one key per real request and sends it on every retry. The server stores the key with the result, and returns the same reply for repeats. AWS calls it a <code>ClientToken</code> (EC2 RunInstances, which starts a virtual server, returns the same server on a retry). Stripe uses an <code>Idempotency-Key</code> <b>header</b> (an extra field on the web request).</li>
+        </ol>
+<pre><code class="language-sql">-- consumer: dedup and effect in ONE local transaction
+BEGIN;
+  INSERT INTO processed_events (event_id, consumer)
+       VALUES ('7f3c...e1', 'inventory')
+  ON CONFLICT DO NOTHING;              -- 0 rows inserted =&gt; duplicate, skip
+  -- only if 1 row was inserted:
+  UPDATE stock SET reserved = reserved + 1
+   WHERE sku = 'robot-1' AND reserved &lt; on_hand;
+  -- if 0 rows updated (out of stock): INSERT a ReservationFailed event
+  -- into the outbox in this same transaction, so the saga orchestrator
+  -- learns about it and can compensate (never drop it silently)
+COMMIT;                                -- then commit the Kafka offset</code></pre>
+        <p>What the SQL does: the first insert records "inventory has handled event 7f3c...". If that ID is already there, <code>ON CONFLICT DO NOTHING</code> inserts 0 rows, and the code skips the stock change. Both changes commit together, and only then is the Kafka offset committed.</p>
+        <p>Details that turn a good answer into a great one (from the AWS Builders' Library and Airbnb's payments team):</p>
+        <ul>
+          <li><b>Save the key and the change together</b> (in one transaction). Never save the key without the change, or the change without the key.</li>
+          <li><b>Give a retry the same kind of answer</b> as the first call, not an "already exists" error the caller cannot understand.</li>
+          <li><b>Same key with different details is an error.</b> Store a fingerprint of the original request to catch it.</li>
+          <li><b>Do not put network calls inside DB transactions.</b> Airbnb's Orpheus library splits each request into three parts: pre-RPC (save the intent in the DB), <b>RPC</b> (remote procedure call: call the payment provider), and post-RPC (save the result and whether it can be retried). Only the DB parts are wrapped in transactions.</li>
+          <li><b>Keep keys long enough</b> to cover every likely retry, then let them expire.</li>
+        </ul>
+        <h3>The idempotent consumer in three steps</h3>
+        <div class="stepper" data-stepper>
+          <svg viewBox="0 0 860 280" role="img" aria-label="A redelivered message is skipped because its id is already in processed_ids">
+            <rect class="box kafka" x="20" y="100" width="140" height="64"/><text class="label" x="90" y="126">Kafka</text><text class="label small" x="90" y="148">msg id=77</text>
+            <rect class="box svc" x="220" y="100" width="160" height="64"/><text class="label" x="300" y="126">Inventory</text><text class="label small" x="300" y="148">consumer</text>
+            <rect class="zone db" x="440" y="30" width="400" height="190"/><text class="zone-label" x="454" y="52">Inventory DB (one local transaction)</text>
+            <rect class="box db" x="460" y="80" width="170" height="64"/><text class="label" x="545" y="106">processed_ids</text><text class="label small" x="545" y="128">PRIMARY KEY (id)</text>
+            <rect class="box db" x="650" y="80" width="170" height="64"/><text class="label" x="735" y="106">stock</text><text class="label small" x="735" y="128">robot-1</text>
+            <text class="label small" x="90" y="200">committed offset: 76</text>
+            <path class="arrow" d="M160 132 L214 132"/><path class="arrow" d="M380 120 L454 112"/>
+            <g data-step="1">
+              <text class="label small ok" x="545" y="170">+ row 77</text>
+              <text class="label small ok" x="735" y="170">reserved + 1</text>
+              <text class="label small ok" x="640" y="204">COMMIT: both rows or neither</text>
+            </g>
+            <g data-step-only="1">
+              <circle class="packet" r="6"><animateMotion dur="2s" repeatCount="indefinite" path="M90 132 L300 132 L545 112"/></circle>
+            </g>
+            <g data-step="2">
+              <rect class="box fail" x="220" y="100" width="160" height="64"/><text class="label" x="300" y="126">Inventory</text><text class="label small bad" x="300" y="148">crashed</text>
+              <text class="label small bad" x="90" y="222">offset still 76</text>
+            </g>
+            <g data-step="3">
+              <rect class="box svc" x="220" y="100" width="160" height="64"/><text class="label" x="300" y="126">Inventory</text><text class="label small ok" x="300" y="148">restarted</text>
+              <rect class="box hot" x="460" y="150" width="170" height="28"/><text class="label small" x="545" y="169">77 exists: 0 rows, skip</text>
+              <text class="label small ok" x="90" y="244">now commit offset 77</text>
+              <circle class="packet alt" r="6"><animateMotion dur="2s" repeatCount="indefinite" path="M90 132 L300 132 L545 112"/></circle>
+            </g>
+          </svg>
+          <ol class="stepper-captions">
+            <li><b>Handle once.</b> Message 77 arrives; one transaction saves "77 done" and reserves the stock.</li>
+            <li><b>Crash.</b> The consumer dies before telling Kafka "77 done", so Kafka will send 77 again.</li>
+            <li><b>Repeat skipped.</b> After restart, "77 done" is already saved, so the consumer skips it and tells Kafka.</li>
+          </ol>
+        </div>
+        <p>Result: the stock was reserved exactly once, even though message 77 arrived twice. Note that a table of IDs is needed, not just "highest number seen": message IDs can be random and can arrive out of order across partitions. Give old rows an expiry so the table does not grow forever.</p>
+        <h3>Things that look idempotent but are not</h3>
+        <p><b>Simple example first.</b> "Set the alarm for 7:00" can be said twice with no harm. "Add 10 minutes to the alarm" said twice moves it 20 minutes. Many database writes and API calls are the second kind, even when they look safe.</p>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Looks safe</th><th>What a repeat does</th><th>Fix</th></tr></thead>
+            <tbody>
+              <tr><td><code>UPDATE accounts SET credits = credits + 10</code></td><td>Adds 10 again: the counter drifts up</td><td>Dedupe table in the same transaction, or a ledger row per event with a unique <code>event_id</code></td></tr>
+              <tr><td>Appending to a list: <code>INSERT INTO order_items ...</code> with no unique key, <code>cart.add(item)</code></td><td>A second, identical row</td><td>A unique key on <code>(order_id, line_no)</code> or on <code>event_id</code>; or store a set, not a list</td></tr>
+              <tr><td>Sending an email, SMS or push</td><td>The customer gets two messages; you cannot "unsend"</td><td>Save "sent for event X" right after sending and check it first; pass the event id to the provider if it can drop repeats. A crash between send and save can still repeat, so accept a rare duplicate for low-stakes messages</td></tr>
+              <tr><td>An upsert that also sets <code>updated_at = now()</code></td><td>The data is the same, but the timestamp changes. So CDC sends a new change and caches are cleared. "Last modified" is also wrong</td><td>Take the time from the event, and update only when a value really changed (<code>WHERE price IS DISTINCT FROM :price</code>)</td></tr>
+              <tr><td>Calling a payment API without an idempotency key</td><td>A timeout plus a retry charges the card twice</td><td>Send an <code>Idempotency-Key</code> (for example order id + step name) and reuse it on every retry</td></tr>
+              <tr><td>"Check, then insert" in code: <code>SELECT</code>, and <code>INSERT</code> if not found</td><td>Two requests at the same moment both see "not found" and both insert</td><td>A unique constraint in the database; the second insert does nothing or fails</td></tr>
+              <tr><td>A client that makes a new key on each retry</td><td>The server sees two different requests: double charge</td><td>Make the key once per user action (when the order is created) and reuse it on every retry</td></tr>
+              <tr><td><code>SET status = 'SHIPPED'</code> from a late message</td><td>Safe to repeat, but it can overwrite a newer state (CANCELLED)</td><td>A guarded change: <code>... WHERE id = :id AND status = 'PAID'</code> (see the <a href="{{BASE}}hld/p03#state-machine">order state machine</a>)</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Truly safe to repeat: <code>SET status = 'PAID' WHERE status = 'RESERVED'</code>, an upsert keyed by a natural key (the order id, the event id), <code>DELETE</code> by id, an HTTP <b>PUT</b> that replaces the whole record, and any API that accepts an idempotency key.</p>
+
+        <h3>Idempotency keys: the race and the replay</h3>
+        <p><b>Simple example first.</b> Two family members see the electricity bill on the fridge and both pay it online within a minute. Each checked "is it paid?" first, and each saw "no". The check did not help, because both checked before either paid.</p>
+        <p>The same happens to idempotency keys. A phone on a weak network sends "pay Rs 500, key K1", times out after 5 seconds and retries. The first request was slow, not lost. Now two requests with K1 run on two servers at the same time:</p>
+        <ol class="steps">
+          <li><strong>t = 0 ms.</strong> Server 1 looks up K1: not found. It calls the payment provider.</li>
+          <li><strong>t = 5 ms.</strong> Server 2 looks up K1: still not found (server 1 has not saved anything yet). It also calls the provider.</li>
+          <li><strong>Result.</strong> Two charges of Rs 500 = Rs 1,000 taken. The lookup was a "check, then act" race.</li>
+        </ol>
+        <p>The fix: <b>claim the key first with a unique constraint</b>. Insert <code>(key = K1, status = IN_PROGRESS)</code> into an <code>idempotency_keys</code> table that has a primary key on the key. Only one insert can win. The loser does not call the provider; it answers "this request is already being handled, retry soon" (Stripe answers HTTP 409 Conflict in this case). When the winner finishes, it saves the response next to the key, and every later retry gets that saved response back.</p>
+<pre><code class="language-sql">-- 1. claim the key (only one request can insert it)
+INSERT INTO idempotency_keys (key, request_hash, status, created_at)
+VALUES ('K1', 'sha256-of-body', 'IN_PROGRESS', now())
+ON CONFLICT (key) DO NOTHING;            -- 0 rows: someone else has it
+-- 2. 1 row inserted: call the provider (outside any DB transaction)
+-- 3. save the result for replays
+UPDATE idempotency_keys
+   SET status = 'DONE', response_code = 200, response_body = '{"payment_id":"py_81"}'
+ WHERE key = 'K1';</code></pre>
+        <ul>
+          <li>The primary key on <code>key</code> is what stops the race; a <code>SELECT</code> alone never can.</li>
+          <li><code>request_hash</code> catches "same key, different amount" and lets you reject it.</li>
+          <li>The saved <code>response_body</code> means a retry gets the same answer, not a second charge.</li>
+          <li>If the server dies between steps 2 and 3, the key stays IN_PROGRESS. A recovery job asks the provider "did K1 go through?" (the provider also dedupes on the key) and finishes the row.</li>
+          <li>Keys need an expiry: Stripe says keys can be removed once they are at least 24 hours old. Keep yours at least as long as a client could still retry.</li>
+        </ul>
+        <div class="callout tip">
+          <h4>Worked example: how big does the dedupe table get?</h4>
+          <p>Practice numbers: 5,000 events a second, and about 100 bytes per <code>processed_events</code> row including its index (a rough assumption).</p>
+          <ol class="steps">
+            <li><strong>Rows a day.</strong> 5,000 rows/s x 86,400 s = <b>432,000,000 rows a day</b>.</li>
+            <li><strong>Bytes a day.</strong> 432,000,000 x 100 bytes = 43,200,000,000 bytes = about <b>43 GB a day</b>.</li>
+            <li><strong>Keep 7 days</strong> (as long as Kafka keeps the messages, so any redelivery is still caught): 7 x 43 GB = about <b>300 GB</b>.</li>
+            <li><strong>So what.</strong> Do not delete old rows one by one. Split the table by day and drop a whole day at once. Better still, when the effect has a natural key (one payment row per order id), put the unique constraint on that row and skip the extra table.</li>
+          </ol>
+        </div>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>A shop clerk stamps "PAID" on each bill number in a register. If a customer comes back with the same bill, the clerk checks the register, sees the stamp, and does not take the money again. The register is <code>processed_ids</code>; the stamp and the payment happen together.</p>
+        </div>
+      

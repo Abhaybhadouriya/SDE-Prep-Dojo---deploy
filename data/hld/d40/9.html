@@ -1,0 +1,127 @@
+
+        <h2>Interview: driving 45 minutes</h2>
+        <div class="callout interview"><p><b>How to answer, in plain words:</b> "First I'll ask: hotel or Airbnb? Overbooking allowed? Is search in scope? The rule I will never break is no double booking; search may be a little out of date. The numbers say booking is only about 3 per second, so one SQL database per shard is enough. Inventory is one row per hotel, room type and night. Booking runs one transaction: for every night, add the rooms only if there is space, else roll back. It saves a HELD booking that ends in 10 minutes, and the payment moves it to CONFIRMED. Every write carries an idempotency key. Changes flow by CDC to Kafka, which updates search and the cache."</p></div>
+        <ol class="steps">
+          <li><strong>0-5 min: scope.</strong> Hotel or Airbnb? Overbooking? Is search in scope? Say "no double booking" and "search may be stale".</li>
+          <li><strong>5-10 min: numbers.</strong> Show that booking is about 3 per second, but views are about 100 times that. Conclude: one SQL database per shard is enough for writes, and caches handle reads.</li>
+          <li><strong>10-20 min: API + data model.</strong> Inventory per (hotel, room type, date), the reservation table, and the idempotency key.</li>
+          <li><strong>20-35 min: the booking transaction.</strong> The race, the conditional update, holds with TTL, the state machine, the payment webhook.</li>
+          <li><strong>35-45 min: scale and failure.</strong> CDC to search, sharding by hotel_id, hot hotels, PSP failure, reconciliation.</li>
+        </ol>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Level</th><th>What the answer looks like</th></tr></thead>
+            <tbody>
+              <tr><td><b>SDE-1 answer looks like...</b></td><td>"Inventory is one row per hotel, room type and night. A booking runs one conditional UPDATE over its nights inside a transaction, writes a HELD reservation that ends in 10 minutes, and the POST carries an idempotency key so a double click books once."</td></tr>
+              <tr><td><b>SDE-2 adds...</b></td><td>"The booking transaction expires old holds itself, so correctness never waits for the sweeper. CDC to Kafka feeds the search index and Redis. Sharding by hotel_id keeps every booking on one shard. PSP webhooks are reconciled, and a waiting room protects a viral hotel."</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout danger"><p><b>Common mistakes:</b> checking free rooms in Redis and booking without a database check; using a <a href="{{BASE}}interview/glossary#distributed-lock">distributed lock</a> without a <a href="{{BASE}}interview/glossary#fencing">fencing token</a> (a rising number the database checks, so an old lock holder is rejected) or a database constraint; modelling rooms instead of room types; one row per reservation and scanning every row to find overlaps; calling the PSP inside a database transaction; forgetting that a 3-night stay changes 3 rows.</p></div>
+
+        <details class="qa" data-level="3" data-topic="hld" data-company="Microsoft,Walmart">
+          <summary>Two users try to book the last room at the same time. Walk me through exactly what prevents a double booking.</summary>
+          <div class="answer">
+            <p>The booking runs one transaction on the shard that owns the hotel. Inside it, one conditional <code>UPDATE ... SET reserved = reserved + n WHERE ... AND reserved + n &lt;= cap</code> touches every night of the stay. The database's row lock makes the two updates run one after the other. The first changes N rows and commits. The second finds the condition false for the last night, changes fewer than N rows, and rolls back. Behind that, a CHECK or EXCLUDE constraint is the last line of defence.</p>
+            <div class="approach"><h5>How to answer</h5><p>Draw the race first (read 99, read 99, write 100, write 100). Then show the fix as one SQL statement. Mention checking the changed-row count for stays of many nights. Finish with the constraint as a second safety net.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>Why not SELECT FOR UPDATE? (it works, but other bookers wait and nights must be locked in date order to avoid deadlocks)</li><li>What isolation level do you need? (READ COMMITTED is enough, because the check is inside the UPDATE itself)</li><li>How does this change if the inventory is in Redis? (use one atomic Lua script, and still keep the database check)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="3" data-topic="hld" data-company="Walmart,Flipkart">
+          <summary>Optimistic vs pessimistic locking for reservations: which and why?</summary>
+          <div class="answer">
+            <p>Optimistic, by default. Hotel booking is a few per second per chain, so clashes are rare and a retry is cheap. Pessimistic locks keep rows locked while the user or the network is slow. They risk deadlocks when two stays lock overlapping nights in different orders, and they cut throughput (work done per second). Switch to pessimistic only for a very busy row with short transactions (lock nights in date order), or put a queue in front when the rush is extreme.</p>
+            <div class="approach"><h5>How to answer</h5><p>Tie the choice to how often clashes happen, from your estimate. Name how each one fails: storms of retries vs deadlocks and waiting.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>Why version numbers rather than timestamps? (Server clocks drift.)</li><li>What does the user see when the optimistic retry fails? ("Sorry, just booked", with other dates or rooms offered)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="3" data-topic="hld" data-company="Microsoft,Amazon">
+          <summary>How do you hold a room while the user pays, without locking it forever?</summary>
+          <div class="answer">
+            <p>Write a HELD reservation and add to the counters, with <code>hold_expires_at = now() + 10 min</code>. Lazy expiry has two halves: availability queries treat expired holds as free, and the next booking transaction for those nights flips them to EXPIRED and lowers the counters itself. A sweeper job only cleans up the rest. Payment success moves the status from HELD to CONFIRMED with a conditional update, so a late success on an expired hold fails and starts a refund. Extend the hold when payment starts, to make that rare.</p>
+            <div class="approach"><h5>How to answer</h5><p>Draw the state machine. Stress that correctness does not depend on when the sweeper runs.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>Redis TTL lock vs a SQL row: which do you trust? (the SQL row; Redis can lose a key on failover)</li><li>How long should the hold be? (A business choice, usually 10-15 minutes.)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="4" data-topic="hld" data-company="Amazon,Walmart">
+          <summary>The client timed out after clicking Pay and retried. How do you guarantee one charge and one booking?</summary>
+          <div class="answer">
+            <p>The app sends the same idempotency key (the reservation ID) on the retry. The server stores the key with a lease and the final response. If the first try finished, it returns the stored response. If it is still running, it returns <code>409</code> ("conflict: still processing") until the lease ends. The PSP call also passes the key, so the PSP removes repeats too. Idempotency data is read from the primary, as Airbnb's Orpheus does, because replica lag could hide the first success.</p>
+            <div class="approach"><h5>How to answer</h5><p>Exactly-once = <a href="{{BASE}}interview/glossary#at-least-once">at-least-once</a> (keep retrying until it works) + at-most-once (idempotency stops repeats). Then give the before-RPC / RPC / after-RPC split.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>How long do you keep idempotency keys? (longer than any retry window, for example 24 hours to a few days)</li><li>What if the same key arrives with a different body? (reject it: the key is being misused)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="4" data-topic="hld" data-company="Microsoft">
+          <summary>Design flight booking instead. What changes?</summary>
+          <div class="answer">
+            <p>The unit of inventory becomes a seat class or fare bucket (a price band) per flight <strong>leg</strong> (one take-off to one landing), not a room type per night. A trip with several legs must hold them all together. Often they are on different airline systems, reached through a <strong>GDS</strong> (global distribution system, the big shared booking networks like Amadeus or Sabre). So you hold each leg, then confirm all or release all: a saga with undo steps. Seat maps add a lock per seat. Prices change quickly and come from outside systems, so the cache TTL and "price changed" screens matter more.</p>
+            <div class="approach"><h5>How to answer</h5><p>Map the ideas one to one (night -&gt; leg, room type -&gt; fare class), then point out the new problem: keeping several outside systems in step.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>Saga vs 2PC across airlines? (saga: airlines will not join our 2PC, and 2PC blocks when one side is down)</li><li>How do you show a price that is kept at checkout? (lock the quote for a few minutes with its own TTL)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="4" data-topic="hld" data-company="Flipkart,Walmart">
+          <summary>How does search show availability for 3 nights across 50,000 listings fast?</summary>
+          <div class="answer">
+            <p>Keep rough availability in the search index: a bitmap of free nights per listing, or a "lowest free count per room type" for each date. The query keeps listings where every bit in [checkin, checkout) is set, together with location and price filters. CDC from the inventory database updates it within seconds. The detail page checks the cache again, and the booking transaction has the final word.</p>
+            <div class="approach"><h5>How to answer</h5><p>Separate the AP read path from the CP write path. Say how far behind the index can be, and what the user sees when it is.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>How do you avoid dual writes to the database and the index? (Outbox / CDC.)</li><li>Which geo index? (see <a href="{{BASE}}hld/d33">proximity search</a>: a <a href="{{BASE}}interview/glossary#geohash">geohash</a> or quadtree)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="4" data-topic="hld" data-company="Amazon,Flipkart">
+          <summary>Should reservation and inventory be separate microservices?</summary>
+          <div class="answer">
+            <p>Usually no. Booking must change inventory and create the reservation together. In one service with one database, that is one local ACID transaction. Splitting them needs a saga: reserve inventory, create the reservation, and undo on failure. The system is then briefly inconsistent and has more ways to fail. ByteByteGo's design keeps them together on purpose. Split only when separate teams or very different scaling needs justify the cost.</p>
+            <div class="approach"><h5>How to answer</h5><p>Show you know the textbook rule "each service owns its own database", and when to break it. Being practical scores well.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>Why not 2PC? (It blocks, and is slow when one side fails.)</li><li>Where does payment sit then? (its own service, linked by the reservation ID as the idempotency key)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="4" data-topic="hld" data-company="Walmart,Amazon">
+          <summary>Can you use a Redis distributed lock per room and skip the database checks?</summary>
+          <div class="answer">
+            <p>Not safely. A Redis lock with a TTL can expire while the holder is paused (for example a <a href="{{BASE}}interview/glossary#gc-pause">GC pause</a>, when the program stops to clean memory, or a slow network). Then two writers both think they own it. A failover can also lose the key. Martin Kleppmann's point: you need a fencing token that the storage checks, and at that point the database rule is doing the real work. Use Redis as a fast first filter for hot items, and keep the conditional update or constraint in SQL.</p>
+            <div class="approach"><h5>How to answer</h5><p>Say "a lock makes it faster; a constraint makes it correct". Mention fencing tokens.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>What is Redlock and why is it argued about? (a lock taken on most of several Redis servers; Kleppmann showed pauses and clock jumps still break it)</li><li>How do you lock several nights in Redis at once? (one Lua script, a small program Redis runs as one step, with all keys in one slot)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="5" data-topic="hld" data-company="Microsoft,Flipkart">
+          <summary>Scale to an OTA with 1,000x the traffic and supplier-owned inventory. What breaks first?</summary>
+          <div class="answer">
+            <p>Read traffic and supplier quotas break first, not our database. Suppliers limit price and availability calls, so we cache answers per itinerary with a TTL, and fetch ahead the itineraries most likely to be booked, as Agoda's PriceAggregator does. Our own inventory database shards by hotel_id: 30,000 QPS / 16 shards = about 1,875 QPS each. Bookings with outside suppliers become two steps, "hold at the supplier, then confirm", with timeouts and reconciliation.</p>
+            <div class="approach"><h5>How to answer</h5><p>Find the real bottleneck from the numbers. Owning the rooms vs reselling them changes everything.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>The supplier confirms after our hold expired: what now? (try to take the room again; if not, cancel at the supplier and refund)</li><li>How do you notice cached prices drifting? (compare a sample of cached prices with live ones and track the gap)</li></ul></div>
+          </div>
+        </details>
+
+        <details class="qa" data-level="5" data-topic="hld" data-company="Amazon,Microsoft">
+          <summary>A host blocks dates on another site at the same time a guest books on ours. How do you handle double booking across platforms?</summary>
+          <div class="answer">
+            <p>You cannot have a transaction across companies. Calendars sync by pull (iCal) or push (channel-manager APIs), so a gap always exists. Shrink it with push webhooks and frequent pulls. Detect clashes on each sync. Then resolve them by policy: the earliest confirmed booking wins, the other is cancelled with compensation, and the host gets a penalty or warning. This is an eventual-consistency problem solved by business rules.</p>
+            <div class="approach"><h5>How to answer</h5><p>Admit the CAP limit, then show detect + compensate. Interviewers want to see you know when not to over-build.</p></div>
+            <div class="followups"><h5>Likely follow-ups</h5><ul><li>How often would you fetch outside calendars? (every few minutes for active listings, less for quiet ones)</li><li>What would you alert on? (number of clashes found per day, and sync delay)</li></ul></div>
+          </div>
+        </details>
+
+        <div class="scenario">
+          <h4>Scenario: New Year's Eve, one boutique hotel goes viral</h4>
+          <div class="situation"><p>A celebrity posts about a 20-room hotel. 50,000 people open it in 5 minutes and 5,000 click Reserve in the first minute. The inventory shard's CPU hits 100%, and other hotels on that shard slow down.</p></div>
+          <div class="bad"><p>Weak answer: "Add more database replicas." Replicas do not take writes, and the problem is a fight over 20 rows, not read capacity.</p></div>
+          <div class="good"><p>Strong answer: (1) serve the detail page from cache and rate-limit Reserve per user; (2) put a waiting room or queue in front of this hotel's booking path, so only a few booking transactions per second reach the shard; (3) fail fast when Redis says 0 left, while the database still decides; (4) move the hot hotel to its own shard if this keeps happening; (5) watch lock wait time and rollback rate.</p></div>
+          <div class="followups"><h5>Likely follow-ups</h5><ul><li>How do you keep the waiting room fair? (first come, first served by arrival time, or a random draw at opening)</li><li>Would pessimistic locking help here? (no: it only turns failures into waiting; the queue limits the crowd)</li></ul></div>
+        </div>
+
+        <div class="scenario">
+          <h4>Scenario: guests report "charged but no booking"</h4>
+          <div class="situation"><p>Support sees 40 tickets a day: the card was charged, but the reservation shows EXPIRED.</p></div>
+          <div class="bad"><p>Weak answer: "Make the hold longer." That hides the symptom and blocks rooms.</p></div>
+          <div class="good"><p>Strong answer: the PSP webhook arrives after the hold ends, so the conditional confirm fails. Fixes: extend the hold when payment starts; when confirm fails, try to take the room again, and refund automatically if that is not possible; run a daily reconciliation job that matches PSP charges to reservations; and alert on webhook delay.</p></div>
+          <div class="followups"><h5>Likely follow-ups</h5><ul><li>Where does reconciliation get its data? (the PSP's list of charges and our reservation table)</li><li>How do you make the refund idempotent? (use the reservation ID as the refund's idempotency key)</li></ul></div>
+        </div>
+      

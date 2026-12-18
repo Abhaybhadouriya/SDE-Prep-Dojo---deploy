@@ -1,0 +1,1567 @@
+<h3>The full program and the demo run</h3>
+  <p>The Java version is the nine-file project above. The Go and C++ versions keep the same parts as sections of one file.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<p>Run: <code>javac -d out $(find src -name "*.java") &amp;&amp; java -cp out bugbounty.Main</code></p>
+<p><b>model/BugReport.java</b></p>
+<pre><code class="language-java">package bugbounty.model;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+/** Entity: data plus the invariants it can check by itself. No printing, no lookups. */
+public final class BugReport {
+    public enum Severity { LOW, MEDIUM, HIGH, CRITICAL }
+
+    private final String id;
+    private final String reporterEmail;
+    private final Instant createdAt;
+    private String title;
+    private String description;
+    private Severity severity;
+    private volatile BugStatus status = BugStatus.OPEN;   // volatile: list views read it without the lock
+    private long bountyAmount;
+    private volatile String assignedUserId;
+    private Instant closedAt;
+    private boolean deleted;                               // set under the report lock by delete()
+    private final List&lt;String&gt; comments = new ArrayList&lt;&gt;();
+    private final List&lt;String&gt; history = new ArrayList&lt;&gt;();
+
+    public BugReport(String id, String title, String description, Severity severity, String reporterEmail, Instant now) {
+        this.id = id; this.title = title; this.description = description;
+        this.severity = severity; this.reporterEmail = reporterEmail; this.createdAt = now;
+        history.add(now + " OPEN");
+    }
+
+    /** Returns false instead of throwing so the service decides the error type. */
+    public boolean canMoveTo(BugStatus next) { return status.next().contains(next); }
+
+    public void moveTo(BugStatus next, Instant now) {
+        status = next;
+        history.add(now + " " + next);
+        if (next.isDone()) closedAt = now;
+    }
+
+    public void edit(String newTitle, String newDescription, Severity newSeverity) {
+        if (newTitle != null) title = newTitle;
+        if (newDescription != null) description = newDescription;
+        if (newSeverity != null) severity = newSeverity;
+    }
+
+    public void assignTo(String userId) { assignedUserId = userId; }
+    public void addComment(String text) { comments.add(text); }
+    public void setBountyAmount(long amount) { bountyAmount = amount; }
+    public void markDeleted() { deleted = true; }
+    public boolean isDeleted() { return deleted; }
+
+    public String getId() { return id; }
+    public String getTitle() { return title; }
+    public String getDescription() { return description; }
+    public Severity getSeverity() { return severity; }
+    public BugStatus getStatus() { return status; }
+    public long getBountyAmount() { return bountyAmount; }
+    public String getAssignedUserId() { return assignedUserId; }
+    public String getReporterEmail() { return reporterEmail; }
+    public Instant getCreatedAt() { return createdAt; }
+    public Instant getClosedAt() { return closedAt; }
+    // copies taken under the same per-report lock the service uses for writes
+    public synchronized List&lt;String&gt; getComments() { return List.copyOf(comments); }
+    public synchronized List&lt;String&gt; getHistory() { return List.copyOf(history); }
+
+    @Override public String toString() {
+        return id + " [" + status + ", " + severity + ", assignee=" + assignedUserId + ", bounty=" + bountyAmount + "] " + title;
+    }
+}</code></pre>
+<p><b>model/User.java</b></p>
+<pre><code class="language-java">package bugbounty.model;
+
+public final class User {
+    public enum Role { ADMIN, AGENT }
+
+    private final String id;
+    private final String name;
+    private final String email;
+    private final Role role;
+
+    public User(String id, String name, String email, Role role) {
+        this.id = id; this.name = name; this.email = email; this.role = role;
+    }
+
+    public String getId() { return id; }
+    public String getName() { return name; }
+    public String getEmail() { return email; }
+    public Role getRole() { return role; }
+    public boolean isAdmin() { return role == Role.ADMIN; }
+}</code></pre>
+<p><b>exception/BugBountyException.java</b></p>
+<pre><code class="language-java">package bugbounty.exception;
+
+/** One base type so the driver can catch everything the domain throws; subtypes say why. */
+public class BugBountyException extends RuntimeException {
+    public BugBountyException(String message) { super(message); }
+
+    public static class NotFound extends BugBountyException {
+        public NotFound(String what, String id) { super(what + " not found: " + id); }
+    }
+
+    public static class Forbidden extends BugBountyException {
+        public Forbidden(String message) { super("forbidden: " + message); }
+    }
+
+    public static class InvalidTransition extends BugBountyException {
+        public InvalidTransition(String id, Object from, Object to) { super(id + ": cannot move " + from + " -&gt; " + to); }
+    }
+
+    public static class NotLoggedIn extends BugBountyException {
+        public NotLoggedIn() { super("no user logged in"); }
+    }
+}</code></pre>
+<p><b>repository/Repositories.java</b></p>
+<pre><code class="language-java">package bugbounty.repository;
+
+import bugbounty.model.BugReport;
+import bugbounty.model.User;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
+
+/** Storage is behind interfaces so "what if we add MySQL?" = one new class, no service edits. */
+public final class Repositories {
+    private Repositories() {}
+
+    public interface UserRepository {
+        void save(User u);
+        Optional&lt;User&gt; findById(String id);
+    }
+
+    public interface BugReportRepository {
+        void save(BugReport r);
+        Optional&lt;BugReport&gt; findById(String id);
+        void delete(String id);
+        List&lt;BugReport&gt; find(Predicate&lt;BugReport&gt; filter);
+    }
+
+    public static final class InMemoryUserRepository implements UserRepository {
+        private final Map&lt;String, User&gt; users = new ConcurrentHashMap&lt;&gt;();
+        public void save(User u) { users.put(u.getId(), u); }
+        public Optional&lt;User&gt; findById(String id) { return Optional.ofNullable(users.get(id)); }
+    }
+
+    public static final class InMemoryBugReportRepository implements BugReportRepository {
+        private final Map&lt;String, BugReport&gt; reports = new ConcurrentHashMap&lt;&gt;();
+        public void save(BugReport r) { reports.put(r.getId(), r); }
+        public Optional&lt;BugReport&gt; findById(String id) { return Optional.ofNullable(reports.get(id)); }
+        public void delete(String id) { reports.remove(id); }
+        public List&lt;BugReport&gt; find(Predicate&lt;BugReport&gt; filter) {
+            List&lt;BugReport&gt; out = new ArrayList&lt;&gt;();
+            for (BugReport r : reports.values()) if (filter.test(r)) out.add(r);
+            out.sort(Comparator.comparingLong(Repositories::seq));   // BUG-2 before BUG-10
+            return out;   // a best-effort snapshot: each report is read without its lock
+        }
+    }
+
+    /** Numeric part of "BUG-12", so ids sort in creation order, not as strings. */
+    static long seq(BugReport r) { return Long.parseLong(r.getId().substring(r.getId().indexOf('-') + 1)); }
+}</code></pre>
+<p><b>service/AuthService.java</b></p>
+<pre><code class="language-java">package bugbounty.service;
+
+import bugbounty.exception.BugBountyException;
+import bugbounty.model.User;
+import bugbounty.repository.Repositories.UserRepository;
+
+/** Login/logout kept apart from bug logic (SRP). One session at a time: enough for a demo. */
+public final class AuthService {
+    private final UserRepository users;
+    private volatile User current;
+
+    public AuthService(UserRepository users) { this.users = users; }
+
+    public void login(String userId) {
+        current = users.findById(userId).orElseThrow(() -&gt; new BugBountyException.NotFound("user", userId));
+    }
+
+    public void logout() { current = null; }
+
+    public User requireUser() {
+        User u = current;
+        if (u == null) throw new BugBountyException.NotLoggedIn();
+        return u;
+    }
+}</code></pre>
+<p><b>service/BugReportService.java</b></p>
+<pre><code class="language-java">package bugbounty.service;
+
+import bugbounty.exception.BugBountyException;
+import bugbounty.model.BugReport;
+import bugbounty.model.BugReport.Severity;
+import bugbounty.model.BugStatus;
+import bugbounty.model.User;
+import bugbounty.repository.Repositories.BugReportRepository;
+import bugbounty.repository.Repositories.UserRepository;
+import bugbounty.service.Policies.BountyPolicy;
+import bugbounty.service.Policies.Notifier;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
+
+/** All use cases. Validates, checks permission, locks the one report it touches, then mutates. */
+public final class BugReportService {
+    private final BugReportRepository reports;
+    private final UserRepository users;
+    private final AuthService auth;
+    private final BountyPolicy bounty;
+    private final Notifier notifier;
+    private final Clock clock;
+    private final AtomicLong ids = new AtomicLong();
+
+    public BugReportService(BugReportRepository reports, UserRepository users, AuthService auth,
+                            BountyPolicy bounty, Notifier notifier, Clock clock) {
+        this.reports = reports; this.users = users; this.auth = auth;
+        this.bounty = bounty; this.notifier = notifier; this.clock = clock;
+    }
+
+    public String report(String title, String description, Severity severity, String reporterEmail) {
+        auth.requireUser();
+        if (title == null || title.isBlank()) throw new BugBountyException("title is required");
+        if (reporterEmail == null || !reporterEmail.contains("@")) throw new BugBountyException("bad reporter email: " + reporterEmail);
+        String id = "BUG-" + ids.incrementAndGet();
+        BugReport r = new BugReport(id, title, description, severity, reporterEmail, now());
+        r.setBountyAmount(bounty.amountFor(r));
+        reports.save(r);
+        return id;
+    }
+
+    public void assign(String bugId, String userId) {
+        auth.requireUser();
+        users.findById(userId).orElseThrow(() -&gt; new BugBountyException.NotFound("user", userId));
+        BugReport r = get(bugId);
+        synchronized (r) { live(r); r.assignTo(userId); }
+    }
+
+    /** Only the assignee may change status, and only along an allowed edge. */
+    public void changeStatus(String bugId, BugStatus next) {
+        User me = auth.requireUser();
+        BugReport r = get(bugId);
+        synchronized (r) {                                   // per-report lock: two agents cannot race one report
+            live(r);                                         // looked up before the lock: a delete may have won
+            if (!me.getId().equals(r.getAssignedUserId()))
+                throw new BugBountyException.Forbidden(me.getId() + " is not the assignee of " + bugId);
+            if (!r.canMoveTo(next)) throw new BugBountyException.InvalidTransition(bugId, r.getStatus(), next);
+            r.moveTo(next, now());
+        }
+        if (next == BugStatus.ACKNOWLEDGED || next == BugStatus.REJECTED || next == BugStatus.BOUNTY_PAID)
+            notifier.notify(r.getReporterEmail(), bugId + " is now " + next);
+    }
+
+    public void edit(String bugId, String title, String description, Severity severity) {
+        auth.requireUser();
+        BugReport r = get(bugId);
+        synchronized (r) {
+            live(r);
+            r.edit(title, description, severity);
+            if (severity != null &amp;&amp; r.getStatus().isPriceable())
+                r.setBountyAmount(bounty.amountFor(r));     // re-price until paid, closed or rejected
+        }
+    }
+
+    public void comment(String bugId, String text) {
+        User me = auth.requireUser();
+        BugReport r = get(bugId);
+        synchronized (r) { live(r); r.addComment(me.getName() + ": " + text); }
+    }
+
+    public void delete(String bugId) {
+        User me = auth.requireUser();
+        if (!me.isAdmin()) throw new BugBountyException.Forbidden(me.getId() + " is not an admin");
+        BugReport r = get(bugId);
+        synchronized (r) {                                  // same per-report lock as the mutators
+            live(r);
+            r.markDeleted();                                // a mutator that fetched r before us now refuses
+            reports.delete(bugId);
+        }
+    }
+
+    public List&lt;BugReport&gt; all() { auth.requireUser(); return reports.find(r -&gt; true); }
+
+    public List&lt;BugReport&gt; mine(Boolean done) {
+        String me = auth.requireUser().getId();
+        return reports.find(r -&gt; me.equals(r.getAssignedUserId())
+                &amp;&amp; (done == null || r.getStatus().isDone() == done));
+    }
+
+    public BugReport get(String bugId) {
+        return reports.findById(bugId).orElseThrow(() -&gt; new BugBountyException.NotFound("bug report", bugId));
+    }
+
+    /** Call with r's lock held. The lookup happened before the lock, so re-check: like a use-after-free guard. */
+    private static void live(BugReport r) {
+        if (r.isDeleted()) throw new BugBountyException.NotFound("bug report", r.getId());
+    }
+
+    private Instant now() { return clock.instant(); }
+}</code></pre>
+<p><b>service/Policies.java</b></p>
+<pre><code class="language-java">package bugbounty.service;
+
+import bugbounty.model.BugReport;
+import bugbounty.model.BugReport.Severity;
+
+import java.util.EnumMap;
+import java.util.Map;
+
+/** Change points as small interfaces (Strategy / Observer). Each has one default implementation. */
+public final class Policies {
+    private Policies() {}
+
+    /** "Reward based on criticality and impact" - the formula WILL change, so isolate it. */
+    public interface BountyPolicy { long amountFor(BugReport r); }
+
+    public static final class SeverityTable implements BountyPolicy {
+        private final Map&lt;Severity, Long&gt; table = new EnumMap&lt;&gt;(Severity.class);
+        public SeverityTable() {
+            table.put(Severity.LOW, 1_000L); table.put(Severity.MEDIUM, 5_000L);
+            table.put(Severity.HIGH, 20_000L); table.put(Severity.CRITICAL, 100_000L);
+        }
+        public long amountFor(BugReport r) { return table.get(r.getSeverity()); }
+    }
+
+    /** Bonus "send communication to the reporter": print now, email later, no service edits. */
+    public interface Notifier { void notify(String toEmail, String message); }
+
+    public static final class ConsoleNotifier implements Notifier {
+        public void notify(String toEmail, String message) { System.out.println("  [mail to " + toEmail + "] " + message); }
+    }
+}</code></pre>
+<p><b>Main.java</b> (the driver; <code>BugStatus.java</code> is shown above)</p>
+<pre><code class="language-java">package bugbounty;
+
+import bugbounty.exception.BugBountyException;
+import bugbounty.model.BugReport;
+import bugbounty.model.BugReport.Severity;
+import bugbounty.model.BugStatus;
+import bugbounty.model.User;
+import bugbounty.repository.Repositories;
+import bugbounty.service.AuthService;
+import bugbounty.service.BugReportService;
+import bugbounty.service.Policies;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/** Driver: wires the objects (composition root) and demos every P0 flow plus the edge cases. */
+public final class Main {
+    public static void main(String[] args) throws Exception {
+        Repositories.InMemoryUserRepository users = new Repositories.InMemoryUserRepository();
+        users.save(new User("user1", "Asha", "asha@corp.test", User.Role.ADMIN));
+        users.save(new User("user2", "Ravi", "ravi@corp.test", User.Role.AGENT));
+        AuthService auth = new AuthService(users);
+        Clock clock = new StepClock(Instant.parse("2026-11-24T10:00:00Z"));   // fake clock: +1 minute per reading
+        BugReportService svc = new BugReportService(new Repositories.InMemoryBugReportRepository(), users, auth,
+                new Policies.SeverityTable(), new Policies.ConsoleNotifier(), clock);
+
+        step("1. login user1, report two bugs, assign");
+        auth.login("user1");
+        String b1 = svc.report("Coupon applied twice", "Race in checkout", Severity.HIGH, "finder@mail.test");
+        String b2 = svc.report("Typo on About page", "", Severity.LOW, "kid@mail.test");
+        svc.assign(b1, "user2");
+        svc.assign(b2, "user1");
+        svc.all().forEach(r -&gt; System.out.println("  " + r));
+
+        step("2. edge cases fail gracefully");
+        attempt("empty title", () -&gt; svc.report("", "x", Severity.LOW, "a@b.test"));
+        attempt("assign to unknown user", () -&gt; svc.assign(b1, "ghost"));
+        attempt("non-assignee moves b1", () -&gt; svc.changeStatus(b1, BugStatus.REPORT_REVIEW));
+        attempt("illegal edge OPEN -&gt; BOUNTY_PAID", () -&gt; svc.changeStatus(b2, BugStatus.BOUNTY_PAID));
+
+        step("3. user2 walks b1 through the life cycle");
+        auth.logout();
+        System.out.println("  user1 logged out");
+        attempt("list while logged out", () -&gt; svc.all());
+        auth.login("user2");
+        System.out.println("  user2 logged in");
+        svc.changeStatus(b1, BugStatus.REPORT_REVIEW);
+        svc.changeStatus(b1, BugStatus.ACKNOWLEDGED);
+        svc.edit(b1, null, null, Severity.CRITICAL);                         // re-priced
+        svc.comment(b1, "Repro on Android 14");
+        svc.changeStatus(b1, BugStatus.BOUNTY_REVIEW);
+        svc.changeStatus(b1, BugStatus.BOUNTY_PAID);
+        svc.changeStatus(b1, BugStatus.CLOSED);
+        System.out.println("  " + svc.get(b1));
+        System.out.println("  history " + svc.get(b1).getHistory());
+        System.out.println("  comments " + svc.get(b1).getComments());
+        System.out.println("  mine done=" + svc.mine(true).size() + " open=" + svc.mine(false).size());
+        attempt("agent deletes b2", () -&gt; svc.delete(b2));
+
+        step("4. concurrency: 8 threads race to move b2 OPEN -&gt; REPORT_REVIEW");
+        auth.login("user1");
+        AtomicInteger ok = new AtomicInteger(), refused = new AtomicInteger();
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        CountDownLatch go = new CountDownLatch(1);
+        for (int i = 0; i &lt; 8; i++) pool.submit(() -&gt; {
+            try { go.await(); svc.changeStatus(b2, BugStatus.REPORT_REVIEW); ok.incrementAndGet(); }
+            catch (BugBountyException e) { refused.incrementAndGet(); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        });
+        go.countDown();
+        pool.shutdown();
+        pool.awaitTermination(5, TimeUnit.SECONDS);
+        System.out.println("  succeeded=" + ok.get() + " refused=" + refused.get() + " final=" + svc.get(b2).getStatus());
+
+        step("5. admin deletes b2");
+        svc.delete(b2);
+        System.out.println("  deleted " + b2);
+        attempt("get after delete", () -&gt; svc.get(b2));
+        System.out.println("  remaining " + svc.all().size());
+    }
+
+    private static void step(String s) { System.out.println(s); }
+
+    /** Runs a step that SHOULD be refused and labels it, so the demo output does not read like a failure. */
+    private static void attempt(String what, Runnable r) {
+        try { r.run(); System.out.println("  " + what + " (expected refusal): UNEXPECTED SUCCESS"); }
+        catch (BugBountyException e) { System.out.println("  " + what + " (expected refusal): " + e.getMessage()); }
+    }
+
+    /** Test clock that moves one minute forward on every reading, so history timestamps show the real order. */
+    private static final class StepClock extends Clock {
+        private Instant t;
+        StepClock(Instant start) { t = start; }
+        @Override public synchronized Instant instant() { Instant now = t; t = t.plusSeconds(60); return now; }
+        @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+        @Override public Clock withZone(ZoneId zone) { return this; }
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<p>Run: <code>go run .</code> (folder with <code>main.go</code> and a <code>go.mod</code>)</p>
+<pre><code class="language-go">// Mock 2 (Flipkart-style machine coding): an in-memory bug bounty tool, in one Go file.
+// The Java version splits the same parts into packages: model, exception, repository, service.
+// Run: go run .
+package main
+
+import (
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// ---------- model ----------
+
+// BugStatus: the bonus rule "status may only move along these edges" lives here, in ONE table.
+type BugStatus int
+
+const (
+	Open BugStatus = iota
+	ReportReview
+	Rejected
+	Acknowledged
+	BountyReview
+	BountyPaid
+	Closed
+)
+
+var statusNames = []string{"OPEN", "REPORT_REVIEW", "REJECTED", "ACKNOWLEDGED", "BOUNTY_REVIEW", "BOUNTY_PAID", "CLOSED"}
+
+func (s BugStatus) String() string { return statusNames[s] }
+
+func (s BugStatus) Next() []BugStatus {
+	switch s {
+	case Open:
+		return []BugStatus{ReportReview}
+	case ReportReview:
+		return []BugStatus{Rejected, Acknowledged}
+	case Rejected:
+		return []BugStatus{Closed}
+	case Acknowledged:
+		return []BugStatus{BountyReview}
+	case BountyReview:
+		return []BugStatus{BountyPaid}
+	case BountyPaid:
+		return []BugStatus{Closed}
+	default:
+		return nil
+	}
+}
+
+func (s BugStatus) IsDone() bool { return s == Closed }
+
+// IsPriceable: may the bounty still change? Listed by name, so a new status is priceable by default.
+func (s BugStatus) IsPriceable() bool { return s != BountyPaid &amp;&amp; s != Closed &amp;&amp; s != Rejected }
+
+type Severity int
+
+const (
+	Low Severity = iota
+	Medium
+	High
+	Critical
+)
+
+var severityNames = []string{"LOW", "MEDIUM", "HIGH", "CRITICAL"}
+
+func (s Severity) String() string { return severityNames[s] }
+
+type User struct {
+	ID, Name, Email string
+	Admin           bool
+}
+
+// BugReport is the entity. mu is the per-report lock: the service holds it while it changes the report.
+type BugReport struct {
+	mu            sync.Mutex
+	id            string
+	reporterEmail string
+	title         string
+	description   string
+	severity      Severity
+	status        BugStatus
+	bounty        int64
+	assignee      string
+	deleted       bool
+	comments      []string
+	history       []string
+}
+
+// canMoveTo: call with r.mu held.
+func (r *BugReport) canMoveTo(next BugStatus) bool {
+	for _, s := range r.status.Next() {
+		if s == next {
+			return true
+		}
+	}
+	return false
+}
+
+// view reads the fields a list or a print needs, under the report's lock.
+func (r *BugReport) view() (BugStatus, string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.status, r.assignee
+}
+
+func (r *BugReport) String() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return fmt.Sprintf("%s [%v, %v, assignee=%s, bounty=%d] %s", r.id, r.status, r.severity, r.assignee, r.bounty, r.title)
+}
+
+func (r *BugReport) History() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.history...)
+}
+
+func (r *BugReport) Comments() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.comments...)
+}
+
+// ---------- errors (Go has no exceptions: functions return an error value) ----------
+
+type BugError struct{ msg string }
+
+func (e *BugError) Error() string { return e.msg }
+
+func errNotFound(what, id string) error { return &amp;BugError{what + " not found: " + id} }
+func errForbidden(msg string) error     { return &amp;BugError{"forbidden: " + msg} }
+func errInvalidTransition(id string, from, to BugStatus) error {
+	return &amp;BugError{fmt.Sprintf("%s: cannot move %v -&gt; %v", id, from, to)}
+}
+
+var errNotLoggedIn = &amp;BugError{"no user logged in"}
+
+// ---------- repository ----------
+
+type UserRepository interface {
+	Save(u *User)
+	FindByID(id string) (*User, bool)
+}
+
+type BugReportRepository interface {
+	Save(r *BugReport)
+	FindByID(id string) (*BugReport, bool)
+	Delete(id string)
+	Find(filter func(*BugReport) bool) []*BugReport
+}
+
+type InMemoryUserRepository struct {
+	mu    sync.Mutex
+	users map[string]*User
+}
+
+func (m *InMemoryUserRepository) Save(u *User) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.users[u.ID] = u
+}
+
+func (m *InMemoryUserRepository) FindByID(id string) (*User, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[id]
+	return u, ok
+}
+
+type InMemoryBugReportRepository struct {
+	mu      sync.Mutex // guards the map only (Go maps are not safe for parallel use)
+	reports map[string]*BugReport
+}
+
+func (m *InMemoryBugReportRepository) Save(r *BugReport) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.reports[r.id] = r
+}
+
+func (m *InMemoryBugReportRepository) FindByID(id string) (*BugReport, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.reports[id]
+	return r, ok
+}
+
+func (m *InMemoryBugReportRepository) Delete(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.reports, id)
+}
+
+func (m *InMemoryBugReportRepository) Find(filter func(*BugReport) bool) []*BugReport {
+	m.mu.Lock()
+	all := make([]*BugReport, 0, len(m.reports))
+	for _, r := range m.reports {
+		all = append(all, r)
+	}
+	m.mu.Unlock()
+	var out []*BugReport
+	for _, r := range all {
+		if filter(r) {
+			out = append(out, r)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return seq(out[i].id) &lt; seq(out[j].id) }) // BUG-2 before BUG-10
+	return out
+}
+
+// seq is the number in "BUG-12", so ids sort in creation order, not as text.
+func seq(id string) int {
+	n, _ := strconv.Atoi(id[strings.Index(id, "-")+1:])
+	return n
+}
+
+// ---------- policies (change points) ----------
+
+// BountyPolicy: "reward based on criticality" - the formula WILL change, so it sits behind an interface.
+type BountyPolicy interface{ AmountFor(s Severity) int64 }
+
+type SeverityTable struct{}
+
+func (SeverityTable) AmountFor(s Severity) int64 {
+	return map[Severity]int64{Low: 1000, Medium: 5000, High: 20000, Critical: 100000}[s]
+}
+
+// Notifier: "send communication to the reporter" - print now, email later.
+type Notifier interface{ Notify(toEmail, message string) }
+
+type ConsoleNotifier struct{}
+
+func (ConsoleNotifier) Notify(to, msg string) { fmt.Println("  [mail to " + to + "] " + msg) }
+
+type Clock interface{ Now() time.Time }
+
+// ---------- services ----------
+
+// AuthService: login and logout, kept apart from bug logic. One session at a time: enough for a demo.
+type AuthService struct {
+	mu      sync.Mutex
+	users   UserRepository
+	current *User
+}
+
+func (a *AuthService) Login(id string) error {
+	u, ok := a.users.FindByID(id)
+	if !ok {
+		return errNotFound("user", id)
+	}
+	a.mu.Lock()
+	a.current = u
+	a.mu.Unlock()
+	return nil
+}
+
+func (a *AuthService) Logout() {
+	a.mu.Lock()
+	a.current = nil
+	a.mu.Unlock()
+}
+
+func (a *AuthService) RequireUser() (*User, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.current == nil {
+		return nil, errNotLoggedIn
+	}
+	return a.current, nil
+}
+
+// BugReportService holds every use case: validate, check permission, lock the one report, change it.
+type BugReportService struct {
+	reports  BugReportRepository
+	users    UserRepository
+	auth     *AuthService
+	bounty   BountyPolicy
+	notifier Notifier
+	clock    Clock
+	ids      atomic.Int64
+}
+
+func (s *BugReportService) Report(title, description string, sev Severity, reporterEmail string) (string, error) {
+	if _, err := s.auth.RequireUser(); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(title) == "" {
+		return "", &amp;BugError{"title is required"}
+	}
+	if !strings.Contains(reporterEmail, "@") {
+		return "", &amp;BugError{"bad reporter email: " + reporterEmail}
+	}
+	id := fmt.Sprintf("BUG-%d", s.ids.Add(1))
+	now := s.clock.Now()
+	r := &amp;BugReport{id: id, title: title, description: description, severity: sev, reporterEmail: reporterEmail,
+		status: Open, bounty: s.bounty.AmountFor(sev), history: []string{stamp(now) + " OPEN"}}
+	s.reports.Save(r)
+	return id, nil
+}
+
+func (s *BugReportService) Assign(bugID, userID string) error {
+	if _, err := s.auth.RequireUser(); err != nil {
+		return err
+	}
+	if _, ok := s.users.FindByID(userID); !ok {
+		return errNotFound("user", userID)
+	}
+	r, err := s.Get(bugID)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := live(r); err != nil {
+		return err
+	}
+	r.assignee = userID
+	return nil
+}
+
+// ChangeStatus: only the assignee may change status, and only along an allowed edge.
+func (s *BugReportService) ChangeStatus(bugID string, next BugStatus) error {
+	me, err := s.auth.RequireUser()
+	if err != nil {
+		return err
+	}
+	r, err := s.Get(bugID)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()                     // per-report lock: two agents cannot race on one report
+	if err := live(r); err != nil { // looked up before the lock: a delete may have won
+		r.mu.Unlock()
+		return err
+	}
+	if me.ID != r.assignee {
+		r.mu.Unlock()
+		return errForbidden(me.ID + " is not the assignee of " + bugID)
+	}
+	if !r.canMoveTo(next) {
+		from := r.status
+		r.mu.Unlock()
+		return errInvalidTransition(bugID, from, next)
+	}
+	r.status = next
+	r.history = append(r.history, stamp(s.clock.Now())+" "+next.String())
+	email := r.reporterEmail
+	r.mu.Unlock()
+	if next == Acknowledged || next == Rejected || next == BountyPaid {
+		s.notifier.Notify(email, bugID+" is now "+next.String())
+	}
+	return nil
+}
+
+func (s *BugReportService) Edit(bugID, title, description string, sev *Severity) error {
+	if _, err := s.auth.RequireUser(); err != nil {
+		return err
+	}
+	r, err := s.Get(bugID)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := live(r); err != nil {
+		return err
+	}
+	if title != "" { // "" = keep the old value
+		r.title = title
+	}
+	if description != "" {
+		r.description = description
+	}
+	if sev != nil {
+		r.severity = *sev
+		if r.status.IsPriceable() {
+			r.bounty = s.bounty.AmountFor(*sev) // re-price until paid, closed or rejected
+		}
+	}
+	return nil
+}
+
+func (s *BugReportService) Comment(bugID, text string) error {
+	me, err := s.auth.RequireUser()
+	if err != nil {
+		return err
+	}
+	r, err := s.Get(bugID)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := live(r); err != nil {
+		return err
+	}
+	r.comments = append(r.comments, me.Name+": "+text)
+	return nil
+}
+
+func (s *BugReportService) Delete(bugID string) error {
+	me, err := s.auth.RequireUser()
+	if err != nil {
+		return err
+	}
+	if !me.Admin {
+		return errForbidden(me.ID + " is not an admin")
+	}
+	r, err := s.Get(bugID) // not found if the id is bad
+	if err != nil {
+		return err
+	}
+	r.mu.Lock() // same per-report lock as the other changes
+	defer r.mu.Unlock()
+	if err := live(r); err != nil {
+		return err
+	}
+	r.deleted = true // a change that fetched r before us now refuses
+	s.reports.Delete(bugID)
+	return nil
+}
+
+func (s *BugReportService) All() ([]*BugReport, error) {
+	if _, err := s.auth.RequireUser(); err != nil {
+		return nil, err
+	}
+	return s.reports.Find(func(*BugReport) bool { return true }), nil
+}
+
+// Mine lists reports assigned to me: done=nil means all of mine.
+func (s *BugReportService) Mine(done *bool) ([]*BugReport, error) {
+	me, err := s.auth.RequireUser()
+	if err != nil {
+		return nil, err
+	}
+	return s.reports.Find(func(r *BugReport) bool {
+		status, assignee := r.view()
+		return assignee == me.ID &amp;&amp; (done == nil || status.IsDone() == *done)
+	}), nil
+}
+
+func (s *BugReportService) Get(bugID string) (*BugReport, error) {
+	r, ok := s.reports.FindByID(bugID)
+	if !ok {
+		return nil, errNotFound("bug report", bugID)
+	}
+	return r, nil
+}
+
+// live: call with r.mu held. The lookup happened before the lock, so check again.
+func live(r *BugReport) error {
+	if r.deleted {
+		return errNotFound("bug report", r.id)
+	}
+	return nil
+}
+
+func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339) }
+
+// ---------- driver ----------
+
+// StepClock is a test clock: it moves one minute forward on every reading.
+type StepClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *StepClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.t
+	c.t = c.t.Add(time.Minute)
+	return now
+}
+
+// attempt runs a step that SHOULD be refused and labels it, so the output does not read like a failure.
+func attempt(what string, f func() error) {
+	if err := f(); err != nil {
+		fmt.Println("  " + what + " (expected refusal): " + err.Error())
+	} else {
+		fmt.Println("  " + what + " (expected refusal): UNEXPECTED SUCCESS")
+	}
+}
+
+// must stops the demo if a step that should work fails.
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func main() {
+	users := &amp;InMemoryUserRepository{users: map[string]*User{}}
+	users.Save(&amp;User{ID: "user1", Name: "Asha", Email: "asha@corp.test", Admin: true})
+	users.Save(&amp;User{ID: "user2", Name: "Ravi", Email: "ravi@corp.test"})
+	auth := &amp;AuthService{users: users}
+	start, _ := time.Parse(time.RFC3339, "2026-11-24T10:00:00Z")
+	svc := &amp;BugReportService{reports: &amp;InMemoryBugReportRepository{reports: map[string]*BugReport{}}, users: users,
+		auth: auth, bounty: SeverityTable{}, notifier: ConsoleNotifier{}, clock: &amp;StepClock{t: start}}
+
+	fmt.Println("1. login user1, report two bugs, assign")
+	must(auth.Login("user1"))
+	b1, err := svc.Report("Coupon applied twice", "Race in checkout", High, "finder@mail.test")
+	must(err)
+	b2, err := svc.Report("Typo on About page", "", Low, "kid@mail.test")
+	must(err)
+	must(svc.Assign(b1, "user2"))
+	must(svc.Assign(b2, "user1"))
+	all, _ := svc.All()
+	for _, r := range all {
+		fmt.Println("  " + r.String())
+	}
+
+	fmt.Println("2. edge cases fail gracefully")
+	attempt("empty title", func() error { _, err := svc.Report("", "x", Low, "a@b.test"); return err })
+	attempt("assign to unknown user", func() error { return svc.Assign(b1, "ghost") })
+	attempt("non-assignee moves b1", func() error { return svc.ChangeStatus(b1, ReportReview) })
+	attempt("illegal edge OPEN -&gt; BOUNTY_PAID", func() error { return svc.ChangeStatus(b2, BountyPaid) })
+
+	fmt.Println("3. user2 walks b1 through the life cycle")
+	auth.Logout()
+	fmt.Println("  user1 logged out")
+	attempt("list while logged out", func() error { _, err := svc.All(); return err })
+	must(auth.Login("user2"))
+	fmt.Println("  user2 logged in")
+	must(svc.ChangeStatus(b1, ReportReview))
+	must(svc.ChangeStatus(b1, Acknowledged))
+	critical := Critical
+	must(svc.Edit(b1, "", "", &amp;critical)) // re-priced
+	must(svc.Comment(b1, "Repro on Android 14"))
+	must(svc.ChangeStatus(b1, BountyReview))
+	must(svc.ChangeStatus(b1, BountyPaid))
+	must(svc.ChangeStatus(b1, Closed))
+	r1, _ := svc.Get(b1)
+	fmt.Println("  " + r1.String())
+	fmt.Println("  history [" + strings.Join(r1.History(), ", ") + "]")
+	fmt.Println("  comments [" + strings.Join(r1.Comments(), ", ") + "]")
+	yes, no := true, false
+	done, _ := svc.Mine(&amp;yes)
+	open, _ := svc.Mine(&amp;no)
+	fmt.Printf("  mine done=%d open=%d\n", len(done), len(open))
+	attempt("agent deletes b2", func() error { return svc.Delete(b2) })
+
+	fmt.Println("4. concurrency: 8 threads race to move b2 OPEN -&gt; REPORT_REVIEW")
+	must(auth.Login("user1"))
+	var ok, refused atomic.Int32
+	gate := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i &lt; 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			&lt;-gate // all 8 wait here, then start together
+			if svc.ChangeStatus(b2, ReportReview) == nil {
+				ok.Add(1)
+			} else {
+				refused.Add(1)
+			}
+		}()
+	}
+	close(gate)
+	wg.Wait()
+	r2, _ := svc.Get(b2)
+	status, _ := r2.view()
+	fmt.Printf("  succeeded=%d refused=%d final=%v\n", ok.Load(), refused.Load(), status)
+
+	fmt.Println("5. admin deletes b2")
+	must(svc.Delete(b2))
+	fmt.Println("  deleted " + b2)
+	attempt("get after delete", func() error { _, err := svc.Get(b2); return err })
+	all, _ = svc.All()
+	fmt.Printf("  remaining %d\n", len(all))
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<p>Run on Linux: <code>g++ -std=c++14 -pthread -DHAVE_STD_MUTEX bug_bounty.cpp -o bb &amp;&amp; ./bb</code>. Without threads (old Windows MinGW), step 4 runs the 8 tries one after another and prints the same counts.</p>
+<pre><code class="language-cpp">// Mock 2 (Flipkart-style machine coding): an in-memory bug bounty tool, in one C++14 file.
+// The Java version splits the same parts into packages: model, exception, repository, service.
+// Windows (MinGW g++ 6.3, no std::thread): g++ -std=c++14 -Wall bug_bounty.cpp -o bb &amp;&amp; ./bb
+// Linux (real locks + the race):           g++ -std=c++14 -Wall -pthread -DHAVE_STD_MUTEX bug_bounty.cpp -o bb &amp;&amp; ./bb
+#include &lt;algorithm&gt;
+#include &lt;atomic&gt;
+#include &lt;cstdio&gt;
+#include &lt;functional&gt;
+#include &lt;iostream&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;mutex&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+#ifdef HAVE_STD_MUTEX
+#include &lt;thread&gt;
+typedef std::mutex Mutex;
+#else
+// MinGW g++ 6.3 has no std::mutex. This do-nothing Mutex has the same lock()/unlock().
+struct Mutex { void lock() {} void unlock() {} };
+#endif
+typedef std::lock_guard&lt;Mutex&gt; Lock;   // locks now, unlocks at the end of the block
+
+// ---------- model ----------
+
+// BugStatus: the bonus rule "status may only move along these edges" lives here, in ONE table.
+enum class BugStatus { OPEN, REPORT_REVIEW, REJECTED, ACKNOWLEDGED, BOUNTY_REVIEW, BOUNTY_PAID, CLOSED };
+
+std::string name(BugStatus s) {
+    static const char* names[] = {"OPEN", "REPORT_REVIEW", "REJECTED", "ACKNOWLEDGED", "BOUNTY_REVIEW", "BOUNTY_PAID", "CLOSED"};
+    return names[static_cast&lt;int&gt;(s)];
+}
+
+std::vector&lt;BugStatus&gt; next(BugStatus s) {
+    switch (s) {
+        case BugStatus::OPEN:          return {BugStatus::REPORT_REVIEW};
+        case BugStatus::REPORT_REVIEW: return {BugStatus::REJECTED, BugStatus::ACKNOWLEDGED};
+        case BugStatus::REJECTED:      return {BugStatus::CLOSED};
+        case BugStatus::ACKNOWLEDGED:  return {BugStatus::BOUNTY_REVIEW};
+        case BugStatus::BOUNTY_REVIEW: return {BugStatus::BOUNTY_PAID};
+        case BugStatus::BOUNTY_PAID:   return {BugStatus::CLOSED};
+        default:                       return {};
+    }
+}
+
+bool isDone(BugStatus s) { return s == BugStatus::CLOSED; }
+
+// May the bounty still change? Listed by name, so a new status is priceable by default.
+bool isPriceable(BugStatus s) {
+    return s != BugStatus::BOUNTY_PAID &amp;&amp; s != BugStatus::CLOSED &amp;&amp; s != BugStatus::REJECTED;
+}
+
+enum class Severity { LOW, MEDIUM, HIGH, CRITICAL };
+
+std::string name(Severity s) {
+    static const char* names[] = {"LOW", "MEDIUM", "HIGH", "CRITICAL"};
+    return names[static_cast&lt;int&gt;(s)];
+}
+
+struct User {
+    std::string id, name, email;
+    bool admin;
+};
+
+// The entity. mu is the per-report lock: the service holds it while it changes the report.
+struct BugReport {
+    Mutex mu;
+    std::string id, reporterEmail, title, description;
+    Severity severity = Severity::LOW;
+    BugStatus status = BugStatus::OPEN;
+    long bounty = 0;
+    std::string assignee;
+    bool deleted = false;
+    std::vector&lt;std::string&gt; comments, history;
+
+    bool canMoveTo(BugStatus to) const {   // call with mu held
+        std::vector&lt;BugStatus&gt; ok = next(status);
+        return std::find(ok.begin(), ok.end(), to) != ok.end();
+    }
+
+    std::string str() {
+        Lock lock(mu);
+        return id + " [" + name(status) + ", " + name(severity) + ", assignee=" + assignee +
+               ", bounty=" + std::to_string(bounty) + "] " + title;
+    }
+};
+
+std::string join(const std::vector&lt;std::string&gt;&amp; v) {
+    std::string out;
+    for (size_t i = 0; i &lt; v.size(); i++) out += (i ? ", " : "") + v[i];
+    return out;
+}
+
+// ---------- exceptions: one base type, subtypes say why ----------
+
+struct BugBountyException : std::runtime_error {
+    explicit BugBountyException(const std::string&amp; m) : std::runtime_error(m) {}
+};
+struct NotFound : BugBountyException {
+    NotFound(const std::string&amp; what, const std::string&amp; id) : BugBountyException(what + " not found: " + id) {}
+};
+struct Forbidden : BugBountyException {
+    explicit Forbidden(const std::string&amp; m) : BugBountyException("forbidden: " + m) {}
+};
+struct InvalidTransition : BugBountyException {
+    InvalidTransition(const std::string&amp; id, BugStatus from, BugStatus to)
+        : BugBountyException(id + ": cannot move " + name(from) + " -&gt; " + name(to)) {}
+};
+struct NotLoggedIn : BugBountyException {
+    NotLoggedIn() : BugBountyException("no user logged in") {}
+};
+
+// ---------- repository ----------
+
+typedef std::shared_ptr&lt;BugReport&gt; ReportPtr;   // shared: a caller may still hold a deleted report
+
+class UserRepository {
+public:
+    virtual ~UserRepository() {}
+    virtual void save(const User&amp; u) = 0;
+    virtual bool findById(const std::string&amp; id, User&amp; out) = 0;
+};
+
+class BugReportRepository {
+public:
+    virtual ~BugReportRepository() {}
+    virtual void save(ReportPtr r) = 0;
+    virtual ReportPtr findById(const std::string&amp; id) = 0;   // nullptr = not found
+    virtual void remove(const std::string&amp; id) = 0;
+    virtual std::vector&lt;ReportPtr&gt; find(std::function&lt;bool(BugReport&amp;)&gt; filter) = 0;
+};
+
+class InMemoryUserRepository : public UserRepository {
+    Mutex mu_;
+    std::map&lt;std::string, User&gt; users_;
+public:
+    void save(const User&amp; u) override { Lock lock(mu_); users_[u.id] = u; }
+    bool findById(const std::string&amp; id, User&amp; out) override {
+        Lock lock(mu_);
+        auto it = users_.find(id);
+        if (it == users_.end()) return false;
+        out = it-&gt;second;
+        return true;
+    }
+};
+
+// Number in "BUG-12", so ids sort in creation order, not as text.
+long seq(const std::string&amp; id) { return std::stol(id.substr(id.find('-') + 1)); }
+
+class InMemoryBugReportRepository : public BugReportRepository {
+    Mutex mu_;   // guards the map only
+    std::map&lt;std::string, ReportPtr&gt; reports_;
+public:
+    void save(ReportPtr r) override { Lock lock(mu_); reports_[r-&gt;id] = r; }
+    ReportPtr findById(const std::string&amp; id) override {
+        Lock lock(mu_);
+        auto it = reports_.find(id);
+        return it == reports_.end() ? nullptr : it-&gt;second;
+    }
+    void remove(const std::string&amp; id) override { Lock lock(mu_); reports_.erase(id); }
+    std::vector&lt;ReportPtr&gt; find(std::function&lt;bool(BugReport&amp;)&gt; filter) override {
+        std::vector&lt;ReportPtr&gt; all, out;
+        {
+            Lock lock(mu_);
+            for (auto&amp; kv : reports_) all.push_back(kv.second);
+        }
+        for (auto&amp; r : all) if (filter(*r)) out.push_back(r);
+        std::sort(out.begin(), out.end(),
+                  [](const ReportPtr&amp; a, const ReportPtr&amp; b) { return seq(a-&gt;id) &lt; seq(b-&gt;id); });   // BUG-2 before BUG-10
+        return out;
+    }
+};
+
+// ---------- policies (change points) ----------
+
+// "Reward based on criticality" - the formula WILL change, so it sits behind an interface.
+class BountyPolicy {
+public:
+    virtual ~BountyPolicy() {}
+    virtual long amountFor(Severity s) = 0;
+};
+
+class SeverityTable : public BountyPolicy {
+public:
+    long amountFor(Severity s) override {
+        switch (s) {
+            case Severity::LOW:    return 1000;
+            case Severity::MEDIUM: return 5000;
+            case Severity::HIGH:   return 20000;
+            default:               return 100000;
+        }
+    }
+};
+
+// "Send communication to the reporter" - print now, email later.
+class Notifier {
+public:
+    virtual ~Notifier() {}
+    virtual void notify(const std::string&amp; to, const std::string&amp; msg) = 0;
+};
+
+class ConsoleNotifier : public Notifier {
+public:
+    void notify(const std::string&amp; to, const std::string&amp; msg) override {
+        std::cout &lt;&lt; "  [mail to " &lt;&lt; to &lt;&lt; "] " &lt;&lt; msg &lt;&lt; "\n";
+    }
+};
+
+class Clock {
+public:
+    virtual ~Clock() {}
+    virtual std::string now() = 0;   // an ISO time such as 2026-11-24T10:00:00Z
+};
+
+// ---------- services ----------
+
+// Login and logout, kept apart from bug logic. One session at a time: enough for a demo.
+class AuthService {
+    Mutex mu_;
+    UserRepository&amp; users_;
+    bool loggedIn_ = false;
+    User current_;
+public:
+    explicit AuthService(UserRepository&amp; users) : users_(users) {}
+    void login(const std::string&amp; id) {
+        User u;
+        if (!users_.findById(id, u)) throw NotFound("user", id);
+        Lock lock(mu_);
+        current_ = u;
+        loggedIn_ = true;
+    }
+    void logout() { Lock lock(mu_); loggedIn_ = false; }
+    User requireUser() {
+        Lock lock(mu_);
+        if (!loggedIn_) throw NotLoggedIn();
+        return current_;
+    }
+};
+
+// Every use case: validate, check permission, lock the one report, change it.
+class BugReportService {
+    BugReportRepository&amp; reports_;
+    UserRepository&amp; users_;
+    AuthService&amp; auth_;
+    BountyPolicy&amp; bounty_;
+    Notifier&amp; notifier_;
+    Clock&amp; clock_;
+    std::atomic&lt;long&gt; ids_{0};
+
+    // Call with r.mu held. The lookup happened before the lock, so check again.
+    static void live(const BugReport&amp; r) {
+        if (r.deleted) throw NotFound("bug report", r.id);
+    }
+
+public:
+    BugReportService(BugReportRepository&amp; reports, UserRepository&amp; users, AuthService&amp; auth,
+                     BountyPolicy&amp; bounty, Notifier&amp; notifier, Clock&amp; clock)
+        : reports_(reports), users_(users), auth_(auth), bounty_(bounty), notifier_(notifier), clock_(clock) {}
+
+    std::string report(const std::string&amp; title, const std::string&amp; description, Severity sev,
+                       const std::string&amp; reporterEmail) {
+        auth_.requireUser();
+        if (title.find_first_not_of(" \t") == std::string::npos) throw BugBountyException("title is required");
+        if (reporterEmail.find('@') == std::string::npos) throw BugBountyException("bad reporter email: " + reporterEmail);
+        std::string id = "BUG-" + std::to_string(++ids_);
+        ReportPtr r = std::make_shared&lt;BugReport&gt;();
+        r-&gt;id = id; r-&gt;title = title; r-&gt;description = description; r-&gt;severity = sev;
+        r-&gt;reporterEmail = reporterEmail;
+        r-&gt;bounty = bounty_.amountFor(sev);
+        r-&gt;history.push_back(clock_.now() + " OPEN");
+        reports_.save(r);
+        return id;
+    }
+
+    void assign(const std::string&amp; bugId, const std::string&amp; userId) {
+        auth_.requireUser();
+        User u;
+        if (!users_.findById(userId, u)) throw NotFound("user", userId);
+        ReportPtr r = get(bugId);
+        Lock lock(r-&gt;mu);
+        live(*r);
+        r-&gt;assignee = userId;
+    }
+
+    // Only the assignee may change status, and only along an allowed edge.
+    void changeStatus(const std::string&amp; bugId, BugStatus to) {
+        User me = auth_.requireUser();
+        ReportPtr r = get(bugId);
+        std::string email;
+        {
+            Lock lock(r-&gt;mu);                    // per-report lock: two agents cannot race on one report
+            live(*r);                            // looked up before the lock: a delete may have won
+            if (me.id != r-&gt;assignee) throw Forbidden(me.id + " is not the assignee of " + bugId);
+            if (!r-&gt;canMoveTo(to)) throw InvalidTransition(bugId, r-&gt;status, to);
+            r-&gt;status = to;
+            r-&gt;history.push_back(clock_.now() + " " + name(to));
+            email = r-&gt;reporterEmail;
+        }
+        if (to == BugStatus::ACKNOWLEDGED || to == BugStatus::REJECTED || to == BugStatus::BOUNTY_PAID)
+            notifier_.notify(email, bugId + " is now " + name(to));
+    }
+
+    // "" or nullptr = keep the old value.
+    void edit(const std::string&amp; bugId, const std::string&amp; title, const std::string&amp; description, const Severity* sev) {
+        auth_.requireUser();
+        ReportPtr r = get(bugId);
+        Lock lock(r-&gt;mu);
+        live(*r);
+        if (!title.empty()) r-&gt;title = title;
+        if (!description.empty()) r-&gt;description = description;
+        if (sev != nullptr) {
+            r-&gt;severity = *sev;
+            if (isPriceable(r-&gt;status)) r-&gt;bounty = bounty_.amountFor(*sev);   // re-price until paid, closed or rejected
+        }
+    }
+
+    void comment(const std::string&amp; bugId, const std::string&amp; text) {
+        User me = auth_.requireUser();
+        ReportPtr r = get(bugId);
+        Lock lock(r-&gt;mu);
+        live(*r);
+        r-&gt;comments.push_back(me.name + ": " + text);
+    }
+
+    void remove(const std::string&amp; bugId) {
+        User me = auth_.requireUser();
+        if (!me.admin) throw Forbidden(me.id + " is not an admin");
+        ReportPtr r = get(bugId);                // NotFound if the id is bad
+        Lock lock(r-&gt;mu);                        // same per-report lock as the other changes
+        live(*r);
+        r-&gt;deleted = true;                       // a change that fetched r before us now refuses
+        reports_.remove(bugId);
+    }
+
+    std::vector&lt;ReportPtr&gt; all() {
+        auth_.requireUser();
+        return reports_.find([](BugReport&amp;) { return true; });
+    }
+
+    // Reports assigned to me. done: -1 = all of mine, 0 = open, 1 = done.
+    std::vector&lt;ReportPtr&gt; mine(int done) {
+        std::string me = auth_.requireUser().id;
+        return reports_.find([&amp;me, done](BugReport&amp; r) {
+            Lock lock(r.mu);
+            return r.assignee == me &amp;&amp; (done &lt; 0 || isDone(r.status) == (done == 1));
+        });
+    }
+
+    ReportPtr get(const std::string&amp; bugId) {
+        ReportPtr r = reports_.findById(bugId);
+        if (!r) throw NotFound("bug report", bugId);
+        return r;
+    }
+};
+
+// ---------- driver ----------
+
+// A test clock: it moves one minute forward on every reading.
+class StepClock : public Clock {
+    Mutex mu_;
+    int minutes_ = 10 * 60;   // starts at 2026-11-24 10:00 UTC
+public:
+    std::string now() override {
+        Lock lock(mu_);
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "2026-11-24T%02d:%02d:00Z", minutes_ / 60, minutes_ % 60);
+        minutes_++;
+        return buf;
+    }
+};
+
+// Runs a step that SHOULD be refused and labels it, so the output does not read like a failure.
+void attempt(const std::string&amp; what, std::function&lt;void()&gt; f) {
+    try {
+        f();
+        std::cout &lt;&lt; "  " &lt;&lt; what &lt;&lt; " (expected refusal): UNEXPECTED SUCCESS\n";
+    } catch (const BugBountyException&amp; e) {
+        std::cout &lt;&lt; "  " &lt;&lt; what &lt;&lt; " (expected refusal): " &lt;&lt; e.what() &lt;&lt; "\n";
+    }
+}
+
+#ifdef HAVE_STD_MUTEX
+void race(BugReportService&amp; svc, const std::string&amp; b2, int&amp; ok, int&amp; refused) {
+    std::atomic&lt;int&gt; okCount{0}, refusedCount{0};
+    std::mutex gate;
+    gate.lock();                                         // the gate starts closed
+    std::vector&lt;std::thread&gt; threads;
+    for (int i = 0; i &lt; 8; i++) {
+        threads.emplace_back([&amp;]() {
+            { std::lock_guard&lt;std::mutex&gt; wait(gate); }  // all 8 wait here, then start together
+            try {
+                svc.changeStatus(b2, BugStatus::REPORT_REVIEW);
+                okCount++;
+            } catch (const BugBountyException&amp;) {
+                refusedCount++;
+            }
+        });
+    }
+    gate.unlock();
+    for (auto&amp; t : threads) t.join();
+    ok = okCount;
+    refused = refusedCount;
+}
+#else
+// No threads on this compiler: run the 8 attempts one after another (same counts, no real race).
+void race(BugReportService&amp; svc, const std::string&amp; b2, int&amp; ok, int&amp; refused) {
+    for (int i = 0; i &lt; 8; i++) {
+        try { svc.changeStatus(b2, BugStatus::REPORT_REVIEW); ok++; }
+        catch (const BugBountyException&amp;) { refused++; }
+    }
+}
+#endif
+
+int main() {
+    InMemoryUserRepository users;
+    users.save({"user1", "Asha", "asha@corp.test", true});
+    users.save({"user2", "Ravi", "ravi@corp.test", false});
+    AuthService auth(users);
+    InMemoryBugReportRepository reports;
+    SeverityTable table;
+    ConsoleNotifier console;
+    StepClock clock;
+    BugReportService svc(reports, users, auth, table, console, clock);
+
+    std::cout &lt;&lt; "1. login user1, report two bugs, assign\n";
+    auth.login("user1");
+    std::string b1 = svc.report("Coupon applied twice", "Race in checkout", Severity::HIGH, "finder@mail.test");
+    std::string b2 = svc.report("Typo on About page", "", Severity::LOW, "kid@mail.test");
+    svc.assign(b1, "user2");
+    svc.assign(b2, "user1");
+    for (auto&amp; r : svc.all()) std::cout &lt;&lt; "  " &lt;&lt; r-&gt;str() &lt;&lt; "\n";
+
+    std::cout &lt;&lt; "2. edge cases fail gracefully\n";
+    attempt("empty title", [&amp;]() { svc.report("", "x", Severity::LOW, "a@b.test"); });
+    attempt("assign to unknown user", [&amp;]() { svc.assign(b1, "ghost"); });
+    attempt("non-assignee moves b1", [&amp;]() { svc.changeStatus(b1, BugStatus::REPORT_REVIEW); });
+    attempt("illegal edge OPEN -&gt; BOUNTY_PAID", [&amp;]() { svc.changeStatus(b2, BugStatus::BOUNTY_PAID); });
+
+    std::cout &lt;&lt; "3. user2 walks b1 through the life cycle\n";
+    auth.logout();
+    std::cout &lt;&lt; "  user1 logged out\n";
+    attempt("list while logged out", [&amp;]() { svc.all(); });
+    auth.login("user2");
+    std::cout &lt;&lt; "  user2 logged in\n";
+    svc.changeStatus(b1, BugStatus::REPORT_REVIEW);
+    svc.changeStatus(b1, BugStatus::ACKNOWLEDGED);
+    Severity critical = Severity::CRITICAL;
+    svc.edit(b1, "", "", &amp;critical);                     // re-priced
+    svc.comment(b1, "Repro on Android 14");
+    svc.changeStatus(b1, BugStatus::BOUNTY_REVIEW);
+    svc.changeStatus(b1, BugStatus::BOUNTY_PAID);
+    svc.changeStatus(b1, BugStatus::CLOSED);
+    ReportPtr r1 = svc.get(b1);
+    std::cout &lt;&lt; "  " &lt;&lt; r1-&gt;str() &lt;&lt; "\n";
+    {
+        Lock lock(r1-&gt;mu);
+        std::cout &lt;&lt; "  history [" &lt;&lt; join(r1-&gt;history) &lt;&lt; "]\n";
+        std::cout &lt;&lt; "  comments [" &lt;&lt; join(r1-&gt;comments) &lt;&lt; "]\n";
+    }
+    std::cout &lt;&lt; "  mine done=" &lt;&lt; svc.mine(1).size() &lt;&lt; " open=" &lt;&lt; svc.mine(0).size() &lt;&lt; "\n";
+    attempt("agent deletes b2", [&amp;]() { svc.remove(b2); });
+
+    std::cout &lt;&lt; "4. concurrency: 8 threads race to move b2 OPEN -&gt; REPORT_REVIEW\n";
+    auth.login("user1");
+    int ok = 0, refused = 0;
+    race(svc, b2, ok, refused);
+    ReportPtr r2 = svc.get(b2);
+    std::string finalStatus;
+    {
+        Lock lock(r2-&gt;mu);
+        finalStatus = name(r2-&gt;status);
+    }
+    std::cout &lt;&lt; "  succeeded=" &lt;&lt; ok &lt;&lt; " refused=" &lt;&lt; refused &lt;&lt; " final=" &lt;&lt; finalStatus &lt;&lt; "\n";
+
+    std::cout &lt;&lt; "5. admin deletes b2\n";
+    svc.remove(b2);
+    std::cout &lt;&lt; "  deleted " &lt;&lt; b2 &lt;&lt; "\n";
+    attempt("get after delete", [&amp;]() { svc.get(b2); });
+    std::cout &lt;&lt; "  remaining " &lt;&lt; svc.all().size() &lt;&lt; "\n";
+}</code></pre>
+    </div>
+  </div>
+  <p>Output (the same in all three languages):</p>
+<pre class="terminal"><code>1. login user1, report two bugs, assign
+  BUG-1 [OPEN, HIGH, assignee=user2, bounty=20000] Coupon applied twice
+  BUG-2 [OPEN, LOW, assignee=user1, bounty=1000] Typo on About page
+2. edge cases fail gracefully
+  empty title (expected refusal): title is required
+  assign to unknown user (expected refusal): user not found: ghost
+  non-assignee moves b1 (expected refusal): forbidden: user1 is not the assignee of BUG-1
+  illegal edge OPEN -&gt; BOUNTY_PAID (expected refusal): BUG-2: cannot move OPEN -&gt; BOUNTY_PAID
+3. user2 walks b1 through the life cycle
+  user1 logged out
+  list while logged out (expected refusal): no user logged in
+  user2 logged in
+  [mail to finder@mail.test] BUG-1 is now ACKNOWLEDGED
+  [mail to finder@mail.test] BUG-1 is now BOUNTY_PAID
+  BUG-1 [CLOSED, CRITICAL, assignee=user2, bounty=100000] Coupon applied twice
+  history [2026-11-24T10:00:00Z OPEN, 2026-11-24T10:02:00Z REPORT_REVIEW, 2026-11-24T10:03:00Z ACKNOWLEDGED, 2026-11-24T10:04:00Z BOUNTY_REVIEW, 2026-11-24T10:05:00Z BOUNTY_PAID, 2026-11-24T10:06:00Z CLOSED]
+  comments [Ravi: Repro on Android 14]
+  mine done=1 open=0
+  agent deletes b2 (expected refusal): forbidden: user2 is not an admin
+4. concurrency: 8 threads race to move b2 OPEN -&gt; REPORT_REVIEW
+  succeeded=1 refused=7 final=REPORT_REVIEW
+5. admin deletes b2
+  deleted BUG-2
+  get after delete (expected refusal): bug report not found: BUG-2
+  remaining 1</code></pre>
+  <p>Notice what the driver does for the grader:</p>
+  <ul>
+    <li>Every P0 feature appears in order, in numbered steps.</li>
+    <li>Six bad inputs are refused with clear messages. Each is labelled "expected refusal", so nothing in the output looks like a failure.</li>
+    <li>Each successful action prints a line ("deleted BUG-2"), so the grader can follow along.</li>
+    <li>Step 4 proves the per-report lock: 8 threads try the same move at once, exactly one wins.</li>
+    <li>The clock is <b>injected</b> (passed in from outside): a test clock that moves one minute forward each time it is read. The history shows the real order, and the output is the same on every run.</li>
+  </ul>
+
+  <h3>The evaluation call (30-45 minutes, later)</h3>
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>Evaluator asks</th><th>Strong answer, short</th></tr></thead>
+      <tbody>
+        <tr><td>"Explain the problem and your code."</td><td>Two minutes, top-down: packages, then one flow (<code>changeStatus</code>), then "all P0 and three bonus items done (the moves table, the status history, telling the reporter); time logging and adding users at runtime not done".</td></tr>
+        <tr><td>"Run it."</td><td>Run the driver live from a clean build. Point at steps 2 and 4.</td></tr>
+        <tr><td>"Add a new status, ON_HOLD, reachable from REPORT_REVIEW."</td><td>One new enum value and one new move in <code>next()</code>. No service change, because <code>edit()</code> asks <code>status.isPriceable()</code> instead of comparing positions with <code>ordinal()</code> (a position check would treat a value added after CLOSED as "already paid"). Show it compiling.</td></tr>
+        <tr><td>"The bounty should depend on severity and on the product area."</td><td>A new <code>BountyPolicy</code> class; the area becomes a field on the report. Wiring changes one line.</td></tr>
+        <tr><td>"Why a lock per report and not one lock for the service?"</td><td>Different reports never wait for each other. One report's check-then-change is one step, and <code>delete</code> takes the same lock. The lookup happens <em>before</em> the lock, so a delete can win in between; <code>delete</code> marks the report deleted under the lock, and every change re-checks with <code>live(r)</code> once it holds it. The map itself is thread-safe. List views do not lock every report in Java (<code>status</code> and the assignee are <code>volatile</code>, which means every thread sees the latest value), so a list is a quick snapshot, which is fine for a screen. In Go and C++ the list reads each report under its lock.</td></tr>
+        <tr><td>"What changes with MySQL?"</td><td>A database repository class (in Java, JDBC: Java's standard database library). The in-memory lock becomes a conditional update (<code>UPDATE ... WHERE id=? AND status=?</code>) or a version number column. Ids come from the database.</td></tr>
+        <tr><td>"What would you clean up with more time?"</td><td>Move the permission checks into a small policy class; pass the current user into each call instead of one global session; add unit tests for each service method.</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="callout tip"><p><b>A weak run of the same round</b> (a mix of rejection posts): all logic in one <code>BugService</code> with status as a text string, an <code>if/else</code> ladder for the moves copied into three methods, no permission errors (a non-admin delete just "returns"), first compile at minute 95, no driver. Every row from "runs" to "extensibility" fails at once. See <a href="{{BASE}}lld/lld-int-mistakes">common mistakes</a>.</p></div>

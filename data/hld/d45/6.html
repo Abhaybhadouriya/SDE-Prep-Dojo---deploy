@@ -1,0 +1,411 @@
+
+        <h2>Deep dives</h2>
+
+        <h3>1. Votes: one per person, changeable, never double counted</h3>
+        <p>Everyday example first: a class vote on a trip. The teacher writes each child's name next to "zoo" or "museum". If Ravi changes his mind, she rubs out his old choice and writes the new one. She never just adds a tick mark, because then Ravi could vote five times. The <em>list of names</em> is the truth; the totals are counted from it.</p>
+        <p>We do the same. Store the vote as <b>state</b>, keyed by <code>(user_id, thing_id)</code>, with direction -1, 0 or +1. To process a new vote:</p>
+        <ol>
+          <li>Read the old direction (0 if none) <b>and</b> write the new direction (upsert) as one <strong>atomic</strong> step (one step that cannot be split or interrupted halfway). Same direction again = nothing changes.</li>
+          <li>Compute the delta. Up-count changes by (new is +1 ? 1 : 0) - (old is +1 ? 1 : 0). Down-count changes by (new is -1 ? 1 : 0) - (old is -1 ? 1 : 0).</li>
+          <li>Send the delta to the queue with the vote's version (for example a timestamp). Then a message that is delivered twice can be spotted and skipped.</li>
+        </ol>
+        <p>Worked example: Meera had voted down (old = -1). She now votes up (new = +1). Up-count changes by 1 - 0 = +1. Down-count changes by 0 - 1 = -1. Net score moves by +2. If she taps up again, old = +1 and new = +1, so both changes are 0.</p>
+        <div class="callout warn"><p><b>Why step 1 must be atomic.</b> A <a href="{{BASE}}interview/glossary#race-condition"><strong>race condition</strong></a> is a bug where the result depends on which of two things happens first. Say the same user votes from a phone and a laptop at the same moment, and "read old" and "write new" are separate steps. Both reads can see the same old value (0). Then the counter gets two +1 deltas for one change of state. This is the "lost update" race that the <a href="{{BASE}}hld/d40">Hotel Booking</a> page also warns about.</p>
+        <p>Fixes, pick one:</p>
+        <ul>
+          <li>In PostgreSQL, one statement that locks and returns the old row: a <strong>CTE</strong> (a named sub-query, written <code>WITH old AS (...)</code>) that selects the old row <code>FOR UPDATE</code> (locks it), then <code>INSERT ... ON CONFLICT (user_id, thing_id) DO UPDATE ... RETURNING</code> (an upsert that hands back the result).</li>
+          <li>In Cassandra, a <strong>lightweight transaction</strong> (LWT: "write only if the old value is still X", also called <a href="{{BASE}}interview/glossary#cas">compare-and-set</a>).</li>
+          <li>Or send every vote for one <code>(user_id, thing_id)</code> through one queue partition, so they are handled one at a time.</li>
+        </ul>
+        <p>Then the delta is always computed from the true previous state.</p></div>
+        <p>Never keep a counter that the app just "adds one" to. Counters are <strong>derived</strong> data: you can always rebuild them by adding up the vote records. Reddit kept a relational copy of votes in PostgreSQL for exactly this: backups, batch jobs, and rebuilding the Cassandra data if needed (High Scalability).</p>
+        <p><b>"What did I vote on this page?"</b> A thread page shows hundreds of comments, each with your arrow colour. With votes partitioned by <code>user_id</code>, that is one read of one partition with an <code>IN</code> list of comment IDs. Reddit got a further speed-up from Cassandra's <a href="{{BASE}}interview/glossary#bloom-filter"><strong>Bloom filters</strong></a>. A Bloom filter is a small bit array that answers "definitely not here" or "maybe here". You never voted on most comments on a page, and the Bloom filter answers "no" without reading the disk.</p>
+        <p>Counts at huge scale (one viral post, thousands of votes per second) are a separate problem: split the counter or add up in a stream. That is the subject of <a href="{{BASE}}hld/d39">Distributed Counter</a> and the <a href="{{BASE}}hld/p09">Counting &amp; Aggregation pattern</a>.</p>
+
+        <h3>2. Ranking: hot, best, top, controversial</h3>
+        <p>Everyday example first: a bakery shelf. Fresh bread goes in front. Yesterday's bread moves back, even if it sold well. But a very popular cake can stay in front for a while, because people keep buying it. Hot ranking is that shelf rule written as maths.</p>
+        <p>Reddit open-sourced its old code, so we can read the real formulas in <code>r2/lib/db/_sorts.pyx</code> (<a href="https://github.com/reddit-archive/reddit" target="_blank" rel="noopener">reddit-archive/reddit</a>). In words:</p>
+        <ul>
+          <li><b>hot</b> = sign(score) x log10(max(|score|, 1)) + (created time - Reddit's start time) / 45,000 seconds</li>
+          <li>where score = ups - downs, and <strong>log10</strong> answers "how many times do I multiply 10 to get this?" (log10 of 10 is 1, of 100 is 2, of 1,000 is 3).</li>
+        </ul>
+        <p>Below, the hot formula and the "best" formula for comments (explained next) in three languages. All three print the same output.</p>
+<div class="tabs" data-tabs="lang">
+  <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// Reddit-style ranking: hot (posts) and best (comments).
+public class Ranking {
+    static final long REDDIT_EPOCH = 1134028003L; // 8 Dec 2005, from Reddit's code
+
+    // hot: log10 of the net score, plus a bonus that grows with creation time
+    static double hot(long ups, long downs, long createdUnix) {
+        long s = ups - downs;                              // net score
+        double order = Math.log10(Math.max(Math.abs(s), 1)); // 10 -&gt; 1, 100 -&gt; 2
+        int sign = Long.signum(s);                         // +1, 0 or -1
+        long seconds = createdUnix - REDDIT_EPOCH;
+        return sign * order + seconds / 45000.0;           // 45,000 s = 12.5 hours
+    }
+
+    // best: Wilson score lower bound at 80% confidence (z = 1.281551565545)
+    static double best(long ups, long downs) {
+        long n = ups + downs;
+        if (n == 0) return 0;
+        double z = 1.281551565545;
+        double p = (double) ups / n;                       // upvote ratio
+        double left = p + z * z / (2.0 * n);
+        double right = z * Math.sqrt(p * (1 - p) / n + z * z / (4.0 * n * n));
+        double under = 1 + z * z / n;
+        return (left - right) / under;
+    }
+
+    public static void main(String[] args) {
+        long now = 1700000000L;                 // some moment in 2023
+        long dayAgo = now - 25 * 3600;          // 25 hours earlier
+        System.out.printf("fresh post, 10 votes:       %.4f%n", hot(10, 0, now));
+        System.out.printf("25 h old post, 1000 votes:  %.4f%n", hot(1000, 0, dayAgo));
+        long[][] votes = {{1, 0}, {10, 0}, {9, 1}, {100, 1}, {600, 400}};
+        for (long[] v : votes) {
+            System.out.printf("best(%d up, %d down) = %.2f%n", v[0], v[1], best(v[0], v[1]));
+        }
+    }
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// Reddit-style ranking: hot (posts) and best (comments).
+package main
+
+import (
+	"fmt"
+	"math"
+)
+
+const redditEpoch = 1134028003 // 8 Dec 2005, from Reddit's code
+
+// hot: log10 of the net score, plus a bonus that grows with creation time
+func hot(ups, downs, createdUnix int64) float64 {
+	s := ups - downs                                       // net score
+	order := math.Log10(math.Max(math.Abs(float64(s)), 1)) // 10 -&gt; 1, 100 -&gt; 2
+	sign := 0.0                                            // +1, 0 or -1
+	if s &gt; 0 {
+		sign = 1
+	} else if s &lt; 0 {
+		sign = -1
+	}
+	seconds := createdUnix - redditEpoch
+	return sign*order + float64(seconds)/45000.0 // 45,000 s = 12.5 hours
+}
+
+// best: Wilson score lower bound at 80% confidence (z = 1.281551565545)
+func best(ups, downs int64) float64 {
+	n := float64(ups + downs)
+	if n == 0 {
+		return 0
+	}
+	z := 1.281551565545
+	p := float64(ups) / n // upvote ratio
+	left := p + z*z/(2*n)
+	right := z * math.Sqrt(p*(1-p)/n+z*z/(4*n*n))
+	under := 1 + z*z/n
+	return (left - right) / under
+}
+
+func main() {
+	var now int64 = 1700000000 // some moment in 2023
+	dayAgo := now - 25*3600    // 25 hours earlier
+	fmt.Printf("fresh post, 10 votes:       %.4f\n", hot(10, 0, now))
+	fmt.Printf("25 h old post, 1000 votes:  %.4f\n", hot(1000, 0, dayAgo))
+	votes := [][2]int64{{1, 0}, {10, 0}, {9, 1}, {100, 1}, {600, 400}}
+	for _, v := range votes {
+		fmt.Printf("best(%d up, %d down) = %.2f\n", v[0], v[1], best(v[0], v[1]))
+	}
+}</code></pre>
+  </div>
+  <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Reddit-style ranking: hot (posts) and best (comments).
+#include &lt;cmath&gt;
+#include &lt;cstdio&gt;
+#include &lt;cstdlib&gt;
+
+const long long REDDIT_EPOCH = 1134028003LL; // 8 Dec 2005, from Reddit's code
+
+// hot: log10 of the net score, plus a bonus that grows with creation time
+double hot(long long ups, long long downs, long long createdUnix) {
+    long long s = ups - downs;                           // net score
+    double absS = (double)std::llabs(s);
+    double order = std::log10(absS &gt; 1 ? absS : 1.0);    // 10 -&gt; 1, 100 -&gt; 2
+    int sign = (s &gt; 0) - (s &lt; 0);                        // +1, 0 or -1
+    long long seconds = createdUnix - REDDIT_EPOCH;
+    double bonus = seconds / 45000.0;                    // 45,000 s = 12.5 hours
+    return sign * order + bonus;
+}
+
+// best: Wilson score lower bound at 80% confidence (z = 1.281551565545)
+double best(long long ups, long long downs) {
+    double n = (double)(ups + downs);
+    if (n == 0) return 0;
+    double z = 1.281551565545;
+    double p = ups / n;                                  // upvote ratio
+    double left = p + z * z / (2 * n);
+    double right = z * std::sqrt(p * (1 - p) / n + z * z / (4 * n * n));
+    double under = 1 + z * z / n;
+    return (left - right) / under;
+}
+
+int main() {
+    long long now = 1700000000LL;          // some moment in 2023
+    long long dayAgo = now - 25 * 3600;    // 25 hours earlier
+    std::printf("fresh post, 10 votes:       %.4f\n", hot(10, 0, now));
+    std::printf("25 h old post, 1000 votes:  %.4f\n", hot(1000, 0, dayAgo));
+    int votes[5][2] = {{1, 0}, {10, 0}, {9, 1}, {100, 1}, {600, 400}};
+    for (int i = 0; i &lt; 5; i++) {
+        std::printf("best(%d up, %d down) = %.2f\n", votes[i][0], votes[i][1],
+                    best(votes[i][0], votes[i][1]));
+    }
+    return 0;
+}</code></pre>
+  </div>
+</div>
+        <p>Output (identical for Java, Go and C++):</p>
+        <pre><code class="language-text">fresh post, 10 votes:       12578.1555
+25 h old post, 1000 votes:  12578.1555
+best(1 up, 0 down) = 0.38
+best(10 up, 0 down) = 0.86
+best(9 up, 1 down) = 0.72
+best(100 up, 1 down) = 0.97
+best(600 up, 400 down) = 0.58</code></pre>
+        <p>What the important lines do:</p>
+        <ul>
+          <li><b><code>log10(max(|s|, 1))</code></b>: the first 10 votes count as much as the next 90, and as much as the 900 after that. Early votes matter most, so a new post can compete.</li>
+          <li><b><code>seconds / 45000</code></b>: 45,000 s / 3,600 s per hour = 12.5 hours. A post created 12.5 hours later gets +1 for free, which is worth 10 times the votes.</li>
+          <li><b>The tie in the output</b>: the fresh post has 10 votes (log10 = 1). The post from 25 hours earlier has 1,000 votes (log10 = 3), but it lost 25 / 12.5 = 2 points of time bonus. 1 = 3 - 2, so they tie.</li>
+          <li><b>The score uses creation time, not "now".</b> So a post's hot value only changes when it gets a vote. Old posts never need rescoring every minute; they simply fall behind newer ones. That is what makes precomputed listings cheap.</li>
+          <li><b>REDDIT_EPOCH</b>: an <strong>epoch</strong> is a fixed starting moment for counting seconds. Reddit's is 8 Dec 2005, 07:46:43 UTC. Reddit's code also rounds hot to 7 decimal places.</li>
+        </ul>
+
+        <figure class="diagram">
+          <svg viewBox="0 0 800 380" role="img" aria-label="Hot score at one moment against post age: each 12.5 hours of age costs ten times the votes">
+            <line class="arrow none" x1="80" y1="350" x2="760" y2="350"/>
+            <line class="arrow none" x1="80" y1="30" x2="80" y2="350"/>
+            <text class="label small" x="420" y="372">age of post right now (hours)</text>
+            <text class="label small" x="80" y="366">0</text>
+            <text class="label small" x="252" y="366">12.5</text>
+            <text class="label small" x="424" y="366">25</text>
+            <text class="label small" x="595" y="366">37.5</text>
+            <text class="label small" x="740" y="366">48</text>
+            <text class="label small" x="45" y="44">3</text>
+            <text class="label small" x="45" y="104">2</text>
+            <text class="label small" x="45" y="164">1</text>
+            <text class="label small" x="45" y="224">0</text>
+            <text class="label small" x="45" y="284">-1</text>
+            <text class="label small" x="40" y="20">hot (relative)</text>
+            <path class="arrow kafka none" d="M80 40 L740 270"/>
+            <text class="label small" x="630" y="215">1,000 votes</text>
+            <path class="arrow ok none" d="M80 100 L740 330"/>
+            <text class="label small" x="300" y="200">100 votes</text>
+            <path class="arrow bad none" d="M80 160 L596 340"/>
+            <text class="label small" x="160" y="215">10 votes</text>
+            <path class="arrow dashed none" d="M80 160 L424 160"/>
+            <circle class="packet gold" cx="80" cy="160" r="7"/>
+            <circle class="packet gold" cx="424" cy="160" r="7"/>
+            <text class="label small" x="560" y="140">tie: new post, 10 votes</text>
+            <text class="label small" x="560" y="158">= 25 h old post, 1,000 votes</text>
+          </svg>
+          <figcaption>Every 12.5 hours of age costs a post one step on the log scale, so an older post needs ten times the votes to keep its place.</figcaption>
+        </figure>
+
+        <p><b>Best (for comments).</b> Everyday example first: one shop has 1 review, 5 stars. Another has 500 reviews, average 4.8 stars. Which do you trust more? The second, because many reviews make the average reliable. "Best" sorting turns that feeling into maths.</p>
+        <p>Two simple sorts both fail:</p>
+        <ul>
+          <li>Sorting by net score (ups - downs) buries good new replies under old ones.</li>
+          <li>Sorting by percentage up puts a comment with 1 up and 0 down (100%) above one with 100 up and 1 down (99%).</li>
+        </ul>
+        <p>Evan Miller's well-known essay explains both mistakes. It recommends the <b>lower bound of the Wilson score interval</b>: "given these votes, what is the <em>lowest</em> the true upvote ratio is likely to be?" (<a href="https://www.evanmiller.org/how-not-to-sort-by-average-rating.html" target="_blank" rel="noopener">How Not To Sort By Average Rating</a>). Reddit's <code>_confidence</code> function uses it with z = 1.281551565545, which means 80% confidence. (<strong>z</strong> sets how sure we want to be: a bigger z gives a lower, more careful bound.) Reddit also precomputes a lookup table for up to 400 ups and 100 downs. The values below are printed by the program above:</p>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Ups</th><th>Downs</th><th>Upvote ratio</th><th>"Best" score (Wilson lower bound, 80%)</th></tr></thead>
+            <tbody>
+              <tr><td>1</td><td>0</td><td>100%</td><td>0.38</td></tr>
+              <tr><td>10</td><td>0</td><td>100%</td><td>0.86</td></tr>
+              <tr><td>9</td><td>1</td><td>90%</td><td>0.72</td></tr>
+              <tr><td>100</td><td>1</td><td>99%</td><td>0.97</td></tr>
+              <tr><td>600</td><td>400</td><td>60%</td><td>0.58</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Few votes mean we are unsure, so the lower bound is low (1 up gives only 0.38). Many votes make us surer, so the bound moves close to the real ratio (100 up, 1 down gives 0.97). Unlike hot, "best" has no time part. That suits comments inside one thread, which mostly happen within a day.</p>
+        <p><b>Controversial</b> (same file): if ups or downs is zero, the score is 0. Otherwise it is <code>(ups + downs) ^ balance</code>, where balance = the smaller count / the larger count. Example: 60 up, 40 down gives balance 40 / 60 = 0.67 and score 100<sup>0.67</sup> = about 21.5. Lots of votes, evenly split, wins.</p>
+        <p><b>Top</b> is plain net score inside a time window (hour, day, week, all time). You build it with windowed counting (see <a href="{{BASE}}hld/d35">Top-K / Heavy Hitters</a>). <b>New</b> is just creation time. An ID that sorts by time (see <a href="{{BASE}}hld/d31">Unique ID Generator</a>) gives it for free.</p>
+        <div class="callout note"><p><b>Quora is different.</b> Quora ranks answers inside a question with a machine-learned quality model, not only votes. Its engineering blog has a post on an end-to-end ML approach to ranking answers (listed in awesome-scalability). In an interview, say: "Votes are one input among many: the author's track record on this topic, the answer's length and formatting, and early engagement." The feed then becomes a <a href="{{BASE}}hld/d48">recommendation system</a>.</p></div>
+
+        <div class="callout note"><p><b>Stop here for SDE-1</b> (an entry-level software engineer; SDE-2 is the next level up). Votes as state (one row per user and item, with the delta computed from the old value), plus the hot and Wilson formulas, are enough for an SDE-1 interview. Deep dives 3-6 (Reddit's lock story, comment trees for huge threads, caching, the home feed) are SDE-2 depth.</p></div>
+
+        <h3>3. Precomputed listings and the vote-queue pile-up</h3>
+        <p>Everyday example first: a library keeps a "Top 10 books this week" board. Re-counting every loan each time a visitor looks would be silly. The librarian updates the board when a book is borrowed. But if ten librarians all try to edit the same board at once, they queue up behind each other.</p>
+        <p>Reddit's 2017 QCon talk tells this as a story, and it is the best deep dive you can bring to an interview (<a href="https://www.infoq.com/presentations/reddit-architecture-evolution" target="_blank" rel="noopener">InfoQ talk</a>, <a href="https://qconsf.com/sf2017/system/files/presentation-slides/qconsf-20171113-reddits-architecture.pdf" target="_blank" rel="noopener">slides</a>). The listing went through four stages:</p>
+        <ol>
+          <li><b>Naive:</b> run <code>SELECT * FROM links ORDER BY hot(ups, downs)</code> for every page view. Far too slow.</li>
+          <li><b>Cache the result:</b> store the list of IDs. When a post or vote arrives, throw the list away (<strong>invalidate</strong> it) and run the query again.</li>
+          <li><b>Edit in place:</b> things changed too fast even to rerun the query. So store <code>(id, sort value)</code> pairs and edit the cached list directly when a vote arrives. Editing needs a <b>lock</b>: read the list, change it, write it back, with nobody else editing in between.</li>
+          <li><b>It is now an index:</b> the list is stored safely in Cassandra; reads still come from memcached.</li>
+        </ol>
+        <p>Then, in mid-2012, vote queues began filling at peak hours, and some votes waited <b>hours</b>. Adding more <strong>consumer</strong> processes (workers reading the queue) made it <b>worse</b>. Timers showed the time went into waiting for the listing lock: many workers were trying to edit r/news at once. This is <strong>lock contention</strong> (many workers fighting for the same lock).</p>
+        <p>The fix was to <b>partition the queue by subreddit</b> (InfoQ transcript: subreddit ID modulo 10, with the same total number of workers). Later in 2012 things slowed again, but averages looked fine. The p99 timers showed the cause: a vote also updates listings that do not belong to the subreddit, such as the listing for the link's <b>domain</b>. One very popular domain was posted in many subreddits, so workers from different partitions still fought over it. The fix was to split each vote into separate messages per listing type (subreddit, domain, profile). Each message type is partitioned by its own key, so no job ever works across partitions.</p>
+
+        <figure class="diagram">
+          <svg viewBox="0 0 860 330" role="img" aria-label="Before: one queue, many workers waiting on one lock. After: votes sent by subreddit to separate queues, one worker each">
+            <text class="label title" x="210" y="24">Before: one queue</text>
+            <rect class="box queue" x="20" y="120" width="120" height="60"/>
+            <text class="label" x="80" y="146">votes</text>
+            <text class="label small" x="80" y="166">one queue</text>
+            <rect class="box hot" x="190" y="45" width="100" height="40"/>
+            <text class="label small" x="240" y="70">worker 1</text>
+            <rect class="box hot" x="190" y="105" width="100" height="40"/>
+            <text class="label small" x="240" y="130">worker 2</text>
+            <rect class="box hot" x="190" y="165" width="100" height="40"/>
+            <text class="label small" x="240" y="190">worker 3</text>
+            <rect class="box hot" x="190" y="225" width="100" height="40"/>
+            <text class="label small" x="240" y="250">worker 4</text>
+            <path class="arrow" d="M140 150 L188 65"/>
+            <path class="arrow" d="M140 150 L188 125"/>
+            <path class="arrow" d="M140 150 L188 185"/>
+            <path class="arrow" d="M140 150 L188 245"/>
+            <rect class="box fail" x="330" y="120" width="100" height="60"/>
+            <text class="label small" x="380" y="145">r/news lock</text>
+            <text class="label small" x="380" y="165">waiting...</text>
+            <path class="arrow bad" d="M290 65 L328 135"/>
+            <path class="arrow bad" d="M290 125 L328 145"/>
+            <path class="arrow bad" d="M290 185 L328 155"/>
+            <path class="arrow bad" d="M290 245 L328 165"/>
+            <circle class="packet bad" r="6"><animateMotion dur="2.2s" repeatCount="indefinite" path="M140 150 L240 65 L330 135"/></circle>
+            <circle class="packet bad" r="6"><animateMotion dur="2.2s" begin="0.7s" repeatCount="indefinite" path="M140 150 L240 245 L330 165"/></circle>
+
+            <line class="zone" x1="455" y1="20" x2="455" y2="310"/>
+            <text class="label title" x="660" y="24">After: hash(subreddit) mod 4</text>
+            <rect class="box svc" x="470" y="120" width="90" height="60"/>
+            <text class="label small" x="515" y="146">router</text>
+            <text class="label small" x="515" y="166">mod 4</text>
+            <rect class="box queue" x="600" y="45" width="100" height="40"/>
+            <text class="label small" x="650" y="70">q0 r/news</text>
+            <rect class="box queue" x="600" y="105" width="100" height="40"/>
+            <text class="label small" x="650" y="130">q1 r/funny</text>
+            <rect class="box queue" x="600" y="165" width="100" height="40"/>
+            <text class="label small" x="650" y="190">q2 r/science</text>
+            <rect class="box queue" x="600" y="225" width="100" height="40"/>
+            <text class="label small" x="650" y="250">q3 r/india</text>
+            <rect class="box highlight" x="740" y="45" width="100" height="40"/>
+            <text class="label small" x="790" y="70">worker 0</text>
+            <rect class="box highlight" x="740" y="105" width="100" height="40"/>
+            <text class="label small" x="790" y="130">worker 1</text>
+            <rect class="box highlight" x="740" y="165" width="100" height="40"/>
+            <text class="label small" x="790" y="190">worker 2</text>
+            <rect class="box highlight" x="740" y="225" width="100" height="40"/>
+            <text class="label small" x="790" y="250">worker 3</text>
+            <path class="arrow" d="M560 150 L598 65"/>
+            <path class="arrow" d="M560 150 L598 125"/>
+            <path class="arrow" d="M560 150 L598 185"/>
+            <path class="arrow" d="M560 150 L598 245"/>
+            <path class="arrow ok" d="M700 65 L738 65"/>
+            <path class="arrow ok" d="M700 125 L738 125"/>
+            <path class="arrow ok" d="M700 185 L738 185"/>
+            <path class="arrow ok" d="M700 245 L738 245"/>
+            <circle class="packet ok" r="6"><animateMotion dur="1.6s" repeatCount="indefinite" path="M470 150 L560 150 L650 65 L790 65"/></circle>
+            <circle class="packet ok" r="6"><animateMotion dur="1.6s" begin="0.5s" repeatCount="indefinite" path="M470 150 L560 150 L650 185 L790 185"/></circle>
+            <circle class="packet alt" r="6"><animateMotion dur="1.6s" begin="1s" repeatCount="indefinite" path="M470 150 L560 150 L650 245 L790 245"/></circle>
+            <text class="label small" x="660" y="300">one writer per listing: no lock fight</text>
+          </svg>
+          <figcaption>Left: more workers on one queue only meant more waiting for one lock; right: splitting by subreddit gives each listing a single writer.</figcaption>
+        </figure>
+        <p>This is the same trick as a <a href="{{BASE}}interview/glossary#partition">Kafka partition</a> read by one consumer (see the Kafka section below).</p>
+        <div class="callout interview"><p>Two lessons Reddit spelled out, and both are interview gold: "timers give you a cross section, p99 shows you problem cases", and "locks are bad news for throughput; if you must, partition to reduce contention." (<a href="{{BASE}}interview/glossary#throughput">Throughput</a> = jobs finished per second.) Say them when you talk about monitoring and hot keys.</p></div>
+
+        <h3>4. Comment trees</h3>
+        <p>Everyday example first: a family tree on paper. Each person points to their parent. To draw the whole tree, you collect everyone with the same family name, then hang each person under their parent.</p>
+        <p>A thread is a tree: each comment has a <code>parent_id</code> (the comment it replies to; empty for a top-level comment). There are four classic ways to store a tree in a database:</p>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Approach</th><th>How</th><th>Read a whole thread</th><th>Add a reply</th></tr></thead>
+            <tbody>
+              <tr><td>Adjacency list</td><td>A <code>parent_id</code> column</td><td>One query by <code>post_id</code>, then build the tree in memory</td><td>Cheap: one row</td></tr>
+              <tr><td>Materialized path</td><td>Store the whole path, e.g. <code>path = '0001.0007.0003'</code></td><td>Read by path prefix; a subtree shares a prefix</td><td>Cheap; moving a subtree is costly</td></tr>
+              <tr><td>Closure table</td><td>One row per (ancestor, descendant) pair</td><td>Fast subtree queries</td><td>One row per level above the reply</td></tr>
+              <tr><td>Precomputed tree (Reddit)</td><td>A stored map parent -&gt; [children], one per post</td><td>One read gives the shape; then fetch only the comments you will show</td><td>Costly, so it is queued and batched</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <figure class="diagram">
+          <svg viewBox="0 0 820 290" role="img" aria-label="A comment tree, the stored children map for it, and the four steps to render a page">
+            <rect class="box db" x="40" y="20" width="110" height="40"/>
+            <text class="label" x="95" y="45">post</text>
+            <rect class="box client" x="20" y="100" width="70" height="38"/>
+            <text class="label" x="55" y="124">c1</text>
+            <rect class="box client" x="110" y="100" width="70" height="38"/>
+            <text class="label" x="145" y="124">c4</text>
+            <rect class="box client" x="20" y="175" width="70" height="38"/>
+            <text class="label" x="55" y="199">c2</text>
+            <rect class="box client" x="110" y="175" width="70" height="38"/>
+            <text class="label" x="145" y="199">c5</text>
+            <rect class="box client" x="20" y="245" width="70" height="38"/>
+            <text class="label" x="55" y="269">c3</text>
+            <path class="arrow" d="M80 60 L58 98"/>
+            <path class="arrow" d="M110 60 L140 98"/>
+            <path class="arrow" d="M55 138 L55 173"/>
+            <path class="arrow" d="M145 138 L145 173"/>
+            <path class="arrow" d="M55 213 L55 243"/>
+            <rect class="box queue" x="250" y="40" width="250" height="200"/>
+            <text class="label" x="375" y="66">children map (stored)</text>
+            <text class="label mono" x="375" y="100">root -&gt; [c1, c4]</text>
+            <text class="label mono" x="375" y="128">c1 -&gt; [c2]</text>
+            <text class="label mono" x="375" y="156">c2 -&gt; [c3]</text>
+            <text class="label mono" x="375" y="184">c4 -&gt; [c5]</text>
+            <text class="label small" x="375" y="220">+ sort keys per child (best, top, new)</text>
+            <rect class="box svc" x="540" y="40" width="260" height="200"/>
+            <text class="label" x="670" y="66">show a page</text>
+            <text class="label small" x="670" y="100">1. read the map (one key)</text>
+            <text class="label small" x="670" y="128">2. walk it by "best"; stop at</text>
+            <text class="label small" x="670" y="150">200 comments or depth 8</text>
+            <text class="label small" x="670" y="178">3. fetch only those bodies</text>
+            <text class="label small" x="670" y="206">4. the rest become</text>
+            <text class="label small" x="670" y="226">"load more comments" links</text>
+            <path class="arrow" d="M500 140 L538 140"/>
+          </svg>
+          <figcaption>Reddit stores the shape of each thread ahead of time, so a page reads one map and then fetches only the comments it will show.</figcaption>
+        </figure>
+
+        <p>Facts from Reddit's talk about running this in production:</p>
+        <ul>
+          <li>Updating the stored tree is costly, so it is pushed to job queues and <b>batched</b> (many changes applied together) to cut the number of separate writes.</li>
+          <li>Updates are <b>order sensitive</b>: a reply cannot join the tree if its parent is not there yet. When the tree looks wrong, an automatic rebuild runs.</li>
+          <li>Huge threads hog resources, so a thread flagged by hand can be moved to a separate <b>fastlane</b> queue.</li>
+          <li><b>Early 2016 incident:</b> a huge news thread was fastlaned. Then the fastlane queue grew very fast and filled the memory of the <a href="{{BASE}}interview/glossary#broker">broker</a> (the queue server, RabbitMQ at Reddit). Every site action that used queues (voting, commenting, posting) froze.
+            <ul>
+              <li>Cause: the main queue was backed up, so fastlaned replies jumped ahead of their parents.</li>
+              <li>The tree looked wrong, so every page view queued yet another rebuild, which made the queue even longer.</li>
+              <li>The broker had to be restarted, and queued messages were lost.</li>
+              <li>The fix was <b>queue quotas</b>: a maximum length per queue, so one queue can never take all the memory.</li>
+            </ul>
+          </li>
+        </ul>
+        <div class="bridge">
+          <h4>In real life</h4>
+          <p>A bank opens a special counter for one very big customer. Soon that customer's line is so long that it spills out of the door and blocks everyone else from entering. The bank's fix: rope off each line and set a maximum length. If a line is full, new people wait outside instead of blocking the door. And if staff answer every complaint by adding the customer to the line again, the line only grows. That is the 2016 rebuild loop.</p>
+        </div>
+
+        <h3>5. Caching a read-heavy site</h3>
+        <p>Everyday example first: a teacher who is asked "when is the exam?" fifty times writes the date on the board. Now everyone reads the board and nobody asks. A cache is that board.</p>
+        <ul>
+          <li><b>Logged-out users</b> get fully cached pages from the CDN. Old threads are <strong>archived</strong> (locked against new votes and comments), and their finished pages are cached. That keeps old data away from the busy database (High Scalability).</li>
+          <li><b><a href="{{BASE}}interview/glossary#write-through">Write-through</a> objects.</b> Reddit's main app (r2) stores whole Thing objects in memcached. When a Thing changes, it writes the new version to memcached at the same time as PostgreSQL, instead of deleting the cached copy. So the next read does not have to reload it (InfoQ transcript).</li>
+          <li><b>Batch your cache calls.</b> After moving to Amazon EC2 (Amazon's rented servers), each memcached call got about 10 times slower, roughly 1 ms per call. One page made about 1,000 separate calls: 1,000 x 1 ms = 1 second just waiting. So Reddit grouped them into multi-gets (High Scalability).</li>
+          <li><b><a href="{{BASE}}interview/glossary#consistent-hashing">Consistent hashing</a></b> for the cache machines. It is a way to map keys to machines so that adding or removing a machine moves only a small share of the keys (see <a href="{{BASE}}hld/d17">Distributed Cache</a>).</li>
+          <li><b>A cold cache is an outage.</b> A <strong>cold</strong> cache is an empty one that has not been filled yet. In mid-2016 a migration mistake made Reddit's <strong>autoscaler</strong> (the tool that adds and removes servers automatically) shut down hundreds of servers, including many caches. The caches came back empty, and PostgreSQL was "completely slammed with reads", so caches had to be refilled gently (QCon slides). Plan <a href="{{BASE}}interview/glossary#single-flight"><strong>request coalescing</strong></a> (when many requests miss the same key, only one goes to the database and the rest wait for it) and a slow warm-up for cache machines. More in the <a href="{{BASE}}hld/p04">Scaling Reads pattern</a>.</li>
+        </ul>
+
+        <h3>6. The home feed</h3>
+        <p>Everyday example first: you follow 5 newspapers. Option A: each morning you pick up the top stories from each paper's front page and make your own list. Option B: every newspaper sends a copy of every story to every reader's house. For a paper with millions of readers, option B means millions of deliveries per story.</p>
+        <p>A user joins maybe 50 communities. <a href="{{BASE}}interview/glossary#fan-out"><strong>Fan-out</strong></a> means copying one item to many readers. Two options (see <a href="{{BASE}}hld/p08">Fan-out: push vs pull</a> and <a href="{{BASE}}hld/d05">News Feed</a>):</p>
+        <ul>
+          <li><b>Pull and merge (fan-out on read):</b> read the top ~100 of each joined community's precomputed hot listing and merge them by hot score. This works well here: the listings already exist and are shared by everyone in that community. There is no per-user inbox to keep up to date.</li>
+          <li><b>Push (fan-out on write):</b> write each new post into every subscriber's feed. Bad for Reddit: a large subreddit has millions of subscribers, so one post would mean millions of writes.</li>
+        </ul>
+        <p>Quick maths for pull: 50 communities x 100 posts = 5,000 candidates to merge, all from the cache. That is cheap. So Reddit-style feeds use pull + merge, with a short per-user cache of the merged result. Quora-style feeds are personal ranking problems: first collect candidates from followed topics and people, then sort them with an ML ranker.</p>
+      

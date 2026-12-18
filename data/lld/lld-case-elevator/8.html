@@ -1,0 +1,1347 @@
+
+  <h2>Full code (runs as is)</h2>
+  <p>Two files per language. The first holds the design (about 340 lines of Java, 410 of C++ and 570 of Go; Go is longer because its formatter puts every <code>if</code> body and closing brace on its own line). The second holds the simulated passengers, the demo and the tests. All three versions have the same classes, the same demo and the same 19 checks, and they print exactly the same output.</p>
+  <ul>
+    <li><b>Java 21</b> (<code>Elevator.java</code>, <code>Main.java</code>): <code>javac -d out *.java &amp;&amp; java -cp out Main</code></li>
+    <li><b>Go 1.22+</b> (<code>elevator.go</code>, <code>main.go</code>, <code>go.mod</code>): <code>go run .</code></li>
+    <li><b>C++14</b> (<code>elevator.h</code>, <code>main.cpp</code>): <code>g++ -std=c++14 -Wall -O2 main.cpp -o elevator &amp;&amp; ./elevator</code>. On Linux, add <code>-pthread -DHAVE_STD_MUTEX</code> to run the thread test with real threads.</li>
+  </ul>
+  <div class="callout tip"><p><b>Read in this order</b> (the files are long; this is the 10-minute path):</p><ol><li><code>main</code> and the <code>Passengers</code> class (Part 2): the people and the printed trace.</li><li>The controller's <code>submit</code> and <code>tick</code>: requests in, one time step for all cars.</li><li>The four state classes: each <code>tick()</code> returns the next state. This is the heart.</li><li><code>LookPolicy</code> and <code>DirectionalCostDispatch</code>: the two strategies.</li><li>Skip on first read: <code>Rng</code> (a tiny random number maker) and the tests (Part 2).</li></ol></div>
+  <h3>Reading the code in three languages</h3>
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>Idea</th><th>Java</th><th>Go</th><th>C++</th></tr></thead>
+      <tbody>
+        <tr><td>Interface (methods, no code)</td><td><code>interface</code></td><td><code>interface</code>; a type matches it just by having the methods</td><td>a <code>struct</code> with <code>virtual ... = 0</code> methods</td></tr>
+        <tr><td>A class with data and methods</td><td><code>class</code></td><td><code>struct</code> plus methods (Go has no classes)</td><td><code>class</code> or <code>struct</code></td></tr>
+        <tr><td>Empty default listener methods</td><td><code>default</code> methods in the interface</td><td>embed a <code>NoOpListener</code> struct</td><td>empty <code>virtual</code> methods in the base</td></tr>
+        <tr><td>Sorted set of floors</td><td><code>TreeSet&lt;Integer&gt;</code></td><td><code>FloorSet</code> (a <code>map</code>) plus short loops</td><td><code>std::set&lt;int&gt;</code></td></tr>
+        <tr><td>"No such button"</td><td>throws <code>IllegalArgumentException</code></td><td>returns an <code>error</code></td><td>throws <code>std::invalid_argument</code></td></tr>
+        <tr><td>Thread-safe inbox</td><td><code>LinkedBlockingQueue</code></td><td>a slice guarded by a <code>sync.Mutex</code></td><td>a <code>std::deque</code> guarded by a <code>std::mutex</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+  <h3>Part 1: the design</h3>
+  <p>Direction, the two request types, the listener, the two strategies, the four states, the car and the controller.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+<pre><code class="language-java">// Elevator system LLD in Java 21. Part 1: the design (Main.java has the demo and tests).
+// Patterns: State (what a car does on each tick), Strategy x2 (when to turn, which car answers),
+// Command (a button press is an object), Mediator (the controller), Observer (listeners).
+// Run: javac -d out *.java &amp;&amp; java -cp out Main
+import java.util.*;
+import java.util.concurrent.*;
+
+enum Direction {
+    UP, DOWN, IDLE;
+    int step() { return this == UP ? 1 : this == DOWN ? -1 : 0; }   // +1 floor, -1 floor or stay
+}
+
+// ---------------- Requests (Command pattern) ----------------
+/** A button press turned into an object. Any thread may create one; only the controller thread runs it. */
+interface Request {
+    void check(int minFloor, int maxFloor, int cars);   // throws IllegalArgumentException for a button that does not exist
+    void execute(ElevatorController c);
+}
+
+/** UP or DOWN button on a floor: any car may answer it, so it is dispatched. */
+record HallCall(int floor, Direction direction) implements Request {
+    public void check(int minFloor, int maxFloor, int cars) {
+        if (floor &lt; minFloor || floor &gt; maxFloor) throw new IllegalArgumentException("no floor " + floor);
+        if (direction == Direction.IDLE) throw new IllegalArgumentException("hall call needs UP or DOWN");
+        if (direction == Direction.UP &amp;&amp; floor == maxFloor) throw new IllegalArgumentException("no UP button on the top floor");
+        if (direction == Direction.DOWN &amp;&amp; floor == minFloor) throw new IllegalArgumentException("no DOWN button on the ground floor");
+    }
+    public void execute(ElevatorController c) { c.assignHallCall(this); }
+}
+
+/** Floor button inside one car: it belongs to that car and is never dispatched. */
+record CarCall(int elevatorId, int floor) implements Request {
+    public void check(int minFloor, int maxFloor, int cars) {
+        if (elevatorId &lt; 1 || elevatorId &gt; cars) throw new IllegalArgumentException("no elevator " + elevatorId);
+        if (floor &lt; minFloor || floor &gt; maxFloor) throw new IllegalArgumentException("no floor " + floor);
+    }
+    public void execute(ElevatorController c) { c.elevator(elevatorId).addCarCall(floor); }
+}
+
+// ---------------- Observer ----------------
+/** Displays, logs and tests listen to cars. Every method has an empty default, so a listener writes only what it needs. */
+interface ElevatorListener {
+    default void onDispatch(int time, HallCall call, Elevator car) {}
+    default void onMove(int time, Elevator car) {}
+    default void onDoorsOpen(int time, Elevator car) {}
+}
+
+// ---------------- Strategy 1: inside one car ----------------
+/** Keep going in direction d, or turn around? */
+interface MovementPolicy {
+    boolean continueAhead(Elevator car, Direction d);
+}
+
+/** LOOK: turn as soon as there is nothing more to do ahead. */
+final class LookPolicy implements MovementPolicy {
+    public boolean continueAhead(Elevator car, Direction d) { return car.hasStopsBeyond(d); }
+}
+
+/** SCAN: sweep all the way to the last floor before turning. */
+final class ScanPolicy implements MovementPolicy {
+    public boolean continueAhead(Elevator car, Direction d) { return car.hasStops() &amp;&amp; !car.atEnd(d); }
+}
+
+// ---------------- Strategy 2: across cars ----------------
+/** Which car answers this hall call? Returns null when no car can take it. */
+interface DispatchStrategy {
+    Elevator choose(List&lt;Elevator&gt; cars, HallCall call);
+}
+
+/** The closest car by floor distance. Simple, but it ignores direction. */
+final class NearestCarDispatch implements DispatchStrategy {
+    public Elevator choose(List&lt;Elevator&gt; cars, HallCall call) {
+        Elevator best = null;
+        for (Elevator car : cars) {   // cars are in id order, and "&lt;" keeps the first: ties go to the lower id
+            if (best == null || distance(car, call) &lt; distance(best, call)) best = car;
+        }
+        return best;
+    }
+    private static int distance(Elevator car, HallCall call) { return Math.abs(car.floor() - call.floor()); }
+}
+
+/** Floors a car must travel before it reaches the caller, taking its current trip into account. */
+final class DirectionalCostDispatch implements DispatchStrategy {
+    public Elevator choose(List&lt;Elevator&gt; cars, HallCall call) {
+        Elevator best = null;
+        for (Elevator car : cars) {
+            if (best == null || cost(car, call) &lt; cost(best, call)) best = car;
+        }
+        return best;
+    }
+    static int cost(Elevator car, HallCall call) {
+        int f = car.floor(), target = call.floor();
+        Direction d = car.direction();
+        if (d == Direction.IDLE) return Math.abs(f - target);                  // idle: just go there
+        boolean ahead = (target - f) * d.step() &gt;= 0;
+        if (ahead &amp;&amp; call.direction() == d) return Math.abs(target - f);       // on the way: pick up while passing
+        int turn = car.farthestStop(d);                                        // finish this trip, then come back
+        return Math.abs(turn - f) + Math.abs(turn - target);
+    }
+}
+
+// ---------------- State pattern ----------------
+/** Each state decides what one tick means and returns the next state. */
+interface ElevatorState {
+    ElevatorState tick(Elevator car);
+    String name();
+}
+
+final class IdleState implements ElevatorState {
+    static final IdleState INSTANCE = new IdleState();   // states hold no data, so all cars share one object
+    public String name() { return "IDLE"; }
+    public ElevatorState tick(Elevator car) {
+        if (car.hasCallAt(car.floor())) { car.serveHere(); return DoorsOpenState.INSTANCE; }
+        Direction d = car.nextDirection();
+        if (d == Direction.IDLE) return car.maintenanceRequested() ? OutOfServiceState.INSTANCE : this;
+        car.setDirection(d);
+        return MovingState.INSTANCE;
+    }
+}
+
+final class MovingState implements ElevatorState {
+    static final MovingState INSTANCE = new MovingState();
+    public String name() { return "MOVING"; }
+    public ElevatorState tick(Elevator car) {
+        car.moveOneFloor();
+        if (car.shouldStopHere()) { car.serveHere(); return DoorsOpenState.INSTANCE; }
+        Direction d = car.nextDirection();                 // SCAN reaches the last floor and turns here
+        car.setDirection(d);
+        return d == Direction.IDLE ? IdleState.INSTANCE : this;
+    }
+}
+
+/** The only state with open doors, and it never moves the car: that is the safety rule. */
+final class DoorsOpenState implements ElevatorState {
+    static final DoorsOpenState INSTANCE = new DoorsOpenState();
+    public String name() { return "DOORS_OPEN"; }
+    public ElevatorState tick(Elevator car) {
+        if (car.holdDoors()) return this;                  // doors stay open a little longer
+        Direction d = car.nextDirection();
+        car.setDirection(d);
+        if (d != Direction.IDLE) return MovingState.INSTANCE;
+        return car.maintenanceRequested() ? OutOfServiceState.INSTANCE : IdleState.INSTANCE;
+    }
+}
+
+final class OutOfServiceState implements ElevatorState {
+    static final OutOfServiceState INSTANCE = new OutOfServiceState();
+    public String name() { return "OUT_OF_SERVICE"; }
+    public ElevatorState tick(Elevator car) { return this; }   // parked until endMaintenance()
+}
+
+// ---------------- One car ----------------
+final class Elevator {
+    static final int DOOR_TICKS = 1;                        // how long the doors stay open
+
+    private final int id, minFloor, maxFloor;
+    private final MovementPolicy policy;
+    private final List&lt;ElevatorListener&gt; listeners;
+    // Stops, kept sorted by floor. Hall calls are split by the direction the caller wants to go.
+    private final TreeSet&lt;Integer&gt; carCalls = new TreeSet&lt;&gt;(), hallUp = new TreeSet&lt;&gt;(), hallDown = new TreeSet&lt;&gt;();
+    private int floor, doorTicks, floorsTravelled, now;
+    private Direction direction = Direction.IDLE;
+    private ElevatorState state = IdleState.INSTANCE;
+    private boolean maintenanceRequested;
+
+    Elevator(int id, int minFloor, int maxFloor, int startFloor, MovementPolicy policy, List&lt;ElevatorListener&gt; listeners) {
+        this.id = id; this.minFloor = minFloor; this.maxFloor = maxFloor; this.floor = startFloor;
+        this.policy = policy; this.listeners = listeners;
+    }
+
+    int id() { return id; }
+    int floor() { return floor; }
+    Direction direction() { return direction; }
+    String stateName() { return state.name(); }
+    int floorsTravelled() { return floorsTravelled; }
+    boolean maintenanceRequested() { return maintenanceRequested; }
+    boolean acceptsNewCalls() { return !maintenanceRequested &amp;&amp; state != OutOfServiceState.INSTANCE; }
+    boolean busy() { return hasStops() || state == DoorsOpenState.INSTANCE || state == MovingState.INSTANCE; }
+
+    // ---- requests (controller thread only) ----
+    /** Returns false when the car is going out of service and takes no new stops. */
+    boolean addCarCall(int f) {
+        if (!acceptsNewCalls()) return false;
+        if (f == floor &amp;&amp; state == DoorsOpenState.INSTANCE) { doorTicks = DOOR_TICKS; return true; }  // keep doors open
+        carCalls.add(f);
+        return true;
+    }
+    void addHallCall(HallCall c) {
+        hall(c.direction()).add(c.floor());
+        if (c.floor() == floor &amp;&amp; state == DoorsOpenState.INSTANCE) serveHere();   // doors open again for the caller
+    }
+    void requestMaintenance() { maintenanceRequested = true; }      // finish current stops, then park
+    void endMaintenance() {
+        maintenanceRequested = false;
+        if (state == OutOfServiceState.INSTANCE) state = IdleState.INSTANCE;
+    }
+
+    // ---- one time step ----
+    void tick(int now) {
+        this.now = now;
+        state = state.tick(this);
+    }
+
+    // ---- small questions the states and policies ask ----
+    boolean hasStops() { return !carCalls.isEmpty() || !hallUp.isEmpty() || !hallDown.isEmpty(); }
+    boolean hasCallAt(int f) { return carCalls.contains(f) || hallUp.contains(f) || hallDown.contains(f); }
+    boolean atEnd(Direction d) {
+        if (d == Direction.UP) return floor &gt;= maxFloor;
+        if (d == Direction.DOWN) return floor &lt;= minFloor;
+        return true;
+    }
+    boolean hasStopsBeyond(Direction d) {
+        if (d == Direction.UP) return carCalls.higher(floor) != null || hallUp.higher(floor) != null || hallDown.higher(floor) != null;
+        if (d == Direction.DOWN) return carCalls.lower(floor) != null || hallUp.lower(floor) != null || hallDown.lower(floor) != null;
+        return false;
+    }
+    private TreeSet&lt;Integer&gt; hall(Direction d) { return d == Direction.UP ? hallUp : hallDown; }
+
+    /** The farthest stop in direction d (the dispatcher uses it to estimate cost). */
+    int farthestStop(Direction d) {
+        int best = floor;
+        for (TreeSet&lt;Integer&gt; s : List.of(carCalls, hallUp, hallDown)) {
+            if (s.isEmpty()) continue;
+            best = d == Direction.UP ? Math.max(best, s.last()) : Math.min(best, s.first());
+        }
+        return best;
+    }
+
+    Direction nextDirection() {
+        if (!hasStops()) return Direction.IDLE;
+        if (direction != Direction.IDLE &amp;&amp; policy.continueAhead(this, direction)) return direction;
+        if (hasStopsBeyond(Direction.UP)) return Direction.UP;
+        if (hasStopsBeyond(Direction.DOWN)) return Direction.DOWN;
+        return Direction.IDLE;                               // only calls at this very floor are left
+    }
+
+    boolean shouldStopHere() {
+        if (carCalls.contains(floor)) return true;           // someone inside wants this floor
+        TreeSet&lt;Integer&gt; same = direction == Direction.UP ? hallUp : hallDown;
+        TreeSet&lt;Integer&gt; other = direction == Direction.UP ? hallDown : hallUp;
+        if (same.contains(floor)) return true;               // they want to go my way
+        return other.contains(floor) &amp;&amp; !policy.continueAhead(this, direction);   // I am turning here anyway
+    }
+
+    void moveOneFloor() {
+        if (state == DoorsOpenState.INSTANCE) throw new IllegalStateException("safety: moving with doors open");
+        int next = floor + direction.step();
+        if (next &lt; minFloor || next &gt; maxFloor) throw new IllegalStateException("safety: floor " + next + " is outside the shaft");
+        floor = next;
+        floorsTravelled++;
+        for (ElevatorListener l : listeners) l.onMove(now, this);
+    }
+
+    /** Open the doors and clear the calls this stop answers. */
+    void serveHere() {
+        carCalls.remove(floor);
+        if (direction != Direction.IDLE) hall(direction).remove(floor);     // we arrived going this way
+        Direction leaving = nextDirection();                                // and we will leave this way
+        if (leaving == Direction.IDLE) { hallUp.remove(floor); hallDown.remove(floor); }
+        else hall(leaving).remove(floor);
+        doorTicks = DOOR_TICKS;
+        for (ElevatorListener l : listeners) l.onDoorsOpen(now, this);
+    }
+
+    boolean holdDoors() { return --doorTicks &gt; 0; }
+    void setDirection(Direction d) { direction = d; }
+    @Override public String toString() { return "E" + id; }
+}
+
+// ---------------- Controller (Mediator) ----------------
+/**
+ * Buttons, cars and displays never talk to each other, only to the controller.
+ * Threads: submit() may run on any thread. tick() runs on ONE controller thread, the only code that
+ * reads or writes car state (the single-writer rule), so the cars need no locks.
+ */
+final class ElevatorController {
+    private final int minFloor, maxFloor;
+    private final List&lt;Elevator&gt; elevators = new ArrayList&lt;&gt;();      // filled at setup, before any thread starts
+    private final DispatchStrategy dispatch;
+    private final BlockingQueue&lt;Request&gt; inbox = new LinkedBlockingQueue&lt;&gt;();   // thread-safe queue
+    private final Deque&lt;HallCall&gt; unassigned = new ArrayDeque&lt;&gt;();   // no car could take it yet: retry, never drop
+    private final List&lt;ElevatorListener&gt; listeners = new CopyOnWriteArrayList&lt;&gt;();
+    private int time;
+
+    ElevatorController(int minFloor, int maxFloor, DispatchStrategy dispatch) {
+        if (maxFloor &lt;= minFloor) throw new IllegalArgumentException("need at least two floors");
+        this.minFloor = minFloor; this.maxFloor = maxFloor; this.dispatch = dispatch;
+    }
+
+    Elevator addElevator(int startFloor, MovementPolicy policy) {
+        Elevator car = new Elevator(elevators.size() + 1, minFloor, maxFloor, startFloor, policy, listeners);
+        elevators.add(car);
+        return car;
+    }
+    void addListener(ElevatorListener l) { listeners.add(l); }
+    int time() { return time; }
+    List&lt;Elevator&gt; elevators() { return Collections.unmodifiableList(elevators); }
+
+    /** Any thread: check the button exists, then queue it. Never touches a car. */
+    void submit(Request r) {
+        r.check(minFloor, maxFloor, elevators.size());
+        inbox.add(r);
+    }
+
+    /** One time step: run queued commands, retry unassigned calls, then move every car one step. */
+    void tick() {
+        time++;
+        List&lt;Request&gt; batch = new ArrayList&lt;&gt;();
+        inbox.drainTo(batch);                                  // take everything queued so far
+        for (Request r : batch) r.execute(this);
+        for (int n = unassigned.size(); n &gt; 0; n--) assignHallCall(unassigned.pollFirst());
+        for (Elevator car : elevators) car.tick(time);
+    }
+
+    boolean allIdle() {
+        if (!inbox.isEmpty() || !unassigned.isEmpty()) return false;
+        for (Elevator car : elevators) if (car.busy()) return false;
+        return true;
+    }
+
+    int runUntilIdle(int maxTicks) {
+        int start = time;
+        do {
+            if (time - start &gt;= maxTicks) throw new IllegalStateException("still busy after " + maxTicks + " ticks");
+            tick();
+        } while (!allIdle());
+        return time - start;
+    }
+
+    // ---- called by the commands, on the controller thread ----
+    void assignHallCall(HallCall call) {
+        List&lt;Elevator&gt; candidates = new ArrayList&lt;&gt;();
+        for (Elevator car : elevators) if (car.acceptsNewCalls()) candidates.add(car);
+        Elevator chosen = dispatch.choose(candidates, call);
+        if (chosen == null) { unassigned.addLast(call); return; }  // every car is out of service: wait
+        chosen.addHallCall(call);
+        for (ElevatorListener l : listeners) l.onDispatch(time, call, chosen);
+    }
+    Elevator elevator(int id) { return elevators.get(id - 1); }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+<pre><code class="language-go">// Elevator system LLD in Go. Part 1: the design (main.go has the demo and tests).
+// Patterns: State (what a car does on each tick), Strategy x2 (when to turn, which car answers),
+// Command (a button press is an object), Mediator (the controller), Observer (listeners).
+// Go has no classes: structs hold the data, methods hang off the structs, and interfaces are the contracts.
+// Run: go run .
+package main
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+)
+
+type Direction int
+
+const (
+	Up Direction = iota
+	Down
+	Idle
+)
+
+func (d Direction) String() string { return [...]string{"UP", "DOWN", "IDLE"}[d] }
+
+// Step is +1 floor, -1 floor or 0.
+func (d Direction) Step() int {
+	switch d {
+	case Up:
+		return 1
+	case Down:
+		return -1
+	}
+	return 0
+}
+
+func abs(x int) int {
+	if x &lt; 0 {
+		return -x
+	}
+	return x
+}
+
+// ---------------- Requests (Command pattern) ----------------
+
+// Request is a button press turned into a value. Any goroutine may create one; only the controller runs it.
+type Request interface {
+	Check(minFloor, maxFloor, cars int) error // an error for a button that does not exist
+	Execute(c *ElevatorController)
+}
+
+// HallCall is the UP or DOWN button on a floor: any car may answer it, so it is dispatched.
+type HallCall struct {
+	Floor     int
+	Direction Direction
+}
+
+func (h HallCall) Check(minFloor, maxFloor, cars int) error {
+	switch {
+	case h.Floor &lt; minFloor || h.Floor &gt; maxFloor:
+		return fmt.Errorf("no floor %d", h.Floor)
+	case h.Direction == Idle:
+		return errors.New("hall call needs UP or DOWN")
+	case h.Direction == Up &amp;&amp; h.Floor == maxFloor:
+		return errors.New("no UP button on the top floor")
+	case h.Direction == Down &amp;&amp; h.Floor == minFloor:
+		return errors.New("no DOWN button on the ground floor")
+	}
+	return nil
+}
+func (h HallCall) Execute(c *ElevatorController) { c.assignHallCall(h) }
+
+// CarCall is a floor button inside one car: it belongs to that car and is never dispatched.
+type CarCall struct {
+	ElevatorID int
+	Floor      int
+}
+
+func (cc CarCall) Check(minFloor, maxFloor, cars int) error {
+	if cc.ElevatorID &lt; 1 || cc.ElevatorID &gt; cars {
+		return fmt.Errorf("no elevator %d", cc.ElevatorID)
+	}
+	if cc.Floor &lt; minFloor || cc.Floor &gt; maxFloor {
+		return fmt.Errorf("no floor %d", cc.Floor)
+	}
+	return nil
+}
+func (cc CarCall) Execute(c *ElevatorController) { c.Elevator(cc.ElevatorID).AddCarCall(cc.Floor) }
+
+// ---------------- Observer ----------------
+
+// ElevatorListener is told about car events (displays, logs, tests).
+type ElevatorListener interface {
+	OnDispatch(time int, call HallCall, car *Elevator)
+	OnMove(time int, car *Elevator)
+	OnDoorsOpen(time int, car *Elevator)
+}
+
+// NoOpListener has empty methods. Embed it in a struct and write only the methods you need
+// (Go has no default methods in interfaces; embedding is the Go way).
+type NoOpListener struct{}
+
+func (NoOpListener) OnDispatch(int, HallCall, *Elevator) {}
+func (NoOpListener) OnMove(int, *Elevator)               {}
+func (NoOpListener) OnDoorsOpen(int, *Elevator)          {}
+
+// listenerList is shared by the controller and every car. The mutex lets a display register while cars run.
+type listenerList struct {
+	mu    sync.Mutex
+	items []ElevatorListener
+}
+
+func (l *listenerList) add(x ElevatorListener) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.items = append(l.items, x)
+}
+func (l *listenerList) snapshot() []ElevatorListener {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]ElevatorListener(nil), l.items...)
+}
+
+// ---------------- Strategy 1: inside one car ----------------
+
+// MovementPolicy answers: keep going in direction d, or turn around?
+type MovementPolicy interface {
+	ContinueAhead(car *Elevator, d Direction) bool
+}
+
+// LookPolicy turns as soon as there is nothing more to do ahead.
+type LookPolicy struct{}
+
+func (LookPolicy) ContinueAhead(car *Elevator, d Direction) bool { return car.HasStopsBeyond(d) }
+
+// ScanPolicy sweeps all the way to the last floor before turning.
+type ScanPolicy struct{}
+
+func (ScanPolicy) ContinueAhead(car *Elevator, d Direction) bool {
+	return car.HasStops() &amp;&amp; !car.AtEnd(d)
+}
+
+// ---------------- Strategy 2: across cars ----------------
+
+// DispatchStrategy picks the car for a hall call. It returns nil when no car can take it.
+type DispatchStrategy interface {
+	Choose(cars []*Elevator, call HallCall) *Elevator
+}
+
+// NearestCarDispatch picks the closest car by floor distance. Simple, but it ignores direction.
+type NearestCarDispatch struct{}
+
+func (NearestCarDispatch) Choose(cars []*Elevator, call HallCall) *Elevator {
+	var best *Elevator
+	for _, car := range cars { // cars are in id order, and "&lt;" keeps the first: ties go to the lower id
+		if best == nil || abs(car.Floor()-call.Floor) &lt; abs(best.Floor()-call.Floor) {
+			best = car
+		}
+	}
+	return best
+}
+
+// DirectionalCostDispatch counts the floors a car must travel before it reaches the caller.
+type DirectionalCostDispatch struct{}
+
+func (DirectionalCostDispatch) Choose(cars []*Elevator, call HallCall) *Elevator {
+	var best *Elevator
+	for _, car := range cars {
+		if best == nil || Cost(car, call) &lt; Cost(best, call) {
+			best = car
+		}
+	}
+	return best
+}
+
+func Cost(car *Elevator, call HallCall) int {
+	f, target, d := car.Floor(), call.Floor, car.Direction()
+	if d == Idle {
+		return abs(f - target) // idle: just go there
+	}
+	ahead := (target-f)*d.Step() &gt;= 0
+	if ahead &amp;&amp; call.Direction == d {
+		return abs(target - f) // on the way: pick up while passing
+	}
+	turn := car.FarthestStop(d) // finish this trip, then come back
+	return abs(turn-f) + abs(turn-target)
+}
+
+// ---------------- State pattern ----------------
+
+// ElevatorState decides what one tick means and returns the next state.
+type ElevatorState interface {
+	Tick(car *Elevator) ElevatorState
+	Name() string
+}
+
+type IdleState struct{}
+type MovingState struct{}
+type DoorsOpenState struct{}
+type OutOfServiceState struct{}
+
+// States hold no data, so all cars share one value of each.
+var (
+	idle         ElevatorState = IdleState{}
+	moving       ElevatorState = MovingState{}
+	doorsOpen    ElevatorState = DoorsOpenState{}
+	outOfService ElevatorState = OutOfServiceState{}
+)
+
+func (IdleState) Name() string { return "IDLE" }
+func (IdleState) Tick(car *Elevator) ElevatorState {
+	if car.HasCallAt(car.Floor()) {
+		car.ServeHere()
+		return doorsOpen
+	}
+	d := car.NextDirection()
+	if d == Idle {
+		if car.MaintenanceRequested() {
+			return outOfService
+		}
+		return idle
+	}
+	car.SetDirection(d)
+	return moving
+}
+
+func (MovingState) Name() string { return "MOVING" }
+func (MovingState) Tick(car *Elevator) ElevatorState {
+	car.MoveOneFloor()
+	if car.ShouldStopHere() {
+		car.ServeHere()
+		return doorsOpen
+	}
+	d := car.NextDirection() // SCAN reaches the last floor and turns here
+	car.SetDirection(d)
+	if d == Idle {
+		return idle
+	}
+	return moving
+}
+
+// DoorsOpenState is the only state with open doors, and it never moves the car: that is the safety rule.
+func (DoorsOpenState) Name() string { return "DOORS_OPEN" }
+func (DoorsOpenState) Tick(car *Elevator) ElevatorState {
+	if car.HoldDoors() {
+		return doorsOpen // doors stay open a little longer
+	}
+	d := car.NextDirection()
+	car.SetDirection(d)
+	if d != Idle {
+		return moving
+	}
+	if car.MaintenanceRequested() {
+		return outOfService
+	}
+	return idle
+}
+
+func (OutOfServiceState) Name() string                     { return "OUT_OF_SERVICE" }
+func (OutOfServiceState) Tick(car *Elevator) ElevatorState { return outOfService } // parked until EndMaintenance()
+
+// ---------------- A set of floors ----------------
+
+// FloorSet is a set of floor numbers. Go has no built-in sorted set; a building has few floors,
+// so a map plus a short loop is clear and fast enough.
+type FloorSet map[int]bool
+
+func (s FloorSet) AnyAbove(f int) bool {
+	for x := range s {
+		if x &gt; f {
+			return true
+		}
+	}
+	return false
+}
+func (s FloorSet) AnyBelow(f int) bool {
+	for x := range s {
+		if x &lt; f {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------------- One car ----------------
+
+const DoorTicks = 1 // how long the doors stay open
+
+type Elevator struct {
+	id, minFloor, maxFloor int
+	policy                 MovementPolicy
+	listeners              *listenerList
+	// Stops. Hall calls are split by the direction the caller wants to go.
+	carCalls, hallUp, hallDown        FloorSet
+	floor, doorTicks, floorsTravelled int
+	now                               int
+	direction                         Direction
+	state                             ElevatorState
+	maintenanceRequested              bool
+}
+
+func newElevator(id, minFloor, maxFloor, startFloor int, policy MovementPolicy, listeners *listenerList) *Elevator {
+	return &amp;Elevator{id: id, minFloor: minFloor, maxFloor: maxFloor, floor: startFloor, policy: policy,
+		listeners: listeners, carCalls: FloorSet{}, hallUp: FloorSet{}, hallDown: FloorSet{},
+		direction: Idle, state: idle}
+}
+
+func (e *Elevator) ID() int                    { return e.id }
+func (e *Elevator) Floor() int                 { return e.floor }
+func (e *Elevator) Direction() Direction       { return e.direction }
+func (e *Elevator) StateName() string          { return e.state.Name() }
+func (e *Elevator) FloorsTravelled() int       { return e.floorsTravelled }
+func (e *Elevator) MaintenanceRequested() bool { return e.maintenanceRequested }
+func (e *Elevator) AcceptsNewCalls() bool      { return !e.maintenanceRequested &amp;&amp; e.state != outOfService }
+func (e *Elevator) Busy() bool                 { return e.HasStops() || e.state == doorsOpen || e.state == moving }
+func (e *Elevator) String() string             { return fmt.Sprintf("E%d", e.id) }
+
+// ---- requests (controller goroutine only) ----
+
+// AddCarCall returns false when the car is going out of service and takes no new stops.
+func (e *Elevator) AddCarCall(f int) bool {
+	if !e.AcceptsNewCalls() {
+		return false
+	}
+	if f == e.floor &amp;&amp; e.state == doorsOpen {
+		e.doorTicks = DoorTicks // keep doors open
+		return true
+	}
+	e.carCalls[f] = true
+	return true
+}
+func (e *Elevator) AddHallCall(c HallCall) {
+	e.hall(c.Direction)[c.Floor] = true
+	if c.Floor == e.floor &amp;&amp; e.state == doorsOpen {
+		e.ServeHere() // doors open again for the caller
+	}
+}
+func (e *Elevator) RequestMaintenance() { e.maintenanceRequested = true } // finish current stops, then park
+func (e *Elevator) EndMaintenance() {
+	e.maintenanceRequested = false
+	if e.state == outOfService {
+		e.state = idle
+	}
+}
+
+// ---- one time step ----
+func (e *Elevator) Tick(now int) {
+	e.now = now
+	e.state = e.state.Tick(e)
+}
+
+// ---- small questions the states and policies ask ----
+func (e *Elevator) HasStops() bool { return len(e.carCalls)+len(e.hallUp)+len(e.hallDown) &gt; 0 }
+func (e *Elevator) HasCallAt(f int) bool {
+	return e.carCalls[f] || e.hallUp[f] || e.hallDown[f]
+}
+func (e *Elevator) AtEnd(d Direction) bool {
+	switch d {
+	case Up:
+		return e.floor &gt;= e.maxFloor
+	case Down:
+		return e.floor &lt;= e.minFloor
+	}
+	return true
+}
+func (e *Elevator) HasStopsBeyond(d Direction) bool {
+	switch d {
+	case Up:
+		return e.carCalls.AnyAbove(e.floor) || e.hallUp.AnyAbove(e.floor) || e.hallDown.AnyAbove(e.floor)
+	case Down:
+		return e.carCalls.AnyBelow(e.floor) || e.hallUp.AnyBelow(e.floor) || e.hallDown.AnyBelow(e.floor)
+	}
+	return false
+}
+func (e *Elevator) hall(d Direction) FloorSet {
+	if d == Up {
+		return e.hallUp
+	}
+	return e.hallDown
+}
+
+// FarthestStop is the farthest stop in direction d (the dispatcher uses it to estimate cost).
+func (e *Elevator) FarthestStop(d Direction) int {
+	best := e.floor
+	for _, s := range []FloorSet{e.carCalls, e.hallUp, e.hallDown} {
+		for x := range s {
+			if (d == Up &amp;&amp; x &gt; best) || (d != Up &amp;&amp; x &lt; best) {
+				best = x
+			}
+		}
+	}
+	return best
+}
+
+func (e *Elevator) NextDirection() Direction {
+	if !e.HasStops() {
+		return Idle
+	}
+	if e.direction != Idle &amp;&amp; e.policy.ContinueAhead(e, e.direction) {
+		return e.direction
+	}
+	if e.HasStopsBeyond(Up) {
+		return Up
+	}
+	if e.HasStopsBeyond(Down) {
+		return Down
+	}
+	return Idle // only calls at this very floor are left
+}
+
+func (e *Elevator) ShouldStopHere() bool {
+	if e.carCalls[e.floor] {
+		return true // someone inside wants this floor
+	}
+	same, other := e.hallDown, e.hallUp
+	if e.direction == Up {
+		same, other = e.hallUp, e.hallDown
+	}
+	if same[e.floor] {
+		return true // they want to go my way
+	}
+	return other[e.floor] &amp;&amp; !e.policy.ContinueAhead(e, e.direction) // I am turning here anyway
+}
+
+func (e *Elevator) MoveOneFloor() {
+	if e.state == doorsOpen {
+		panic("safety: moving with doors open")
+	}
+	next := e.floor + e.direction.Step()
+	if next &lt; e.minFloor || next &gt; e.maxFloor {
+		panic(fmt.Sprintf("safety: floor %d is outside the shaft", next))
+	}
+	e.floor = next
+	e.floorsTravelled++
+	for _, l := range e.listeners.snapshot() {
+		l.OnMove(e.now, e)
+	}
+}
+
+// ServeHere opens the doors and clears the calls this stop answers.
+func (e *Elevator) ServeHere() {
+	delete(e.carCalls, e.floor)
+	if e.direction != Idle {
+		delete(e.hall(e.direction), e.floor) // we arrived going this way
+	}
+	leaving := e.NextDirection() // and we will leave this way
+	if leaving == Idle {
+		delete(e.hallUp, e.floor)
+		delete(e.hallDown, e.floor)
+	} else {
+		delete(e.hall(leaving), e.floor)
+	}
+	e.doorTicks = DoorTicks
+	for _, l := range e.listeners.snapshot() {
+		l.OnDoorsOpen(e.now, e)
+	}
+}
+
+func (e *Elevator) HoldDoors() bool          { e.doorTicks--; return e.doorTicks &gt; 0 }
+func (e *Elevator) SetDirection(d Direction) { e.direction = d }
+
+// ---------------- Controller (Mediator) ----------------
+
+// ElevatorController: buttons, cars and displays never talk to each other, only to the controller.
+// Goroutines: Submit may run on any goroutine. Tick runs on ONE controller goroutine, the only code that
+// reads or writes car state (the single-writer rule), so the cars need no locks.
+type ElevatorController struct {
+	minFloor, maxFloor int
+	elevators          []*Elevator // filled at setup, before any goroutine starts
+	dispatch           DispatchStrategy
+	mu                 sync.Mutex // guards inbox only
+	inbox              []Request
+	unassigned         []HallCall // no car could take it yet: retry, never drop
+	listeners          *listenerList
+	time               int
+}
+
+func NewElevatorController(minFloor, maxFloor int, dispatch DispatchStrategy) *ElevatorController {
+	if maxFloor &lt;= minFloor {
+		panic("need at least two floors")
+	}
+	return &amp;ElevatorController{minFloor: minFloor, maxFloor: maxFloor, dispatch: dispatch, listeners: &amp;listenerList{}}
+}
+
+func (c *ElevatorController) AddElevator(startFloor int, policy MovementPolicy) *Elevator {
+	car := newElevator(len(c.elevators)+1, c.minFloor, c.maxFloor, startFloor, policy, c.listeners)
+	c.elevators = append(c.elevators, car)
+	return car
+}
+func (c *ElevatorController) AddListener(l ElevatorListener) { c.listeners.add(l) }
+func (c *ElevatorController) Time() int                      { return c.time }
+func (c *ElevatorController) Elevators() []*Elevator         { return c.elevators }
+
+// Submit runs on any goroutine: check the button exists, then queue it. It never touches a car.
+func (c *ElevatorController) Submit(r Request) error {
+	if err := r.Check(c.minFloor, c.maxFloor, len(c.elevators)); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.inbox = append(c.inbox, r)
+	c.mu.Unlock()
+	return nil
+}
+
+// Tick is one time step: run queued commands, retry unassigned calls, then move every car one step.
+func (c *ElevatorController) Tick() {
+	c.time++
+	c.mu.Lock()
+	batch := c.inbox // take everything queued so far; hold the lock only for the swap
+	c.inbox = nil
+	c.mu.Unlock()
+	for _, r := range batch {
+		r.Execute(c)
+	}
+	retry := c.unassigned
+	c.unassigned = nil
+	for _, call := range retry {
+		c.assignHallCall(call)
+	}
+	for _, car := range c.elevators {
+		car.Tick(c.time)
+	}
+}
+
+func (c *ElevatorController) AllIdle() bool {
+	c.mu.Lock()
+	queued := len(c.inbox)
+	c.mu.Unlock()
+	if queued &gt; 0 || len(c.unassigned) &gt; 0 {
+		return false
+	}
+	for _, car := range c.elevators {
+		if car.Busy() {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *ElevatorController) RunUntilIdle(maxTicks int) int {
+	start := c.time
+	for {
+		if c.time-start &gt;= maxTicks {
+			panic(fmt.Sprintf("still busy after %d ticks", maxTicks))
+		}
+		c.Tick()
+		if c.AllIdle() {
+			return c.time - start
+		}
+	}
+}
+
+// ---- called by the commands, on the controller goroutine ----
+func (c *ElevatorController) assignHallCall(call HallCall) {
+	var candidates []*Elevator
+	for _, car := range c.elevators {
+		if car.AcceptsNewCalls() {
+			candidates = append(candidates, car)
+		}
+	}
+	chosen := c.dispatch.Choose(candidates, call)
+	if chosen == nil {
+		c.unassigned = append(c.unassigned, call) // every car is out of service: wait
+		return
+	}
+	chosen.AddHallCall(call)
+	for _, l := range c.listeners.snapshot() {
+		l.OnDispatch(c.time, call, chosen)
+	}
+}
+func (c *ElevatorController) Elevator(id int) *Elevator { return c.elevators[id-1] }</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+<pre><code class="language-cpp">// Elevator system LLD in C++14. Part 1: the design (main.cpp has the demo and tests).
+// Patterns: State (what a car does on each tick), Strategy x2 (when to turn, which car answers),
+// Command (a button press is an object), Mediator (the controller), Observer (listeners).
+// Threads: built with -DHAVE_STD_MUTEX (Linux: g++ -std=c++14 -pthread -DHAVE_STD_MUTEX main.cpp) the inbox lock is a
+// real std::mutex and the concurrency test uses real std::threads. MinGW.org g++ 6.3 on Windows has no std::mutex,
+// so the default build uses a do-nothing Mutex and runs the same 800 presses on one thread, interleaved with ticks.
+#pragma once
+#include &lt;algorithm&gt;
+#include &lt;cstdint&gt;
+#include &lt;cstdio&gt;
+#include &lt;cstdlib&gt;
+#include &lt;deque&gt;
+#include &lt;memory&gt;
+#include &lt;mutex&gt;
+#include &lt;set&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+#ifdef HAVE_STD_MUTEX
+#include &lt;atomic&gt;
+#include &lt;thread&gt;
+typedef std::mutex Mutex;
+#else
+struct Mutex { void lock() {} void unlock() {} };
+#endif
+typedef std::lock_guard&lt;Mutex&gt; LockGuard;
+
+enum class Direction { UP, DOWN, IDLE };
+static int step(Direction d) { return d == Direction::UP ? 1 : d == Direction::DOWN ? -1 : 0; }   // +1, -1 or 0 floors
+static const char* name(Direction d) { return d == Direction::UP ? "UP" : d == Direction::DOWN ? "DOWN" : "IDLE"; }
+
+class Elevator;
+class ElevatorController;
+
+// ---------------- Requests (Command pattern) ----------------
+// A button press turned into an object. Any thread may create one; only the controller thread runs it.
+struct Request {
+    virtual ~Request() {}
+    virtual void check(int minFloor, int maxFloor, int cars) const = 0;   // throws std::invalid_argument for a button that does not exist
+    virtual void execute(ElevatorController&amp; c) const = 0;
+};
+
+// UP or DOWN button on a floor: any car may answer it, so it is dispatched.
+struct HallCall : Request {
+    int floor;
+    Direction direction;
+    HallCall(int f, Direction d) : floor(f), direction(d) {}
+    void check(int minFloor, int maxFloor, int) const override {
+        if (floor &lt; minFloor || floor &gt; maxFloor) throw std::invalid_argument("no floor " + std::to_string(floor));
+        if (direction == Direction::IDLE) throw std::invalid_argument("hall call needs UP or DOWN");
+        if (direction == Direction::UP &amp;&amp; floor == maxFloor) throw std::invalid_argument("no UP button on the top floor");
+        if (direction == Direction::DOWN &amp;&amp; floor == minFloor) throw std::invalid_argument("no DOWN button on the ground floor");
+    }
+    void execute(ElevatorController&amp; c) const override;
+};
+
+// Floor button inside one car: it belongs to that car and is never dispatched.
+struct CarCall : Request {
+    int elevatorId, floor;
+    CarCall(int id, int f) : elevatorId(id), floor(f) {}
+    void check(int minFloor, int maxFloor, int cars) const override {
+        if (elevatorId &lt; 1 || elevatorId &gt; cars) throw std::invalid_argument("no elevator " + std::to_string(elevatorId));
+        if (floor &lt; minFloor || floor &gt; maxFloor) throw std::invalid_argument("no floor " + std::to_string(floor));
+    }
+    void execute(ElevatorController&amp; c) const override;
+};
+
+// ---------------- Observer ----------------
+// Displays, logs and tests listen to cars. Every method is empty by default, so a listener writes only what it needs.
+struct ElevatorListener {
+    virtual ~ElevatorListener() {}
+    virtual void onDispatch(int, const HallCall&amp;, Elevator&amp;) {}
+    virtual void onMove(int, Elevator&amp;) {}
+    virtual void onDoorsOpen(int, Elevator&amp;) {}
+};
+
+// ---------------- Strategy 1: inside one car ----------------
+// Keep going in direction d, or turn around?
+struct MovementPolicy {
+    virtual ~MovementPolicy() {}
+    virtual bool continueAhead(const Elevator&amp; car, Direction d) const = 0;
+};
+// LOOK: turn as soon as there is nothing more to do ahead.
+struct LookPolicy : MovementPolicy { bool continueAhead(const Elevator&amp; car, Direction d) const override; };
+// SCAN: sweep all the way to the last floor before turning.
+struct ScanPolicy : MovementPolicy { bool continueAhead(const Elevator&amp; car, Direction d) const override; };
+
+// ---------------- Strategy 2: across cars ----------------
+// Which car answers this hall call? Returns nullptr when no car can take it.
+struct DispatchStrategy {
+    virtual ~DispatchStrategy() {}
+    virtual Elevator* choose(const std::vector&lt;Elevator*&gt;&amp; cars, const HallCall&amp; call) const = 0;
+};
+// The closest car by floor distance. Simple, but it ignores direction.
+struct NearestCarDispatch : DispatchStrategy {
+    Elevator* choose(const std::vector&lt;Elevator*&gt;&amp; cars, const HallCall&amp; call) const override;
+};
+// Floors a car must travel before it reaches the caller, taking its current trip into account.
+struct DirectionalCostDispatch : DispatchStrategy {
+    Elevator* choose(const std::vector&lt;Elevator*&gt;&amp; cars, const HallCall&amp; call) const override;
+    static int cost(const Elevator&amp; car, const HallCall&amp; call);
+};
+
+// ---------------- State pattern ----------------
+// Each state decides what one tick means and returns the next state.
+struct ElevatorState {
+    virtual ~ElevatorState() {}
+    virtual const ElevatorState* tick(Elevator&amp; car) const = 0;
+    virtual const char* name() const = 0;
+};
+struct IdleState : ElevatorState {
+    const ElevatorState* tick(Elevator&amp; car) const override;
+    const char* name() const override { return "IDLE"; }
+};
+struct MovingState : ElevatorState {
+    const ElevatorState* tick(Elevator&amp; car) const override;
+    const char* name() const override { return "MOVING"; }
+};
+// The only state with open doors, and it never moves the car: that is the safety rule.
+struct DoorsOpenState : ElevatorState {
+    const ElevatorState* tick(Elevator&amp; car) const override;
+    const char* name() const override { return "DOORS_OPEN"; }
+};
+struct OutOfServiceState : ElevatorState {
+    const ElevatorState* tick(Elevator&amp;) const override { return this; }   // parked until endMaintenance()
+    const char* name() const override { return "OUT_OF_SERVICE"; }
+};
+// States hold no data, so all cars share one object of each.
+static const IdleState IDLE_STATE;
+static const MovingState MOVING_STATE;
+static const DoorsOpenState DOORS_OPEN_STATE;
+static const OutOfServiceState OUT_OF_SERVICE_STATE;
+
+// ---------------- One car ----------------
+class Elevator {
+public:
+    static const int DOOR_TICKS = 1;                       // how long the doors stay open
+
+    Elevator(int id, int minFloor, int maxFloor, int startFloor, const MovementPolicy&amp; policy,
+             const std::vector&lt;ElevatorListener*&gt;&amp; listeners)
+        : id_(id), minFloor_(minFloor), maxFloor_(maxFloor), floor_(startFloor), policy_(policy), listeners_(listeners) {}
+
+    int id() const { return id_; }
+    int floor() const { return floor_; }
+    Direction direction() const { return direction_; }
+    const char* stateName() const { return state_-&gt;name(); }
+    int floorsTravelled() const { return floorsTravelled_; }
+    bool maintenanceRequested() const { return maintenanceRequested_; }
+    bool acceptsNewCalls() const { return !maintenanceRequested_ &amp;&amp; state_ != &amp;OUT_OF_SERVICE_STATE; }
+    bool busy() const { return hasStops() || state_ == &amp;DOORS_OPEN_STATE || state_ == &amp;MOVING_STATE; }
+    std::string label() const { return "E" + std::to_string(id_); }
+
+    // ---- requests (controller thread only) ----
+    // Returns false when the car is going out of service and takes no new stops.
+    bool addCarCall(int f) {
+        if (!acceptsNewCalls()) return false;
+        if (f == floor_ &amp;&amp; state_ == &amp;DOORS_OPEN_STATE) { doorTicks_ = DOOR_TICKS; return true; }   // keep doors open
+        carCalls_.insert(f);
+        return true;
+    }
+    void addHallCall(const HallCall&amp; c) {
+        hall(c.direction).insert(c.floor);
+        if (c.floor == floor_ &amp;&amp; state_ == &amp;DOORS_OPEN_STATE) serveHere();   // doors open again for the caller
+    }
+    void requestMaintenance() { maintenanceRequested_ = true; }      // finish current stops, then park
+    void endMaintenance() {
+        maintenanceRequested_ = false;
+        if (state_ == &amp;OUT_OF_SERVICE_STATE) state_ = &amp;IDLE_STATE;
+    }
+
+    // ---- one time step ----
+    void tick(int now) {
+        now_ = now;
+        state_ = state_-&gt;tick(*this);
+    }
+
+    // ---- small questions the states and policies ask ----
+    bool hasStops() const { return !carCalls_.empty() || !hallUp_.empty() || !hallDown_.empty(); }
+    bool hasCallAt(int f) const { return carCalls_.count(f) || hallUp_.count(f) || hallDown_.count(f); }
+    bool atEnd(Direction d) const {
+        if (d == Direction::UP) return floor_ &gt;= maxFloor_;
+        if (d == Direction::DOWN) return floor_ &lt;= minFloor_;
+        return true;
+    }
+    bool hasStopsBeyond(Direction d) const {
+        if (d == Direction::UP) return above(carCalls_) || above(hallUp_) || above(hallDown_);
+        if (d == Direction::DOWN) return below(carCalls_) || below(hallUp_) || below(hallDown_);
+        return false;
+    }
+
+    // The farthest stop in direction d (the dispatcher uses it to estimate cost).
+    int farthestStop(Direction d) const {
+        int best = floor_;
+        for (const std::set&lt;int&gt;* s : {&amp;carCalls_, &amp;hallUp_, &amp;hallDown_}) {
+            if (s-&gt;empty()) continue;
+            if (d == Direction::UP) best = std::max(best, *s-&gt;rbegin());   // largest floor in the set
+            else best = std::min(best, *s-&gt;begin());                       // smallest floor in the set
+        }
+        return best;
+    }
+
+    Direction nextDirection() const {
+        if (!hasStops()) return Direction::IDLE;
+        if (direction_ != Direction::IDLE &amp;&amp; policy_.continueAhead(*this, direction_)) return direction_;
+        if (hasStopsBeyond(Direction::UP)) return Direction::UP;
+        if (hasStopsBeyond(Direction::DOWN)) return Direction::DOWN;
+        return Direction::IDLE;                               // only calls at this very floor are left
+    }
+
+    bool shouldStopHere() const {
+        if (carCalls_.count(floor_)) return true;             // someone inside wants this floor
+        const std::set&lt;int&gt;&amp; same = direction_ == Direction::UP ? hallUp_ : hallDown_;
+        const std::set&lt;int&gt;&amp; other = direction_ == Direction::UP ? hallDown_ : hallUp_;
+        if (same.count(floor_)) return true;                  // they want to go my way
+        return other.count(floor_) &amp;&amp; !policy_.continueAhead(*this, direction_);   // I am turning here anyway
+    }
+
+    void moveOneFloor() {
+        if (state_ == &amp;DOORS_OPEN_STATE) throw std::logic_error("safety: moving with doors open");
+        int next = floor_ + step(direction_);
+        if (next &lt; minFloor_ || next &gt; maxFloor_)
+            throw std::logic_error("safety: floor " + std::to_string(next) + " is outside the shaft");
+        floor_ = next;
+        floorsTravelled_++;
+        for (ElevatorListener* l : listeners_) l-&gt;onMove(now_, *this);
+    }
+
+    // Open the doors and clear the calls this stop answers.
+    void serveHere() {
+        carCalls_.erase(floor_);
+        if (direction_ != Direction::IDLE) hall(direction_).erase(floor_);   // we arrived going this way
+        Direction leaving = nextDirection();                                 // and we will leave this way
+        if (leaving == Direction::IDLE) { hallUp_.erase(floor_); hallDown_.erase(floor_); }
+        else hall(leaving).erase(floor_);
+        doorTicks_ = DOOR_TICKS;
+        for (ElevatorListener* l : listeners_) l-&gt;onDoorsOpen(now_, *this);
+    }
+
+    bool holdDoors() { return --doorTicks_ &gt; 0; }
+    void setDirection(Direction d) { direction_ = d; }
+
+private:
+    // upper_bound(f) = first floor greater than f; lower_bound(f) = first floor not less than f. Both O(log N).
+    bool above(const std::set&lt;int&gt;&amp; s) const { return s.upper_bound(floor_) != s.end(); }
+    bool below(const std::set&lt;int&gt;&amp; s) const { return s.lower_bound(floor_) != s.begin(); }
+    std::set&lt;int&gt;&amp; hall(Direction d) { return d == Direction::UP ? hallUp_ : hallDown_; }
+
+    int id_, minFloor_, maxFloor_, floor_;
+    const MovementPolicy&amp; policy_;
+    const std::vector&lt;ElevatorListener*&gt;&amp; listeners_;
+    // Stops, kept sorted by floor. Hall calls are split by the direction the caller wants to go.
+    std::set&lt;int&gt; carCalls_, hallUp_, hallDown_;
+    int doorTicks_ = 0, floorsTravelled_ = 0, now_ = 0;
+    Direction direction_ = Direction::IDLE;
+    const ElevatorState* state_ = &amp;IDLE_STATE;
+    bool maintenanceRequested_ = false;
+};
+
+// ---------------- the states' tick() bodies (they need the full Elevator) ----------------
+const ElevatorState* IdleState::tick(Elevator&amp; car) const {
+    if (car.hasCallAt(car.floor())) { car.serveHere(); return &amp;DOORS_OPEN_STATE; }
+    Direction d = car.nextDirection();
+    if (d == Direction::IDLE) return car.maintenanceRequested() ? static_cast&lt;const ElevatorState*&gt;(&amp;OUT_OF_SERVICE_STATE) : this;
+    car.setDirection(d);
+    return &amp;MOVING_STATE;
+}
+const ElevatorState* MovingState::tick(Elevator&amp; car) const {
+    car.moveOneFloor();
+    if (car.shouldStopHere()) { car.serveHere(); return &amp;DOORS_OPEN_STATE; }
+    Direction d = car.nextDirection();                     // SCAN reaches the last floor and turns here
+    car.setDirection(d);
+    if (d == Direction::IDLE) return &amp;IDLE_STATE;
+    return this;
+}
+const ElevatorState* DoorsOpenState::tick(Elevator&amp; car) const {
+    if (car.holdDoors()) return this;                      // doors stay open a little longer
+    Direction d = car.nextDirection();
+    car.setDirection(d);
+    if (d != Direction::IDLE) return &amp;MOVING_STATE;
+    if (car.maintenanceRequested()) return &amp;OUT_OF_SERVICE_STATE;
+    return &amp;IDLE_STATE;
+}
+
+bool LookPolicy::continueAhead(const Elevator&amp; car, Direction d) const { return car.hasStopsBeyond(d); }
+bool ScanPolicy::continueAhead(const Elevator&amp; car, Direction d) const { return car.hasStops() &amp;&amp; !car.atEnd(d); }
+
+Elevator* NearestCarDispatch::choose(const std::vector&lt;Elevator*&gt;&amp; cars, const HallCall&amp; call) const {
+    Elevator* best = nullptr;
+    for (Elevator* car : cars) {   // cars are in id order, and "&lt;" keeps the first: ties go to the lower id
+        if (best == nullptr || std::abs(car-&gt;floor() - call.floor) &lt; std::abs(best-&gt;floor() - call.floor)) best = car;
+    }
+    return best;
+}
+Elevator* DirectionalCostDispatch::choose(const std::vector&lt;Elevator*&gt;&amp; cars, const HallCall&amp; call) const {
+    Elevator* best = nullptr;
+    for (Elevator* car : cars) {
+        if (best == nullptr || cost(*car, call) &lt; cost(*best, call)) best = car;
+    }
+    return best;
+}
+int DirectionalCostDispatch::cost(const Elevator&amp; car, const HallCall&amp; call) {
+    int f = car.floor(), target = call.floor;
+    Direction d = car.direction();
+    if (d == Direction::IDLE) return std::abs(f - target);                 // idle: just go there
+    bool ahead = (target - f) * step(d) &gt;= 0;
+    if (ahead &amp;&amp; call.direction == d) return std::abs(target - f);         // on the way: pick up while passing
+    int turn = car.farthestStop(d);                                        // finish this trip, then come back
+    return std::abs(turn - f) + std::abs(turn - target);
+}
+
+// ---------------- Controller (Mediator) ----------------
+// Buttons, cars and displays never talk to each other, only to the controller.
+// Threads: submit() may run on any thread. tick() runs on ONE controller thread, the only code that
+// reads or writes car state (the single-writer rule), so the cars need no locks.
+// Add listeners and cars at setup, before any thread starts.
+class ElevatorController {
+public:
+    ElevatorController(int minFloor, int maxFloor, const DispatchStrategy&amp; dispatch)
+        : minFloor_(minFloor), maxFloor_(maxFloor), dispatch_(dispatch) {
+        if (maxFloor &lt;= minFloor) throw std::invalid_argument("need at least two floors");
+    }
+
+    Elevator&amp; addElevator(int startFloor, const MovementPolicy&amp; policy) {
+        elevators_.push_back(std::unique_ptr&lt;Elevator&gt;(
+            new Elevator((int)elevators_.size() + 1, minFloor_, maxFloor_, startFloor, policy, listeners_)));
+        return *elevators_.back();
+    }
+    void addListener(ElevatorListener&amp; l) { listeners_.push_back(&amp;l); }
+    int time() const { return time_; }
+    std::vector&lt;Elevator*&gt; elevators() const {
+        std::vector&lt;Elevator*&gt; out;
+        for (const auto&amp; car : elevators_) out.push_back(car.get());
+        return out;
+    }
+
+    // Any thread: check the button exists, then queue it. Never touches a car.
+    void submit(std::shared_ptr&lt;const Request&gt; r) {
+        r-&gt;check(minFloor_, maxFloor_, (int)elevators_.size());
+        LockGuard g(mu_);
+        inbox_.push_back(r);
+    }
+
+    // One time step: run queued commands, retry unassigned calls, then move every car one step.
+    void tick() {
+        time_++;
+        std::deque&lt;std::shared_ptr&lt;const Request&gt;&gt; batch;
+        {
+            LockGuard g(mu_);
+            batch.swap(inbox_);                            // take everything queued so far; lock only for the swap
+        }
+        for (const auto&amp; r : batch) r-&gt;execute(*this);
+        std::deque&lt;HallCall&gt; retry;
+        retry.swap(unassigned_);
+        for (const HallCall&amp; call : retry) assignHallCall(call);
+        for (const auto&amp; car : elevators_) car-&gt;tick(time_);
+    }
+
+    bool allIdle() {
+        {
+            LockGuard g(mu_);
+            if (!inbox_.empty()) return false;
+        }
+        if (!unassigned_.empty()) return false;
+        for (const auto&amp; car : elevators_) if (car-&gt;busy()) return false;
+        return true;
+    }
+
+    int runUntilIdle(int maxTicks) {
+        int start = time_;
+        do {
+            if (time_ - start &gt;= maxTicks) throw std::logic_error("still busy after " + std::to_string(maxTicks) + " ticks");
+            tick();
+        } while (!allIdle());
+        return time_ - start;
+    }
+
+    // ---- called by the commands, on the controller thread ----
+    void assignHallCall(const HallCall&amp; call) {
+        std::vector&lt;Elevator*&gt; candidates;
+        for (const auto&amp; car : elevators_) if (car-&gt;acceptsNewCalls()) candidates.push_back(car.get());
+        Elevator* chosen = dispatch_.choose(candidates, call);
+        if (chosen == nullptr) { unassigned_.push_back(call); return; }   // every car is out of service: wait
+        chosen-&gt;addHallCall(call);
+        for (ElevatorListener* l : listeners_) l-&gt;onDispatch(time_, call, *chosen);
+    }
+    Elevator&amp; elevator(int id) { return *elevators_[id - 1]; }
+
+private:
+    int minFloor_, maxFloor_;
+    const DispatchStrategy&amp; dispatch_;
+    std::vector&lt;std::unique_ptr&lt;Elevator&gt;&gt; elevators_;
+    Mutex mu_;                                             // guards inbox_ only
+    std::deque&lt;std::shared_ptr&lt;const Request&gt;&gt; inbox_;
+    std::deque&lt;HallCall&gt; unassigned_;                      // no car could take it yet: retry, never drop
+    std::vector&lt;ElevatorListener*&gt; listeners_;
+    int time_ = 0;
+};
+
+void HallCall::execute(ElevatorController&amp; c) const { c.assignHallCall(*this); }
+void CarCall::execute(ElevatorController&amp; c) const { c.elevator(elevatorId).addCarCall(floor); }
+
+// Small helpers so a press reads like the Java and Go versions.
+static std::shared_ptr&lt;const Request&gt; hallCall(int f, Direction d) { return std::make_shared&lt;HallCall&gt;(f, d); }
+static std::shared_ptr&lt;const Request&gt; carCall(int id, int f) { return std::make_shared&lt;CarCall&gt;(id, f); }</code></pre>
+    </div>
+  </div>
+  

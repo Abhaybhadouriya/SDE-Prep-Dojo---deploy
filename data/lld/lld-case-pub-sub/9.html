@@ -1,0 +1,1056 @@
+
+  <h2>Full code</h2>
+  <p>All three versions were compiled and run, and they print exactly the same output (shown after the tabs). Java is the main version, one file per class. Go puts the design in <code>pubsub.go</code> and the demo in <code>main.go</code>. C++ puts the design in <code>pubsub.h</code> and the demo in <code>main.cpp</code>. Files: <code>lld-code/lld-case-pub-sub/</code>.</p>
+  <ul>
+    <li><b>Java 21:</b> <code>javac -d out *.java &amp;&amp; java -cp out Main</code></li>
+    <li><b>Go:</b> <code>go run .</code> in the <code>go/</code> folder.</li>
+    <li><b>C++14:</b> <code>g++ -std=c++14 -O2 -Wall -Wextra -pthread main.cpp -o pubsub &amp;&amp; ./pubsub</code>. It needs <code>std::thread</code>. The old MinGW g++ 6.3 on Windows does not have it, so we built it with g++ 13 on Linux (WSL Ubuntu). It also ran clean under ThreadSanitizer, a tool that reports data races.</li>
+  </ul>
+  <div class="callout tip"><p><b>Read in this order</b> (the files are long; this is the 10-minute path):</p><ol><li><code>main</code> in the demo file: publish, consume, retry, dead letter, replay, and the checks.</li><li>The write path: <code>Broker.publish</code>, <code>Topic.publish</code> (the Partitioner picks a partition), <code>Partition.append</code>.</li><li>The read path: <code>ConsumerGroup.start</code>, <code>runWorker</code>, <code>deliver</code> (read, offsets, retries, DLQ). This is the heart.</li><li><code>KeyHashPartitioner</code> and <code>ExponentialBackoff</code>: the two strategies.</li><li>Skip on first read: <code>Message</code> and <code>Subscriber</code>.</li></ol></div>
+  <div class="bridge">
+    <h4>In real life</h4>
+    <p>A post office works like this code. The counter (Broker) takes every letter and sorts it by postcode (Partitioner) into a pigeonhole (Partition). Each delivery company (consumer group) has its own logbook of the last letter it took from each pigeonhole. One postman per pigeonhole keeps letters for one street in order. If a house never answers, the postman tries twice more, then sends the letter to the "return to sender" desk (DLQ) and moves on.</p>
+  </div>
+  <p>A few language words you will meet in the code:</p>
+  <ul>
+    <li><b><a href="{{BASE}}interview/glossary#lambda">Lambda</a></b> (Java <code>m -&gt; ...</code>, Go <code>func(m Message) error { ... }</code>, C++ <code>[&amp;](const Message&amp; m) { ... }</code>): a small function without a name, written right where it is used. The subscribers in the demo are lambdas.</li>
+    <li><b><code>record</code></b> (Java): a short way to write a class whose fields never change. Java writes the constructor, getters, <code>equals</code> and <code>toString</code> for you.</li>
+    <li><b><code>ReentrantLock</code> / <code>sync.Mutex</code> / <code>std::mutex</code></b>: a lock. Java's <code>lock()</code> ... <code>finally { unlock(); }</code> makes sure we unlock even on an error. Go uses <code>defer p.mu.Unlock()</code> (<code>defer</code> runs the line when the function returns). C++ uses <code>std::lock_guard</code>, which unlocks when it goes out of scope.</li>
+    <li><b><code>Condition</code></b> (Java) / <b><code>std::condition_variable</code></b> (C++): a condition variable. Go has no timed wait on <code>sync.Cond</code>, so the Go code uses a <b>channel</b> (a Go pipe between goroutines): every append closes the <code>grew</code> channel, which wakes everyone waiting on it.</li>
+    <li><b><code>AtomicLong</code> / <code>atomic.Int64</code> / <code>std::atomic&lt;long&gt;</code></b>: a number that many threads can read and change safely without a lock. <code>compareAndSet</code> (Go <code>CompareAndSwap</code>, C++ <code>compare_exchange_strong</code>) is the CAS step.</li>
+    <li><b><code>ConcurrentHashMap</code></b> (Java): a map that many threads can use at once. <code>computeIfAbsent</code> means "get it, or create it if missing", as one safe step.</li>
+    <li><b>Goroutine</b> (Go): a light thread, started with <code>go f()</code>. <code>sync.WaitGroup</code> waits until a set of goroutines has finished.</li>
+    <li><b>Interrupt</b> (Java): <code>t.interrupt()</code> wakes a thread that is sleeping or waiting, with an <code>InterruptedException</code>. Go closes a <code>done</code> channel instead; C++ wakes a condition variable.</li>
+  </ul>
+
+  <h3 id="code-design">1. The design: messages, partitions, topics, groups, broker</h3>
+  <p class="small">Files: <code>java/*.java</code> (all but Main), <code>go/pubsub.go</code>, <code>cpp/pubsub.h</code></p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p><b>Message.java</b></p>
+<pre><code class="language-java">/** One message in a partition. It never changes after it is made, so any thread may read it. */
+record Message(String topic, int partition, long offset, String key, String value) {
+    @Override
+    public String toString() {
+        return topic + "-" + partition + "@" + offset + " " + key + "=" + value;
+    }
+}</code></pre>
+      <p><b>Partition.java</b></p>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
+
+/** An append-only list of messages. Writers add at the end. Readers read by offset and never remove. */
+final class Partition {
+    private final String topic;
+    private final int id;
+    private final List&lt;Message&gt; log = new ArrayList&lt;&gt;();
+    private final ReentrantLock lock = new ReentrantLock();
+    private final Condition grew = lock.newCondition();   // "a new message arrived" signal
+
+    Partition(String topic, int id) {
+        this.topic = topic;
+        this.id = id;
+    }
+
+    int id() { return id; }
+
+    Message append(String key, String value) {
+        lock.lock();
+        try {
+            Message m = new Message(topic, id, log.size(), key, value);   // offset = position in the list
+            log.add(m);
+            grew.signalAll();                              // wake readers that wait at the end
+            return m;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Up to max messages from offset. If there is nothing new, wait up to timeoutMs for one. */
+    List&lt;Message&gt; read(long offset, int max, long timeoutMs) throws InterruptedException {
+        lock.lock();
+        try {
+            long nanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+            while (log.size() &lt;= offset) {                 // a loop, not an if: wake-ups can be early
+                if (nanos &lt;= 0) return List.of();
+                nanos = grew.awaitNanos(nanos);
+            }
+            int from = (int) offset;
+            int to = (int) Math.min(log.size(), offset + max);
+            return new ArrayList&lt;&gt;(log.subList(from, to)); // a copy: safe to use after we unlock
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    long endOffset() {
+        lock.lock();
+        try {
+            return log.size();
+        } finally {
+            lock.unlock();
+        }
+    }
+}</code></pre>
+      <p><b>Partitioner.java</b> and <b>KeyHashPartitioner.java</b></p>
+<pre><code class="language-java">/** Strategy: which partition a message goes to. */
+interface Partitioner {
+    int partitionFor(String key, int numPartitions);
+}</code></pre>
+<pre><code class="language-java">import java.util.concurrent.atomic.AtomicInteger;
+
+/** Same key -&gt; same partition, so one key keeps its order. No key -&gt; take turns (round robin). */
+final class KeyHashPartitioner implements Partitioner {
+    private final AtomicInteger next = new AtomicInteger();
+
+    /** A small hash that gives the same number in the Java, Go and C++ versions. */
+    static int stableHash(String s) {
+        int h = 0;
+        for (char c : s.toCharArray()) h = (h * 31 + c) &amp; 0x7fffffff;
+        return h;
+    }
+
+    @Override
+    public int partitionFor(String key, int numPartitions) {
+        if (key == null || key.isEmpty()) return Math.floorMod(next.getAndIncrement(), numPartitions);
+        return stableHash(key) % numPartitions;
+    }
+}</code></pre>
+      <p><b>RetryPolicy.java</b> and <b>ExponentialBackoff.java</b></p>
+<pre><code class="language-java">/** Strategy: how many times to try a delivery and how long to wait between tries. */
+interface RetryPolicy {
+    int maxAttempts();
+    long backoffMs(int failedAttempt);   // 1 = the wait after the first failure, 2 = after the second ...
+}</code></pre>
+<pre><code class="language-java">/** Wait base, then 2 x base, then 4 x base ... */
+final class ExponentialBackoff implements RetryPolicy {
+    private final int maxAttempts;
+    private final long baseMs;
+
+    ExponentialBackoff(int maxAttempts, long baseMs) {
+        if (maxAttempts &lt; 1) throw new IllegalArgumentException("maxAttempts must be &gt;= 1");
+        this.maxAttempts = maxAttempts;
+        this.baseMs = baseMs;
+    }
+
+    @Override public int maxAttempts() { return maxAttempts; }
+
+    @Override public long backoffMs(int failedAttempt) {
+        return baseMs &lt;&lt; (failedAttempt - 1);   // &lt;&lt; 1 doubles the number
+    }
+}</code></pre>
+      <p><b>Subscriber.java</b></p>
+<pre><code class="language-java">/** Observer: the consumer's callback. Throwing an exception means "I could not process it". */
+@FunctionalInterface
+interface Subscriber {
+    void onMessage(Message m) throws Exception;
+}</code></pre>
+      <p><b>Topic.java</b></p>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+/** A named set of partitions plus the rule (Partitioner) that picks one partition per message. */
+final class Topic {
+    private final String name;
+    private final List&lt;Partition&gt; partitions;
+    private final Partitioner partitioner;
+
+    Topic(String name, int numPartitions, Partitioner partitioner) {
+        if (numPartitions &lt; 1) throw new IllegalArgumentException("a topic needs at least 1 partition");
+        this.name = name;
+        this.partitioner = partitioner;
+        List&lt;Partition&gt; ps = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; numPartitions; i++) ps.add(new Partition(name, i));
+        this.partitions = Collections.unmodifiableList(ps);
+    }
+
+    String name() { return name; }
+    List&lt;Partition&gt; partitions() { return partitions; }
+
+    Message publish(String key, String value) {
+        int p = partitioner.partitionFor(key, partitions.size());
+        return partitions.get(p).append(key, value);
+    }
+}</code></pre>
+      <p><b>ConsumerGroup.java</b></p>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Consumers that share the work of one topic. Each partition gets exactly one member and one
+ * worker thread, so the messages of a partition are handled one at a time, in order.
+ * Every group keeps its own offsets, so every group sees every message (fan-out).
+ */
+final class ConsumerGroup {
+    private final String groupId;
+    private final Topic topic;
+    private final RetryPolicy retry;
+    private final Broker broker;                                // to send dead letters
+    private final Map&lt;String, Subscriber&gt; members = new LinkedHashMap&lt;&gt;();
+    private final Map&lt;Integer, AtomicLong&gt; nextOffset = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;Integer, String&gt; owner = new ConcurrentHashMap&lt;&gt;();
+    private final List&lt;Thread&gt; workers = new ArrayList&lt;&gt;();
+    private volatile boolean running;
+
+    final AtomicInteger delivered = new AtomicInteger();
+    final AtomicInteger retries = new AtomicInteger();
+    final AtomicInteger deadLettered = new AtomicInteger();
+
+    ConsumerGroup(String groupId, Topic topic, RetryPolicy retry, Broker broker) {
+        this.groupId = groupId;
+        this.topic = topic;
+        this.retry = retry;
+        this.broker = broker;
+        for (Partition p : topic.partitions()) nextOffset.put(p.id(), new AtomicLong(0));
+    }
+
+    synchronized void join(String memberName, Subscriber s) {
+        if (running) throw new IllegalStateException("join before start (rebalance is a follow-up)");
+        members.put(memberName, s);
+    }
+
+    /** Partition p goes to member p % n (round robin). Then start one worker thread per partition. */
+    synchronized void start() {
+        if (running) return;
+        if (members.isEmpty()) throw new IllegalStateException("group " + groupId + " has no members");
+        running = true;
+        List&lt;String&gt; names = new ArrayList&lt;&gt;(members.keySet());
+        for (Partition p : topic.partitions()) {
+            String name = names.get(p.id() % names.size());
+            owner.put(p.id(), name);
+            Subscriber s = members.get(name);
+            Thread t = new Thread(() -&gt; runWorker(p, s), groupId + "-p" + p.id());
+            t.setDaemon(true);
+            workers.add(t);
+            t.start();
+        }
+    }
+
+    private void runWorker(Partition p, Subscriber s) {
+        AtomicLong next = nextOffset.get(p.id());
+        while (running) {
+            List&lt;Message&gt; batch;
+            try {
+                batch = p.read(next.get(), 16, 50);            // wait at most 50 ms for new messages
+            } catch (InterruptedException e) {
+                return;                                       // stop() woke us up
+            }
+            for (Message m : batch) {
+                if (!running || next.get() != m.offset()) break;   // stopped, or someone called seek
+                if (!deliver(m, s)) return;                    // stopping: do not commit
+                next.compareAndSet(m.offset(), m.offset() + 1);    // commit AFTER the work is done
+            }
+        }
+    }
+
+    /** Try, wait, try again. After the last try, park the message in the DLQ and move on.
+     *  Returns false only when the group is stopping. */
+    private boolean deliver(Message m, Subscriber s) {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                s.onMessage(m);
+                delivered.incrementAndGet();
+                return true;
+            } catch (InterruptedException e) {
+                return false;                                  // stop() woke the subscriber
+            } catch (Exception e) {
+                if (attempt &gt;= retry.maxAttempts()) {
+                    deadLettered.incrementAndGet();
+                    broker.deadLetter(groupId, m, e.getMessage());
+                    return true;
+                }
+                retries.incrementAndGet();
+                try {
+                    Thread.sleep(retry.backoffMs(attempt));
+                } catch (InterruptedException ie) {
+                    return false;                              // stop() woke us from the wait
+                }
+            }
+        }
+    }
+
+    /** Replay or skip: move this group's position in one partition. */
+    void seek(int partition, long offset) {
+        AtomicLong next = nextOffset.get(partition);
+        if (next == null) throw new IllegalArgumentException("no partition " + partition);
+        next.set(offset);
+    }
+
+    /** How far behind the group is: messages written minus messages done, over all partitions. */
+    long lag() {
+        long lag = 0;
+        for (Partition p : topic.partitions()) lag += p.endOffset() - nextOffset.get(p.id()).get();
+        return lag;
+    }
+
+    Map&lt;Integer, String&gt; assignment() { return new TreeMap&lt;&gt;(owner); }
+
+    void stop() {
+        running = false;
+        for (Thread t : workers) t.interrupt();
+        for (Thread t : workers) {
+            try { t.join(1000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }
+    }
+}</code></pre>
+      <p><b>Broker.java</b></p>
+<pre><code class="language-java">import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+/** Facade: the one class callers use. Topics, publish, groups, dead letters, shutdown. */
+final class Broker {
+    private final Map&lt;String, Topic&gt; topics = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, ConsumerGroup&gt; groups = new ConcurrentHashMap&lt;&gt;();
+
+    Topic createTopic(String name, int partitions) {
+        return topics.computeIfAbsent(name, n -&gt; new Topic(n, partitions, new KeyHashPartitioner()));
+    }
+
+    Topic topic(String name) {
+        Topic t = topics.get(name);
+        if (t == null) throw new IllegalArgumentException("no topic " + name);
+        return t;
+    }
+
+    /** Never waits for consumers: it only adds the message to the end of one partition. */
+    Message publish(String topic, String key, String value) {
+        return topic(topic).publish(key, value);
+    }
+
+    ConsumerGroup group(String topic, String groupId, RetryPolicy retry) {
+        Topic t = topic(topic);
+        return groups.computeIfAbsent(topic + "/" + groupId, k -&gt; new ConsumerGroup(groupId, t, retry, this));
+    }
+
+    /** A message that keeps failing goes to "&lt;topic&gt;.dlq" with where it came from and why it failed. */
+    void deadLetter(String groupId, Message m, String reason) {
+        createTopic(m.topic() + ".dlq", 1)
+            .publish(groupId, m.value() + " (from " + m.topic() + "-" + m.partition() + "@" + m.offset()
+                     + ", " + reason + ")");
+    }
+
+    void shutdown() {
+        groups.values().forEach(ConsumerGroup::stop);
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p><b>pubsub.go</b></p>
+<pre><code class="language-go">// Kafka-lite in Go: topics split into partitions, consumer groups with their own offsets,
+// one goroutine per partition, retries with backoff and a dead-letter topic.
+// Go has no classes and no exceptions: we use structs with methods, interfaces, and error values.
+package main
+
+import (
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Message is one entry in a partition. Nobody changes it after it is made.
+type Message struct {
+	Topic     string
+	Partition int
+	Offset    int64
+	Key       string
+	Value     string
+}
+
+func (m Message) String() string {
+	return fmt.Sprintf("%s-%d@%d %s=%s", m.Topic, m.Partition, m.Offset, m.Key, m.Value)
+}
+
+// Partition is an append-only list. Writers add at the end; readers read by offset and never remove.
+type Partition struct {
+	topic string
+	id    int
+	mu    sync.Mutex
+	log   []Message
+	grew  chan struct{} // closed on every append: wakes every reader that waits
+}
+
+func NewPartition(topic string, id int) *Partition {
+	return &amp;Partition{topic: topic, id: id, grew: make(chan struct{})}
+}
+
+func (p *Partition) ID() int { return p.id }
+
+func (p *Partition) Append(key, value string) Message {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	m := Message{p.topic, p.id, int64(len(p.log)), key, value} // offset = position in the list
+	p.log = append(p.log, m)
+	close(p.grew) // wake the readers that wait at the end
+	p.grew = make(chan struct{})
+	return m
+}
+
+// Read returns up to max messages from offset. If there is nothing new, it waits up to timeout.
+func (p *Partition) Read(offset int64, max int, timeout time.Duration) []Message {
+	deadline := time.Now().Add(timeout)
+	for {
+		p.mu.Lock()
+		if offset &lt; int64(len(p.log)) {
+			end := offset + int64(max)
+			if end &gt; int64(len(p.log)) {
+				end = int64(len(p.log))
+			}
+			out := append([]Message(nil), p.log[offset:end]...) // a copy: safe after we unlock
+			p.mu.Unlock()
+			return out
+		}
+		wait := p.grew
+		p.mu.Unlock()
+		left := time.Until(deadline)
+		if left &lt;= 0 {
+			return nil
+		}
+		select { // a loop, not a single wait: check again after every wake-up
+		case &lt;-wait:
+		case &lt;-time.After(left):
+		}
+	}
+}
+
+func (p *Partition) EndOffset() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return int64(len(p.log))
+}
+
+// Partitioner (Strategy) decides which partition a message goes to.
+type Partitioner interface {
+	PartitionFor(key string, numPartitions int) int
+}
+
+// KeyHashPartitioner: same key -&gt; same partition, so one key keeps its order. No key -&gt; take turns.
+type KeyHashPartitioner struct{ next atomic.Int64 }
+
+// StableHash gives the same number in the Java, Go and C++ versions.
+func StableHash(s string) int {
+	var h uint32
+	for _, c := range []byte(s) {
+		h = (h*31 + uint32(c)) &amp; 0x7fffffff
+	}
+	return int(h)
+}
+
+func (k *KeyHashPartitioner) PartitionFor(key string, n int) int {
+	if key == "" {
+		return int((k.next.Add(1) - 1) % int64(n))
+	}
+	return StableHash(key) % n
+}
+
+// RetryPolicy (Strategy): how many tries, and how long to wait between them.
+type RetryPolicy interface {
+	MaxAttempts() int
+	BackoffMs(failedAttempt int) int64 // 1 = the wait after the first failure, 2 = after the second ...
+}
+
+// ExponentialBackoff waits base, then 2 x base, then 4 x base ...
+type ExponentialBackoff struct {
+	maxAttempts int
+	baseMs      int64
+}
+
+func NewExponentialBackoff(maxAttempts int, baseMs int64) (*ExponentialBackoff, error) {
+	if maxAttempts &lt; 1 {
+		return nil, errors.New("maxAttempts must be &gt;= 1")
+	}
+	return &amp;ExponentialBackoff{maxAttempts, baseMs}, nil
+}
+
+func (e *ExponentialBackoff) MaxAttempts() int { return e.maxAttempts }
+
+func (e *ExponentialBackoff) BackoffMs(failedAttempt int) int64 {
+	return e.baseMs &lt;&lt; (failedAttempt - 1) // &lt;&lt; 1 doubles the number
+}
+
+// Subscriber (Observer) is the consumer's callback. A non-nil error means "I could not process it".
+type Subscriber interface {
+	OnMessage(m Message) error
+}
+
+// SubscriberFunc lets a plain function be a Subscriber.
+type SubscriberFunc func(m Message) error
+
+func (f SubscriberFunc) OnMessage(m Message) error { return f(m) }
+
+// Topic is a named set of partitions plus the rule that picks one partition per message.
+type Topic struct {
+	name        string
+	partitions  []*Partition
+	partitioner Partitioner
+}
+
+func NewTopic(name string, n int, partitioner Partitioner) (*Topic, error) {
+	if n &lt; 1 {
+		return nil, errors.New("a topic needs at least 1 partition")
+	}
+	t := &amp;Topic{name: name, partitioner: partitioner}
+	for i := 0; i &lt; n; i++ {
+		t.partitions = append(t.partitions, NewPartition(name, i))
+	}
+	return t, nil
+}
+
+func (t *Topic) Name() string             { return t.name }
+func (t *Topic) Partitions() []*Partition { return t.partitions }
+
+func (t *Topic) Publish(key, value string) Message {
+	p := t.partitioner.PartitionFor(key, len(t.partitions))
+	return t.partitions[p].Append(key, value)
+}
+
+// ConsumerGroup: consumers that share the work of one topic. Each partition gets exactly one
+// member and one goroutine, so its messages are handled one at a time, in order.
+// Every group keeps its own offsets, so every group sees every message (fan-out).
+type ConsumerGroup struct {
+	groupID    string
+	topic      *Topic
+	retry      RetryPolicy
+	broker     *Broker // to send dead letters
+	mu         sync.Mutex
+	names      []string // members in join order
+	members    map[string]Subscriber
+	owner      map[int]string
+	nextOffset []atomic.Int64 // one position per partition
+	running    atomic.Bool
+	done       chan struct{} // closed by Stop: tells every goroutine to finish
+	stopOnce   sync.Once
+	wg         sync.WaitGroup
+
+	Delivered, Retries, DeadLettered atomic.Int64
+}
+
+func newConsumerGroup(id string, t *Topic, retry RetryPolicy, b *Broker) *ConsumerGroup {
+	return &amp;ConsumerGroup{groupID: id, topic: t, retry: retry, broker: b,
+		members: map[string]Subscriber{}, owner: map[int]string{},
+		nextOffset: make([]atomic.Int64, len(t.partitions)), done: make(chan struct{})}
+}
+
+func (g *ConsumerGroup) Join(name string, s Subscriber) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.running.Load() {
+		return errors.New("join before start (rebalance is a follow-up)")
+	}
+	if _, ok := g.members[name]; !ok {
+		g.names = append(g.names, name)
+	}
+	g.members[name] = s
+	return nil
+}
+
+// Start gives partition p to member p % n (round robin), then starts one goroutine per partition.
+func (g *ConsumerGroup) Start() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.running.Load() {
+		return nil
+	}
+	if len(g.names) == 0 {
+		return fmt.Errorf("group %s has no members", g.groupID)
+	}
+	g.running.Store(true)
+	for _, p := range g.topic.partitions {
+		name := g.names[p.id%len(g.names)]
+		g.owner[p.id] = name
+		g.wg.Add(1)
+		go g.runWorker(p, g.members[name])
+	}
+	return nil
+}
+
+func (g *ConsumerGroup) runWorker(p *Partition, s Subscriber) {
+	defer g.wg.Done()
+	next := &amp;g.nextOffset[p.id]
+	for g.running.Load() {
+		for _, m := range p.Read(next.Load(), 16, 50*time.Millisecond) { // wait at most 50 ms
+			if !g.running.Load() || next.Load() != m.Offset {
+				break // stopped, or someone called Seek
+			}
+			if !g.deliver(m, s) {
+				return // stopping: do not commit
+			}
+			next.CompareAndSwap(m.Offset, m.Offset+1) // commit AFTER the work is done
+		}
+	}
+}
+
+// deliver tries, waits, tries again. After the last try it parks the message in the DLQ and
+// moves on. It returns false only when the group is stopping.
+func (g *ConsumerGroup) deliver(m Message, s Subscriber) bool {
+	for attempt := 1; ; attempt++ {
+		err := s.OnMessage(m)
+		if err == nil {
+			g.Delivered.Add(1)
+			return true
+		}
+		if attempt &gt;= g.retry.MaxAttempts() {
+			g.DeadLettered.Add(1)
+			g.broker.DeadLetter(g.groupID, m, err.Error())
+			return true
+		}
+		g.Retries.Add(1)
+		select {
+		case &lt;-time.After(time.Duration(g.retry.BackoffMs(attempt)) * time.Millisecond):
+		case &lt;-g.done:
+			return false // Stop woke us from the wait
+		}
+	}
+}
+
+// Seek moves this group's position in one partition: replay (go back) or skip (go forward).
+func (g *ConsumerGroup) Seek(partition int, offset int64) error {
+	if partition &lt; 0 || partition &gt;= len(g.nextOffset) {
+		return fmt.Errorf("no partition %d", partition)
+	}
+	g.nextOffset[partition].Store(offset)
+	return nil
+}
+
+// Lag is how far behind the group is: messages written minus messages done, over all partitions.
+func (g *ConsumerGroup) Lag() int64 {
+	var lag int64
+	for _, p := range g.topic.partitions {
+		lag += p.EndOffset() - g.nextOffset[p.id].Load()
+	}
+	return lag
+}
+
+// Assignment returns "partition -&gt; member" pairs, sorted by partition.
+func (g *ConsumerGroup) Assignment() [][2]string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	ids := make([]int, 0, len(g.owner))
+	for id := range g.owner {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+	out := [][2]string{}
+	for _, id := range ids {
+		out = append(out, [2]string{fmt.Sprint(id), g.owner[id]})
+	}
+	return out
+}
+
+func (g *ConsumerGroup) Stop() {
+	g.stopOnce.Do(func() {
+		g.running.Store(false)
+		close(g.done)
+	})
+	g.wg.Wait()
+}
+
+// Broker is the Facade: the one type callers use.
+type Broker struct {
+	mu     sync.Mutex
+	topics map[string]*Topic
+	groups map[string]*ConsumerGroup
+}
+
+func NewBroker() *Broker {
+	return &amp;Broker{topics: map[string]*Topic{}, groups: map[string]*ConsumerGroup{}}
+}
+
+// CreateTopic makes the topic, or returns it if it already exists.
+func (b *Broker) CreateTopic(name string, n int) (*Topic, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if t, ok := b.topics[name]; ok {
+		return t, nil
+	}
+	t, err := NewTopic(name, n, &amp;KeyHashPartitioner{})
+	if err != nil {
+		return nil, err
+	}
+	b.topics[name] = t
+	return t, nil
+}
+
+func (b *Broker) Topic(name string) (*Topic, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	t, ok := b.topics[name]
+	if !ok {
+		return nil, fmt.Errorf("no topic %s", name)
+	}
+	return t, nil
+}
+
+// Publish never waits for consumers: it only adds the message to the end of one partition.
+func (b *Broker) Publish(topic, key, value string) (Message, error) {
+	t, err := b.Topic(topic)
+	if err != nil {
+		return Message{}, err
+	}
+	return t.Publish(key, value), nil
+}
+
+func (b *Broker) Group(topic, groupID string, retry RetryPolicy) (*ConsumerGroup, error) {
+	t, err := b.Topic(topic)
+	if err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key := topic + "/" + groupID
+	if g, ok := b.groups[key]; ok {
+		return g, nil
+	}
+	g := newConsumerGroup(groupID, t, retry, b)
+	b.groups[key] = g
+	return g, nil
+}
+
+// DeadLetter: a message that keeps failing goes to "&lt;topic&gt;.dlq" with where it came from and why.
+func (b *Broker) DeadLetter(groupID string, m Message, reason string) {
+	t, _ := b.CreateTopic(m.Topic+".dlq", 1) // 1 partition never fails
+	t.Publish(groupID, fmt.Sprintf("%s (from %s-%d@%d, %s)", m.Value, m.Topic, m.Partition, m.Offset, reason))
+}
+
+func (b *Broker) Shutdown() {
+	b.mu.Lock()
+	groups := make([]*ConsumerGroup, 0, len(b.groups))
+	for _, g := range b.groups {
+		groups = append(groups, g)
+	}
+	b.mu.Unlock()
+	for _, g := range groups {
+		g.Stop()
+	}
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p><b>pubsub.h</b></p>
+<pre><code class="language-cpp">// Kafka-lite in C++14: topics split into partitions, consumer groups with their own offsets,
+// one worker thread per partition, retries with backoff and a dead-letter topic.
+// Needs std::thread: build with g++ -std=c++14 -pthread on Linux / WSL
+// (MinGW.org g++ 6.3 on Windows has no std::thread).
+#pragma once
+#include &lt;atomic&gt;
+#include &lt;chrono&gt;
+#include &lt;condition_variable&gt;
+#include &lt;cstdint&gt;
+#include &lt;functional&gt;
+#include &lt;map&gt;
+#include &lt;memory&gt;
+#include &lt;mutex&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;thread&gt;
+#include &lt;vector&gt;
+
+// One message in a partition. Nobody changes it after it is made.
+struct Message {
+    std::string topic;
+    int partition;
+    long offset;
+    std::string key, value;
+    std::string str() const {
+        return topic + "-" + std::to_string(partition) + "@" + std::to_string(offset) + " " + key + "=" + value;
+    }
+};
+
+// An append-only list. Writers add at the end; readers read by offset and never remove.
+class Partition {
+public:
+    Partition(std::string topic, int id) : topic_(std::move(topic)), id_(id) {}
+    int id() const { return id_; }
+
+    Message append(const std::string&amp; key, const std::string&amp; value) {
+        std::lock_guard&lt;std::mutex&gt; lk(m_);
+        Message msg{topic_, id_, static_cast&lt;long&gt;(log_.size()), key, value};   // offset = position
+        log_.push_back(msg);
+        grew_.notify_all();                          // wake readers that wait at the end
+        return msg;
+    }
+
+    // Up to max messages from offset. If there is nothing new, wait up to timeoutMs for one.
+    std::vector&lt;Message&gt; read(long offset, size_t max, int timeoutMs) {
+        std::unique_lock&lt;std::mutex&gt; lk(m_);
+        // wait_for with a condition re-checks it after every wake-up (wake-ups can be early)
+        grew_.wait_for(lk, std::chrono::milliseconds(timeoutMs),
+                       [&amp;] { return static_cast&lt;long&gt;(log_.size()) &gt; offset; });
+        std::vector&lt;Message&gt; out;
+        for (size_t i = offset; i &lt; log_.size() &amp;&amp; out.size() &lt; max; ++i) out.push_back(log_[i]);
+        return out;                                  // a copy: safe to use after we unlock
+    }
+
+    long endOffset() {
+        std::lock_guard&lt;std::mutex&gt; lk(m_);
+        return static_cast&lt;long&gt;(log_.size());
+    }
+
+private:
+    std::string topic_;
+    int id_;
+    std::vector&lt;Message&gt; log_;
+    std::mutex m_;
+    std::condition_variable grew_;                   // "a new message arrived" signal
+};
+
+// Strategy: which partition a message goes to.
+class Partitioner {
+public:
+    virtual ~Partitioner() = default;
+    virtual int partitionFor(const std::string&amp; key, int numPartitions) = 0;
+};
+
+// A small hash that gives the same number in the Java, Go and C++ versions.
+inline int stableHash(const std::string&amp; s) {
+    uint32_t h = 0;                                  // unsigned: overflow wraps safely
+    for (char c : s) h = (h * 31 + static_cast&lt;unsigned char&gt;(c)) &amp; 0x7fffffff;
+    return static_cast&lt;int&gt;(h);
+}
+
+// Same key -&gt; same partition, so one key keeps its order. No key -&gt; take turns (round robin).
+class KeyHashPartitioner : public Partitioner {
+public:
+    int partitionFor(const std::string&amp; key, int n) override {
+        if (key.empty()) return static_cast&lt;int&gt;(next_++ % n);
+        return stableHash(key) % n;
+    }
+private:
+    std::atomic&lt;unsigned&gt; next_{0};
+};
+
+// Strategy: how many times to try a delivery and how long to wait between tries.
+class RetryPolicy {
+public:
+    virtual ~RetryPolicy() = default;
+    virtual int maxAttempts() const = 0;
+    virtual long backoffMs(int failedAttempt) const = 0;   // 1 = the wait after the first failure ...
+};
+
+// Wait base, then 2 x base, then 4 x base ...
+class ExponentialBackoff : public RetryPolicy {
+public:
+    ExponentialBackoff(int maxAttempts, long baseMs) : maxAttempts_(maxAttempts), baseMs_(baseMs) {
+        if (maxAttempts &lt; 1) throw std::invalid_argument("maxAttempts must be &gt;= 1");
+    }
+    int maxAttempts() const override { return maxAttempts_; }
+    long backoffMs(int failedAttempt) const override { return baseMs_ &lt;&lt; (failedAttempt - 1); }
+private:
+    int maxAttempts_;
+    long baseMs_;
+};
+
+// Observer: the consumer's callback. Throwing an exception means "I could not process it".
+using Subscriber = std::function&lt;void(const Message&amp;)&gt;;
+
+// A named set of partitions plus the rule that picks one partition per message.
+class Topic {
+public:
+    Topic(std::string name, int n, std::unique_ptr&lt;Partitioner&gt; partitioner)
+        : name_(std::move(name)), partitioner_(std::move(partitioner)) {
+        if (n &lt; 1) throw std::invalid_argument("a topic needs at least 1 partition");
+        for (int i = 0; i &lt; n; ++i) parts_.emplace_back(new Partition(name_, i));
+    }
+    const std::string&amp; name() const { return name_; }
+    const std::vector&lt;std::unique_ptr&lt;Partition&gt;&gt;&amp; partitions() const { return parts_; }
+    Message publish(const std::string&amp; key, const std::string&amp; value) {
+        int p = partitioner_-&gt;partitionFor(key, static_cast&lt;int&gt;(parts_.size()));
+        return parts_[p]-&gt;append(key, value);
+    }
+private:
+    std::string name_;
+    std::unique_ptr&lt;Partitioner&gt; partitioner_;
+    std::vector&lt;std::unique_ptr&lt;Partition&gt;&gt; parts_;
+};
+
+class Broker;
+
+// Consumers that share the work of one topic. Each partition gets exactly one member and one
+// worker thread, so its messages are handled one at a time, in order.
+// Every group keeps its own offsets, so every group sees every message (fan-out).
+class ConsumerGroup {
+public:
+    ConsumerGroup(std::string id, Topic&amp; t, std::shared_ptr&lt;RetryPolicy&gt; r, Broker&amp; b)
+        : id_(std::move(id)), topic_(t), retry_(std::move(r)), broker_(b), next_(t.partitions().size()) {
+        for (auto&amp; n : next_) n = 0;
+    }
+    ~ConsumerGroup() { stop(); }
+
+    void join(const std::string&amp; name, Subscriber s) {
+        std::lock_guard&lt;std::mutex&gt; lk(m_);
+        if (running_) throw std::logic_error("join before start (rebalance is a follow-up)");
+        if (!members_.count(name)) names_.push_back(name);
+        members_[name] = std::move(s);
+    }
+
+    // Partition p goes to member p % n (round robin). Then start one worker thread per partition.
+    void start() {
+        std::lock_guard&lt;std::mutex&gt; lk(m_);
+        if (running_) return;
+        if (names_.empty()) throw std::logic_error("group " + id_ + " has no members");
+        running_ = true;
+        for (auto&amp; p : topic_.partitions()) {
+            const std::string&amp; name = names_[p-&gt;id() % names_.size()];
+            owner_[p-&gt;id()] = name;
+            Partition* part = p.get();
+            Subscriber* sub = &amp;members_[name];
+            workers_.emplace_back([this, part, sub] { runWorker(*part, *sub); });
+        }
+    }
+
+    void stop() {
+        {
+            std::lock_guard&lt;std::mutex&gt; lk(m_);
+            running_ = false;
+        }
+        stopped_.notify_all();                       // wake workers that wait in a backoff
+        for (auto&amp; t : workers_) if (t.joinable()) t.join();
+        workers_.clear();
+    }
+
+    // Replay or skip: move this group's position in one partition.
+    void seek(int partition, long offset) {
+        if (partition &lt; 0 || partition &gt;= static_cast&lt;int&gt;(next_.size()))
+            throw std::invalid_argument("no partition " + std::to_string(partition));
+        next_[partition] = offset;
+    }
+
+    // How far behind the group is: messages written minus messages done, over all partitions.
+    long lag() {
+        long lag = 0;
+        for (auto&amp; p : topic_.partitions()) lag += p-&gt;endOffset() - next_[p-&gt;id()];
+        return lag;
+    }
+
+    std::map&lt;int, std::string&gt; assignment() {
+        std::lock_guard&lt;std::mutex&gt; lk(m_);
+        return owner_;
+    }
+
+    std::atomic&lt;int&gt; delivered{0}, retries{0}, deadLettered{0};
+
+private:
+    void runWorker(Partition&amp; p, Subscriber&amp; s) {
+        std::atomic&lt;long&gt;&amp; next = next_[p.id()];
+        while (running_) {
+            for (const Message&amp; m : p.read(next, 16, 50)) {          // wait at most 50 ms
+                if (!running_ || next != m.offset) break;            // stopped, or someone called seek
+                if (!deliver(m, s)) return;                          // stopping: do not commit
+                long expected = m.offset;
+                next.compare_exchange_strong(expected, m.offset + 1);   // commit AFTER the work is done
+            }
+        }
+    }
+
+    bool deliver(const Message&amp; m, Subscriber&amp; s);   // after Broker: it calls broker_.deadLetter
+
+    // Sleep for ms, but wake early if stop() is called. Returns false when stopping.
+    bool pause(long ms) {
+        std::unique_lock&lt;std::mutex&gt; lk(m_);
+        return !stopped_.wait_for(lk, std::chrono::milliseconds(ms), [this] { return !running_; });
+    }
+
+    std::string id_;
+    Topic&amp; topic_;
+    std::shared_ptr&lt;RetryPolicy&gt; retry_;
+    Broker&amp; broker_;
+    std::vector&lt;std::atomic&lt;long&gt;&gt; next_;            // one position per partition
+    std::mutex m_;                                   // guards members, owner and the stop signal
+    std::condition_variable stopped_;
+    std::vector&lt;std::string&gt; names_;                 // members in join order
+    std::map&lt;std::string, Subscriber&gt; members_;
+    std::map&lt;int, std::string&gt; owner_;
+    std::vector&lt;std::thread&gt; workers_;
+    std::atomic&lt;bool&gt; running_{false};
+};
+
+// Facade: the one class callers use. Topics, publish, groups, dead letters, shutdown.
+class Broker {
+public:
+    ~Broker() { shutdown(); }                         // stop the threads before topics go away
+
+    Topic&amp; createTopic(const std::string&amp; name, int n) {
+        std::lock_guard&lt;std::mutex&gt; lk(m_);
+        auto it = topics_.find(name);
+        if (it == topics_.end()) {
+            std::unique_ptr&lt;Partitioner&gt; rule(new KeyHashPartitioner());
+            it = topics_.emplace(name, std::unique_ptr&lt;Topic&gt;(new Topic(name, n, std::move(rule)))).first;
+        }
+        return *it-&gt;second;
+    }
+
+    Topic&amp; topic(const std::string&amp; name) {
+        std::lock_guard&lt;std::mutex&gt; lk(m_);
+        auto it = topics_.find(name);
+        if (it == topics_.end()) throw std::invalid_argument("no topic " + name);
+        return *it-&gt;second;
+    }
+
+    // Never waits for consumers: it only adds the message to the end of one partition.
+    Message publish(const std::string&amp; topicName, const std::string&amp; key, const std::string&amp; value) {
+        return topic(topicName).publish(key, value);
+    }
+
+    ConsumerGroup&amp; group(const std::string&amp; topicName, const std::string&amp; groupId,
+                         std::shared_ptr&lt;RetryPolicy&gt; retry) {
+        Topic&amp; t = topic(topicName);
+        std::lock_guard&lt;std::mutex&gt; lk(m_);
+        auto&amp; g = groups_[topicName + "/" + groupId];
+        if (!g) g.reset(new ConsumerGroup(groupId, t, std::move(retry), *this));
+        return *g;
+    }
+
+    // A message that keeps failing goes to "&lt;topic&gt;.dlq" with where it came from and why it failed.
+    void deadLetter(const std::string&amp; groupId, const Message&amp; m, const std::string&amp; reason) {
+        createTopic(m.topic + ".dlq", 1).publish(groupId, m.value + " (from " + m.topic + "-" +
+            std::to_string(m.partition) + "@" + std::to_string(m.offset) + ", " + reason + ")");
+    }
+
+    void shutdown() {
+        std::vector&lt;ConsumerGroup*&gt; all;
+        {
+            std::lock_guard&lt;std::mutex&gt; lk(m_);
+            for (auto&amp; g : groups_) all.push_back(g.second.get());
+        }
+        for (ConsumerGroup* g : all) g-&gt;stop();
+    }
+
+private:
+    std::mutex m_;
+    std::map&lt;std::string, std::unique_ptr&lt;Topic&gt;&gt; topics_;
+    std::map&lt;std::string, std::unique_ptr&lt;ConsumerGroup&gt;&gt; groups_;   // declared last: destroyed first
+};
+
+// Try, wait, try again. After the last try, park the message in the DLQ and move on.
+// Returns false only when the group is stopping.
+inline bool ConsumerGroup::deliver(const Message&amp; m, Subscriber&amp; s) {
+    for (int attempt = 1;; ++attempt) {
+        try {
+            s(m);
+            ++delivered;
+            return true;
+        } catch (const std::exception&amp; e) {
+            if (attempt &gt;= retry_-&gt;maxAttempts()) {
+                ++deadLettered;
+                broker_.deadLetter(id_, m, e.what());
+                return true;
+            }
+            ++retries;
+            if (!pause(retry_-&gt;backoffMs(attempt))) return false;   // stop() woke us from the wait
+        }
+    }
+}</code></pre>
+    </div>
+  </div>
+  

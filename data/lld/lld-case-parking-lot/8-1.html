@@ -1,0 +1,1016 @@
+<h3>Part 2: the service and the demo</h3>
+  <p>The front desk (<code>ParkingLot</code>), the display board, and the driver program that runs every feature and checks the numbers.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p><b>ParkingLot.java</b> - Level (free sets), ParkingLot (the service), DisplayBoard (an observer).</p>
+<pre><code class="language-java">import java.time.Duration;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.EnumMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListSet;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicLong;
+
+// One floor. Free spots are kept per size in a concurrent sorted set:
+// pollFirst() removes the nearest free spot atomically, so two threads can never get the same spot.
+final class Level {
+    private final int number;
+    private final Map&lt;SpotSize, ConcurrentSkipListSet&lt;ParkingSpot&gt;&gt; free = new EnumMap&lt;&gt;(SpotSize.class);
+    private final Map&lt;SpotSize, Integer&gt; capacity = new EnumMap&lt;&gt;(SpotSize.class);
+
+    Level(int number, int small, int medium, int large) {
+        this.number = number;
+        for (SpotSize s : SpotSize.values()) free.put(s, new ConcurrentSkipListSet&lt;&gt;());
+        int next = 1;
+        next = addSpots(SpotSize.SMALL, small, next);
+        next = addSpots(SpotSize.MEDIUM, medium, next);
+        addSpots(SpotSize.LARGE, large, next);
+    }
+
+    private int addSpots(SpotSize size, int count, int next) {
+        capacity.put(size, count);
+        for (int i = 0; i &lt; count; i++) free.get(size).add(new ParkingSpot(number, next++, size));
+        return next;
+    }
+
+    int number() { return number; }
+    // find and take the nearest free spot in ONE atomic step
+    Optional&lt;ParkingSpot&gt; tryTake(SpotSize size) {
+        ParkingSpot spot = free.get(size).pollFirst();   // removes the smallest number; null if none is free
+        return Optional.ofNullable(spot);
+    }
+
+    void release(ParkingSpot spot) {
+        if (!free.get(spot.size()).add(spot)) throw new IllegalStateException("spot released twice: " + spot.id());
+    }
+
+    int freeCount(SpotSize size) { return free.get(size).size(); }
+    int capacity(SpotSize size) { return capacity.get(size); }
+}
+
+// The service the gates talk to. Plain class, created once by main and passed around (no global Singleton).
+final class ParkingLot {
+    private final List&lt;Level&gt; levels;
+    private volatile SpotAllocationStrategy allocation;
+    private volatile FeeStrategy pricing;
+    private final ConcurrentHashMap&lt;String, Ticket&gt; activeTickets = new ConcurrentHashMap&lt;&gt;();
+    private final ConcurrentHashMap&lt;String, String&gt; ticketByPlate = new ConcurrentHashMap&lt;&gt;();
+    private final AtomicLong ticketSeq = new AtomicLong();
+    private final List&lt;ParkingEventListener&gt; listeners = new CopyOnWriteArrayList&lt;&gt;();
+
+    ParkingLot(List&lt;Level&gt; levels, SpotAllocationStrategy allocation, FeeStrategy pricing) {
+        this.levels = List.copyOf(levels);
+        this.allocation = allocation;
+        this.pricing = pricing;
+    }
+
+    void setAllocation(SpotAllocationStrategy s) { this.allocation = s; }
+    void setPricing(FeeStrategy p) { this.pricing = p; }
+    void addListener(ParkingEventListener l) { listeners.add(l); }
+
+    Ticket park(Vehicle vehicle, LocalDateTime at) {
+        String ticketId = "T" + ticketSeq.incrementAndGet();
+        // claim the plate first: the same car cannot be inside twice
+        if (ticketByPlate.putIfAbsent(vehicle.plate(), ticketId) != null)
+            throw new IllegalStateException(vehicle.plate() + " is already parked");
+        Optional&lt;ParkingSpot&gt; spot = allocation.allocate(levels, vehicle);
+        if (spot.isEmpty()) {
+            ticketByPlate.remove(vehicle.plate(), ticketId);   // undo the claim
+            throw new LotFullException("no free spot for " + vehicle.type() + " " + vehicle.plate());
+        }
+        Ticket ticket = new Ticket(ticketId, vehicle, spot.get(), at);
+        activeTickets.put(ticketId, ticket);
+        for (ParkingEventListener l : listeners) l.onParked(ticket);   // tell every listener
+        return ticket;
+    }
+
+    Receipt unpark(String ticketId, LocalDateTime at) {
+        Ticket ticket = activeTickets.get(ticketId);
+        if (ticket == null) throw new InvalidTicketException("unknown or already used ticket " + ticketId);
+        if (at.isBefore(ticket.entry())) throw new IllegalArgumentException("exit time is before entry time");
+        // remove(key, value) is atomic: if two exits race with one ticket, only one wins
+        if (!activeTickets.remove(ticketId, ticket))
+            throw new InvalidTicketException("ticket " + ticketId + " was already used");
+        long fee = pricing.fee(ticket.vehicle().type(), ticket.entry(), at);
+        long minutes = Duration.between(ticket.entry(), at).toMinutes();
+        levels.get(ticket.spot().level() - 1).release(ticket.spot());
+        ticketByPlate.remove(ticket.vehicle().plate(), ticketId);
+        Receipt receipt = new Receipt(ticket, at, minutes, fee);
+        for (ParkingEventListener l : listeners) l.onLeft(receipt);
+        return receipt;
+    }
+
+    Map&lt;SpotSize, Integer&gt; freeSpots() {
+        Map&lt;SpotSize, Integer&gt; out = new EnumMap&lt;&gt;(SpotSize.class);
+        for (SpotSize s : SpotSize.values()) {
+            int n = 0;
+            for (Level l : levels) n += l.freeCount(s);
+            out.put(s, n);
+        }
+        return out;
+    }
+
+    List&lt;Ticket&gt; activeTickets() {
+        List&lt;Ticket&gt; list = new ArrayList&lt;&gt;(activeTickets.values());
+        list.sort((a, b) -&gt; a.spot().id().compareTo(b.spot().id()));
+        return Collections.unmodifiableList(list);
+    }
+
+    String allocationName() { return allocation.name(); }
+    String pricingName() { return pricing.name(); }
+}
+
+// Observer example: an entrance display that shows free spots per size
+final class DisplayBoard implements ParkingEventListener {
+    private final ParkingLot lot;
+    private volatile String text = "";
+    DisplayBoard(ParkingLot lot) { this.lot = lot; }
+
+    public void onParked(Ticket t) { refresh(); }
+    public void onLeft(Receipt r) { refresh(); }
+    private void refresh() { text = "FREE " + lot.freeSpots(); }
+    String text() { return text; }
+}</code></pre>
+      <p><b>Main.java</b> - the demo driver with checks and the 200-cars concurrency test.</p>
+<pre><code class="language-java">import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class Main {
+    static int checks = 0;
+
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError("FAILED: " + what);
+        checks++;
+    }
+
+    static void expectThrows(Class&lt;? extends RuntimeException&gt; type, Runnable r, String what) {
+        try {
+            r.run();
+        } catch (RuntimeException e) {
+            check(type.isInstance(e), what + " (got " + e.getClass().getSimpleName() + ")");
+            System.out.println("  rejected as expected: " + e.getMessage());
+            return;
+        }
+        throw new AssertionError("FAILED: expected " + type.getSimpleName() + " for " + what);
+    }
+
+    static LocalDateTime at(int h, int m) { return LocalDateTime.of(2026, 11, 23, h, m); }
+
+    public static void main(String[] args) throws Exception {
+        Map&lt;VehicleType, Long&gt; rates = Map.of(VehicleType.MOTORCYCLE, 10L, VehicleType.CAR, 20L, VehicleType.TRUCK, 50L);
+        // L1: spots 1 small, 2-3 medium, 4 large.  L2: 1-2 small, 3-4 medium, 5 large.
+        List&lt;Level&gt; levels = List.of(new Level(1, 1, 2, 1), new Level(2, 2, 2, 1));
+        ParkingLot lot = new ParkingLot(levels, new NearestFirstAllocation(), FeeStrategyFactory.create("hourly", rates));
+        DisplayBoard board = new DisplayBoard(lot);
+        lot.addListener(board);
+
+        System.out.println("== 1. park with " + lot.allocationName() + " ==");
+        Ticket bike = lot.park(VehicleFactory.create("motorcycle", "ka01-b1"), at(9, 0));
+        Ticket c1 = lot.park(VehicleFactory.create("car", "ka01-c1"), at(9, 10));
+        Ticket c2 = lot.park(VehicleFactory.create("car", "ka01-c2"), at(9, 15));
+        Ticket c3 = lot.park(VehicleFactory.create("car", "ka01-c3"), at(9, 20));
+        for (Ticket t : List.of(bike, c1, c2, c3)) System.out.println("  " + t.id() + " " + t.vehicle().plate() + " -&gt; " + t.spot());
+        check(bike.spot().id().equals("L1-1"), "bike takes the small spot on L1");
+        check(c3.spot().id().equals("L1-4"), "nearest-first puts the 3rd car in L1's LARGE spot");
+        System.out.println("  board: " + board.text());
+
+        System.out.println("== 2. switch allocation to best-fit ==");
+        lot.setAllocation(new BestFitAllocation());
+        Ticket c4 = lot.park(VehicleFactory.create("car", "ka01-c4"), at(9, 30));
+        Ticket truck = lot.park(VehicleFactory.create("truck", "ka01-t1"), at(9, 40));
+        System.out.println("  " + c4.id() + " " + c4.vehicle().plate() + " -&gt; " + c4.spot());
+        System.out.println("  " + truck.id() + " " + truck.vehicle().plate() + " -&gt; " + truck.spot());
+        check(c4.spot().id().equals("L2-3"), "best-fit gives the car a MEDIUM spot on L2");
+        check(truck.spot().id().equals("L2-5"), "truck gets the only free LARGE spot");
+
+        System.out.println("== 3. invalid operations ==");
+        expectThrows(LotFullException.class, () -&gt; lot.park(VehicleFactory.create("truck", "ka01-t2"), at(9, 45)), "no large spot left");
+        expectThrows(IllegalStateException.class, () -&gt; lot.park(VehicleFactory.create("car", "KA01-C1"), at(9, 50)), "same plate twice");
+        expectThrows(IllegalArgumentException.class, () -&gt; VehicleFactory.create("rocket", "x1"), "unknown vehicle type");
+        expectThrows(IllegalArgumentException.class, () -&gt; lot.unpark(c2.id(), at(9, 0)), "exit before entry");
+
+        System.out.println("== 4. exit with " + lot.pricingName() + " pricing ==");
+        Receipt r1 = lot.unpark(c1.id(), at(11, 30));   // 2h20m -&gt; 3 billed hours x 20
+        System.out.println("  " + r1.ticket().vehicle().plate() + " stayed " + r1.minutes() + " min, pays Rs " + r1.feeRupees());
+        check(r1.feeRupees() == 60, "2h20m car = 3 hours x Rs 20");
+        expectThrows(InvalidTicketException.class, () -&gt; lot.unpark(c1.id(), at(11, 31)), "same ticket used twice");
+        Receipt r2 = lot.unpark(bike.id(), at(9, 5));   // 5 minutes -&gt; minimum 1 hour
+        check(r2.feeRupees() == 10, "minimum one billed hour");
+
+        System.out.println("== 5. peak pricing (17:00-21:00 at 150%) ==");
+        lot.setPricing(FeeStrategyFactory.create("peak", rates));
+        Ticket c5 = lot.park(VehicleFactory.create("car", "ka01-c5"), at(16, 30));
+        Receipt r3 = lot.unpark(c5.id(), at(19, 10));   // hours start 16:30, 17:30, 18:30 -&gt; 20 + 30 + 30
+        System.out.println("  " + r3.ticket().vehicle().plate() + " stayed " + r3.minutes() + " min, pays Rs " + r3.feeRupees());
+        check(r3.feeRupees() == 80, "one normal hour + two peak hours = 80");
+        System.out.println("  board: " + board.text());
+        check(lot.freeSpots().get(SpotSize.MEDIUM) == 2, "two MEDIUM spots free after exits");
+
+        System.out.println("== 6. concurrency: 200 cars race for 50 spots on 8 threads ==");
+        concurrencyTest();
+
+        System.out.println("All " + checks + " checks passed");
+    }
+
+    static void concurrencyTest() throws Exception {
+        ParkingLot lot = new ParkingLot(List.of(new Level(1, 0, 50, 0)), new NearestFirstAllocation(),
+                new HourlyFee(Map.of(VehicleType.MOTORCYCLE, 10L, VehicleType.CAR, 20L, VehicleType.TRUCK, 50L)));
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        CountDownLatch start = new CountDownLatch(1);
+        ConcurrentLinkedQueue&lt;Ticket&gt; issued = new ConcurrentLinkedQueue&lt;&gt;();
+        AtomicInteger full = new AtomicInteger();
+        for (int i = 0; i &lt; 200; i++) {
+            final int n = i;
+            pool.submit(() -&gt; {
+                try {
+                    start.await();
+                    issued.add(lot.park(new Vehicle("CAR-" + n, VehicleType.CAR), at(10, 0)));
+                } catch (LotFullException e) {
+                    full.incrementAndGet();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+        }
+        start.countDown();   // release all threads at once
+        pool.shutdown();
+        check(pool.awaitTermination(10, TimeUnit.SECONDS), "threads finished");
+        Set&lt;String&gt; spotIds = new HashSet&lt;&gt;();
+        for (Ticket t : issued) spotIds.add(t.spot().id());
+        System.out.println("  parked=" + issued.size() + " rejected=" + full.get() + " distinct spots=" + spotIds.size());
+        check(issued.size() == 50 &amp;&amp; full.get() == 150, "exactly 50 cars parked");
+        check(spotIds.size() == 50, "no spot was given to two cars");
+
+        // everyone leaves at once; each ticket must be accepted exactly once
+        ExecutorService exitPool = Executors.newFixedThreadPool(8);
+        AtomicInteger exits = new AtomicInteger(), rejectedExits = new AtomicInteger();
+        List&lt;Ticket&gt; tickets = new ArrayList&lt;&gt;(issued);
+        for (Ticket t : tickets)
+            for (int k = 0; k &lt; 2; k++)   // every ticket is presented twice
+                exitPool.submit(() -&gt; {
+                    try { lot.unpark(t.id(), at(11, 0)); exits.incrementAndGet(); }
+                    catch (InvalidTicketException e) { rejectedExits.incrementAndGet(); }
+                });
+        exitPool.shutdown();
+        check(exitPool.awaitTermination(10, TimeUnit.SECONDS), "exit threads finished");
+        System.out.println("  exits=" + exits.get() + " duplicate exits rejected=" + rejectedExits.get() + " free=" + lot.freeSpots().get(SpotSize.MEDIUM));
+        check(exits.get() == 50 &amp;&amp; rejectedExits.get() == 50, "each ticket exits once");
+        check(lot.freeSpots().get(SpotSize.MEDIUM) == 50, "all 50 spots free again");
+    }
+}</code></pre>
+<pre class="terminal"><code>$ javac -d out *.java &amp;&amp; java -cp out Main
+== 1. park with nearest-first ==
+  T1 KA01-B1 -&gt; L1-1(SMALL)
+  T2 KA01-C1 -&gt; L1-2(MEDIUM)
+  T3 KA01-C2 -&gt; L1-3(MEDIUM)
+  T4 KA01-C3 -&gt; L1-4(LARGE)
+  board: FREE {SMALL=2, MEDIUM=2, LARGE=1}
+== 2. switch allocation to best-fit ==
+  T5 KA01-C4 -&gt; L2-3(MEDIUM)
+  T6 KA01-T1 -&gt; L2-5(LARGE)
+== 3. invalid operations ==
+  rejected as expected: no free spot for TRUCK KA01-T2
+  rejected as expected: KA01-C1 is already parked
+  rejected as expected: unknown vehicle type: rocket
+  rejected as expected: exit time is before entry time
+== 4. exit with hourly pricing ==
+  KA01-C1 stayed 140 min, pays Rs 60
+  rejected as expected: unknown or already used ticket T2
+== 5. peak pricing (17:00-21:00 at 150%) ==
+  KA01-C5 stayed 160 min, pays Rs 80
+  board: FREE {SMALL=3, MEDIUM=2, LARGE=0}
+== 6. concurrency: 200 cars race for 50 spots on 8 threads ==
+  parked=50 rejected=150 distinct spots=50
+  exits=50 duplicate exits rejected=50 free=50
+All 19 checks passed</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p><b>lot.go</b> - Level, ParkingLot, DisplayBoard. Each level has its own <code>sync.Mutex</code> (a lock) around its free lists; the lot has one more lock for the tickets.</p>
+<pre><code class="language-go">// lot.go: Level (free lists), ParkingLot (the service), DisplayBoard (an observer).
+package main
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ---------- Level: one floor ----------
+// Free spots are kept per size in a list sorted by number (nearest first).
+// One mutex per level makes "find a free spot and take it" a single step.
+type Level struct {
+	number   int
+	mu       sync.Mutex
+	free     map[SpotSize][]ParkingSpot
+	capacity map[SpotSize]int
+}
+
+func NewLevel(number, small, medium, large int) *Level {
+	l := &amp;Level{number: number, free: map[SpotSize][]ParkingSpot{}, capacity: map[SpotSize]int{}}
+	next := 1
+	for i, count := range []int{small, medium, large} {
+		size := allSizes[i]
+		l.capacity[size] = count
+		for k := 0; k &lt; count; k++ {
+			l.free[size] = append(l.free[size], ParkingSpot{number, next, size})
+			next++
+		}
+	}
+	return l
+}
+
+// TryTake removes and returns the nearest free spot of this size, if any.
+func (l *Level) TryTake(size SpotSize) (ParkingSpot, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	list := l.free[size]
+	if len(list) == 0 {
+		return ParkingSpot{}, false
+	}
+	spot := list[0]
+	l.free[size] = list[1:]
+	return spot, true
+}
+
+// Release puts a spot back in its sorted place. Releasing a free spot is a bug.
+func (l *Level) Release(spot ParkingSpot) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	list := l.free[spot.Size]
+	i := sort.Search(len(list), func(k int) bool { return list[k].Number &gt;= spot.Number })
+	if i &lt; len(list) &amp;&amp; list[i].Number == spot.Number {
+		return fmt.Errorf("spot released twice: %s", spot.ID())
+	}
+	list = append(list, ParkingSpot{})
+	copy(list[i+1:], list[i:])
+	list[i] = spot
+	l.free[spot.Size] = list
+	return nil
+}
+
+func (l *Level) FreeCount(size SpotSize) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.free[size])
+}
+
+// ---------- ParkingLot: the service the gates talk to ----------
+// Made once in main and passed around (no global Singleton).
+// mu guards the maps, the counter, the strategies and the listener list.
+// Spots are guarded by each Level's own mutex, so gates on different levels do not wait for each other.
+type ParkingLot struct {
+	levels        []*Level
+	mu            sync.Mutex
+	allocation    SpotAllocationStrategy
+	pricing       FeeStrategy
+	activeTickets map[string]Ticket // ticket id -&gt; ticket
+	ticketByPlate map[string]string // plate -&gt; ticket id
+	ticketSeq     int64
+	listeners     []ParkingEventListener
+}
+
+func NewParkingLot(levels []*Level, a SpotAllocationStrategy, p FeeStrategy) *ParkingLot {
+	return &amp;ParkingLot{levels: levels, allocation: a, pricing: p,
+		activeTickets: map[string]Ticket{}, ticketByPlate: map[string]string{}}
+}
+
+func (lot *ParkingLot) SetAllocation(a SpotAllocationStrategy) {
+	lot.mu.Lock()
+	lot.allocation = a
+	lot.mu.Unlock()
+}
+func (lot *ParkingLot) SetPricing(p FeeStrategy) { lot.mu.Lock(); lot.pricing = p; lot.mu.Unlock() }
+func (lot *ParkingLot) AddListener(l ParkingEventListener) {
+	lot.mu.Lock()
+	lot.listeners = append(lot.listeners, l)
+	lot.mu.Unlock()
+}
+
+func (lot *ParkingLot) Park(v Vehicle, at time.Time) (Ticket, error) {
+	// step 1 (under the lot lock): claim the plate, so the same car cannot be inside twice
+	lot.mu.Lock()
+	if _, inside := lot.ticketByPlate[v.Plate]; inside {
+		lot.mu.Unlock()
+		return Ticket{}, fail(ErrAlreadyParked, "%s is already parked", v.Plate)
+	}
+	lot.ticketSeq++
+	id := fmt.Sprintf("T%d", lot.ticketSeq)
+	lot.ticketByPlate[v.Plate] = id
+	allocation := lot.allocation
+	lot.mu.Unlock()
+
+	// step 2 (under level locks only): find and take a spot
+	spot, ok := allocation.Allocate(lot.levels, v)
+
+	// step 3 (under the lot lock): save the ticket, or undo the plate claim
+	lot.mu.Lock()
+	if !ok {
+		delete(lot.ticketByPlate, v.Plate)
+		lot.mu.Unlock()
+		return Ticket{}, fail(ErrLotFull, "no free spot for %s %s", v.Type, v.Plate)
+	}
+	ticket := Ticket{id, v, spot, at}
+	lot.activeTickets[id] = ticket
+	listeners := append([]ParkingEventListener(nil), lot.listeners...)
+	lot.mu.Unlock()
+
+	for _, l := range listeners { // tell listeners outside the lock
+		l.OnParked(ticket)
+	}
+	return ticket, nil
+}
+
+func (lot *ParkingLot) Unpark(ticketID string, at time.Time) (Receipt, error) {
+	lot.mu.Lock()
+	ticket, ok := lot.activeTickets[ticketID]
+	if !ok {
+		lot.mu.Unlock()
+		return Receipt{}, fail(ErrInvalidTicket, "unknown or already used ticket %s", ticketID)
+	}
+	if at.Before(ticket.Entry) {
+		lot.mu.Unlock()
+		return Receipt{}, fail(ErrBadInput, "exit time is before entry time")
+	}
+	// check and delete happen under one lock: if two exits race with one ticket, only one wins
+	delete(lot.activeTickets, ticketID)
+	delete(lot.ticketByPlate, ticket.Vehicle.Plate)
+	pricing := lot.pricing
+	listeners := append([]ParkingEventListener(nil), lot.listeners...)
+	lot.mu.Unlock()
+
+	fee := pricing.Fee(ticket.Vehicle.Type, ticket.Entry, at)
+	minutes := int64(at.Sub(ticket.Entry) / time.Minute)
+	if err := lot.levels[ticket.Spot.Level-1].Release(ticket.Spot); err != nil {
+		return Receipt{}, err
+	}
+	receipt := Receipt{ticket, at, minutes, fee}
+	for _, l := range listeners {
+		l.OnLeft(receipt)
+	}
+	return receipt, nil
+}
+
+func (lot *ParkingLot) FreeSpots() map[SpotSize]int {
+	out := map[SpotSize]int{}
+	for _, s := range allSizes {
+		for _, l := range lot.levels {
+			out[s] += l.FreeCount(s)
+		}
+	}
+	return out
+}
+
+func (lot *ParkingLot) AllocationName() string {
+	lot.mu.Lock()
+	defer lot.mu.Unlock()
+	return lot.allocation.Name()
+}
+func (lot *ParkingLot) PricingName() string {
+	lot.mu.Lock()
+	defer lot.mu.Unlock()
+	return lot.pricing.Name()
+}
+
+// formatCounts prints {SMALL=2, MEDIUM=2, LARGE=1}, the same text as the Java version.
+func formatCounts(m map[SpotSize]int) string {
+	parts := []string{}
+	for _, s := range allSizes {
+		parts = append(parts, fmt.Sprintf("%s=%d", s, m[s]))
+	}
+	return "{" + strings.Join(parts, ", ") + "}"
+}
+
+// DisplayBoard is an Observer: an entrance display that shows free spots per size.
+type DisplayBoard struct {
+	lot  *ParkingLot
+	mu   sync.Mutex
+	text string
+}
+
+func (b *DisplayBoard) OnParked(Ticket) { b.refresh() }
+func (b *DisplayBoard) OnLeft(Receipt)  { b.refresh() }
+func (b *DisplayBoard) refresh() {
+	text := "FREE " + formatCounts(b.lot.FreeSpots())
+	b.mu.Lock()
+	b.text = text
+	b.mu.Unlock()
+}
+func (b *DisplayBoard) Text() string { b.mu.Lock(); defer b.mu.Unlock(); return b.text }</code></pre>
+      <p><b>main.go</b> - the demo driver. Eight goroutines play the eight gates in the concurrency test.</p>
+<pre><code class="language-go">// main.go: the demo driver with checks and the 200-cars concurrency test.
+// Run: go run .
+package main
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// ---------- demo driver with checks ----------
+var checks = 0
+
+func check(ok bool, what string) {
+	if !ok {
+		panic("FAILED: " + what)
+	}
+	checks++
+}
+
+// expectErr checks that err is of the expected kind and prints its message.
+func expectErr(kind, err error, what string) {
+	check(err != nil &amp;&amp; errors.Is(err, kind), what)
+	fmt.Println("  rejected as expected: " + err.Error())
+}
+
+func at(h, m int) time.Time { return time.Date(2026, 11, 23, h, m, 0, 0, time.UTC) }
+
+// must stops the demo if a step that should work fails.
+// [T any] makes it a generic function: it works for any return type (Ticket, Receipt, ...).
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+func main() {
+	rates := map[VehicleType]int64{Motorcycle: 10, Car: 20, Truck: 50}
+	// L1: spots 1 small, 2-3 medium, 4 large.  L2: 1-2 small, 3-4 medium, 5 large.
+	levels := []*Level{NewLevel(1, 1, 2, 1), NewLevel(2, 2, 2, 1)}
+	lot := NewParkingLot(levels, NearestFirst{}, must(NewFeeStrategy("hourly", rates)))
+	board := &amp;DisplayBoard{lot: lot}
+	lot.AddListener(board)
+	park := func(typ, plate string, t time.Time) Ticket {
+		return must(lot.Park(must(NewVehicle(typ, plate)), t))
+	}
+
+	fmt.Println("== 1. park with " + lot.AllocationName() + " ==")
+	bike := park("motorcycle", "ka01-b1", at(9, 0))
+	c1 := park("car", "ka01-c1", at(9, 10))
+	c2 := park("car", "ka01-c2", at(9, 15))
+	c3 := park("car", "ka01-c3", at(9, 20))
+	for _, t := range []Ticket{bike, c1, c2, c3} {
+		fmt.Println("  " + t.ID + " " + t.Vehicle.Plate + " -&gt; " + t.Spot.String())
+	}
+	check(bike.Spot.ID() == "L1-1", "bike takes the small spot on L1")
+	check(c3.Spot.ID() == "L1-4", "nearest-first puts the 3rd car in L1's LARGE spot")
+	fmt.Println("  board: " + board.Text())
+
+	fmt.Println("== 2. switch allocation to best-fit ==")
+	lot.SetAllocation(BestFit{})
+	c4 := park("car", "ka01-c4", at(9, 30))
+	truck := park("truck", "ka01-t1", at(9, 40))
+	fmt.Println("  " + c4.ID + " " + c4.Vehicle.Plate + " -&gt; " + c4.Spot.String())
+	fmt.Println("  " + truck.ID + " " + truck.Vehicle.Plate + " -&gt; " + truck.Spot.String())
+	check(c4.Spot.ID() == "L2-3", "best-fit gives the car a MEDIUM spot on L2")
+	check(truck.Spot.ID() == "L2-5", "truck gets the only free LARGE spot")
+
+	fmt.Println("== 3. invalid operations ==")
+	_, err := lot.Park(must(NewVehicle("truck", "ka01-t2")), at(9, 45))
+	expectErr(ErrLotFull, err, "no large spot left")
+	_, err = lot.Park(must(NewVehicle("car", "KA01-C1")), at(9, 50))
+	expectErr(ErrAlreadyParked, err, "same plate twice")
+	_, err = NewVehicle("rocket", "x1")
+	expectErr(ErrBadInput, err, "unknown vehicle type")
+	_, err = lot.Unpark(c2.ID, at(9, 0))
+	expectErr(ErrBadInput, err, "exit before entry")
+
+	fmt.Println("== 4. exit with " + lot.PricingName() + " pricing ==")
+	r1 := must(lot.Unpark(c1.ID, at(11, 30))) // 2h20m -&gt; 3 billed hours x 20
+	fmt.Printf("  %s stayed %d min, pays Rs %d\n", r1.Ticket.Vehicle.Plate, r1.Minutes, r1.FeeRupees)
+	check(r1.FeeRupees == 60, "2h20m car = 3 hours x Rs 20")
+	_, err = lot.Unpark(c1.ID, at(11, 31))
+	expectErr(ErrInvalidTicket, err, "same ticket used twice")
+	r2 := must(lot.Unpark(bike.ID, at(9, 5))) // 5 minutes -&gt; minimum 1 hour
+	check(r2.FeeRupees == 10, "minimum one billed hour")
+
+	fmt.Println("== 5. peak pricing (17:00-21:00 at 150%) ==")
+	lot.SetPricing(must(NewFeeStrategy("peak", rates)))
+	c5 := park("car", "ka01-c5", at(16, 30))
+	r3 := must(lot.Unpark(c5.ID, at(19, 10))) // hours start 16:30, 17:30, 18:30 -&gt; 20 + 30 + 30
+	fmt.Printf("  %s stayed %d min, pays Rs %d\n", r3.Ticket.Vehicle.Plate, r3.Minutes, r3.FeeRupees)
+	check(r3.FeeRupees == 80, "one normal hour + two peak hours = 80")
+	fmt.Println("  board: " + board.Text())
+	check(lot.FreeSpots()[Medium] == 2, "two MEDIUM spots free after exits")
+
+	fmt.Println("== 6. concurrency: 200 cars race for 50 spots on 8 threads ==")
+	concurrencyTest()
+
+	fmt.Printf("All %d checks passed\n", checks)
+}
+
+// waitTimeout waits for the WaitGroup, but gives up after d (like Java's awaitTermination).
+func waitTimeout(wg *sync.WaitGroup, d time.Duration) bool {
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case &lt;-done:
+		return true
+	case &lt;-time.After(d):
+		return false
+	}
+}
+
+func concurrencyTest() {
+	lot := NewParkingLot([]*Level{NewLevel(1, 0, 50, 0)}, NearestFirst{},
+		HourlyFee{map[VehicleType]int64{Motorcycle: 10, Car: 20, Truck: 50}})
+	cars := make(chan int)       // work queue: 8 workers (our "threads") take car numbers from it
+	start := make(chan struct{}) // closed once, to release all workers at the same moment
+	var mu sync.Mutex
+	var issued []Ticket
+	var full atomic.Int32
+	var wg sync.WaitGroup
+	for w := 0; w &lt; 8; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			&lt;-start
+			for n := range cars {
+				t, err := lot.Park(Vehicle{fmt.Sprintf("CAR-%d", n), Car}, at(10, 0))
+				if errors.Is(err, ErrLotFull) {
+					full.Add(1)
+				} else if err == nil {
+					mu.Lock()
+					issued = append(issued, t)
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	close(start)
+	for i := 0; i &lt; 200; i++ {
+		cars &lt;- i
+	}
+	close(cars)
+	check(waitTimeout(&amp;wg, 10*time.Second), "threads finished")
+	spotIDs := map[string]bool{}
+	for _, t := range issued {
+		spotIDs[t.Spot.ID()] = true
+	}
+	fmt.Printf("  parked=%d rejected=%d distinct spots=%d\n", len(issued), full.Load(), len(spotIDs))
+	check(len(issued) == 50 &amp;&amp; full.Load() == 150, "exactly 50 cars parked")
+	check(len(spotIDs) == 50, "no spot was given to two cars")
+
+	// everyone leaves at once; each ticket is presented twice and must be accepted exactly once
+	var exits, rejectedExits atomic.Int32
+	ids := make(chan string)
+	for w := 0; w &lt; 8; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for id := range ids {
+				if _, err := lot.Unpark(id, at(11, 0)); err == nil {
+					exits.Add(1)
+				} else if errors.Is(err, ErrInvalidTicket) {
+					rejectedExits.Add(1)
+				}
+			}
+		}()
+	}
+	for _, t := range issued {
+		ids &lt;- t.ID
+		ids &lt;- t.ID
+	}
+	close(ids)
+	check(waitTimeout(&amp;wg, 10*time.Second), "exit threads finished")
+	fmt.Printf("  exits=%d duplicate exits rejected=%d free=%d\n", exits.Load(), rejectedExits.Load(), lot.FreeSpots()[Medium])
+	check(exits.Load() == 50 &amp;&amp; rejectedExits.Load() == 50, "each ticket exits once")
+	check(lot.FreeSpots()[Medium] == 50, "all 50 spots free again")
+}</code></pre>
+<pre class="terminal"><code>$ go run .
+== 1. park with nearest-first ==
+  T1 KA01-B1 -&gt; L1-1(SMALL)
+  T2 KA01-C1 -&gt; L1-2(MEDIUM)
+  T3 KA01-C2 -&gt; L1-3(MEDIUM)
+  T4 KA01-C3 -&gt; L1-4(LARGE)
+  board: FREE {SMALL=2, MEDIUM=2, LARGE=1}
+== 2. switch allocation to best-fit ==
+  T5 KA01-C4 -&gt; L2-3(MEDIUM)
+  T6 KA01-T1 -&gt; L2-5(LARGE)
+== 3. invalid operations ==
+  rejected as expected: no free spot for TRUCK KA01-T2
+  rejected as expected: KA01-C1 is already parked
+  rejected as expected: unknown vehicle type: rocket
+  rejected as expected: exit time is before entry time
+== 4. exit with hourly pricing ==
+  KA01-C1 stayed 140 min, pays Rs 60
+  rejected as expected: unknown or already used ticket T2
+== 5. peak pricing (17:00-21:00 at 150%) ==
+  KA01-C5 stayed 160 min, pays Rs 80
+  board: FREE {SMALL=3, MEDIUM=2, LARGE=0}
+== 6. concurrency: 200 cars race for 50 spots on 8 threads ==
+  parked=50 rejected=150 distinct spots=50
+  exits=50 duplicate exits rejected=50 free=50
+All 19 checks passed</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p><b>parking_lot.h</b> - ParkingLot and DisplayBoard. Same locks as Go: one mutex per level and one for the lot.</p>
+<pre><code class="language-cpp">// parking_lot.h: ParkingLot (the service) and DisplayBoard (an observer).
+#pragma once
+#include &lt;sstream&gt;
+#include "strategies.h"
+
+// ---------- ParkingLot: the service the gates talk to (made once in main, no global Singleton) ----------
+// mu_ guards the ticket maps, the counter, the strategies and the listeners. Spots are guarded by each Level.
+class ParkingLot {
+    std::vector&lt;std::unique_ptr&lt;Level&gt;&gt; levels_;
+    std::shared_ptr&lt;SpotAllocationStrategy&gt; alloc_;   // shared_ptr: a gate keeps using the old rule safely
+    std::shared_ptr&lt;FeeStrategy&gt; pricing_;            // even if an admin swaps it at the same moment
+    std::map&lt;std::string, Ticket&gt; active_;            // ticket id -&gt; ticket
+    std::map&lt;std::string, std::string&gt; byPlate_;      // plate -&gt; ticket id
+    long seq_ = 0;
+    std::vector&lt;ParkingEventListener*&gt; listeners_;
+    Mutex mu_;
+public:
+    ParkingLot(std::vector&lt;std::unique_ptr&lt;Level&gt;&gt; levels, std::unique_ptr&lt;SpotAllocationStrategy&gt; a, std::unique_ptr&lt;FeeStrategy&gt; f)
+        : levels_(std::move(levels)), alloc_(std::move(a)), pricing_(std::move(f)) {}
+    void setAllocation(std::unique_ptr&lt;SpotAllocationStrategy&gt; a) { Lock lock(mu_); alloc_ = std::move(a); }
+    void setPricing(std::unique_ptr&lt;FeeStrategy&gt; f) { Lock lock(mu_); pricing_ = std::move(f); }
+    void addListener(ParkingEventListener* l) { Lock lock(mu_); listeners_.push_back(l); }
+    std::string allocationName() { Lock lock(mu_); return alloc_-&gt;name(); }
+    std::string pricingName() { Lock lock(mu_); return pricing_-&gt;name(); }
+
+    Ticket park(const Vehicle&amp; v, int atMin) {
+        std::string id;
+        std::shared_ptr&lt;SpotAllocationStrategy&gt; alloc;
+        {   // step 1 (lot lock): claim the plate, so the same car cannot be inside twice
+            Lock lock(mu_);
+            if (byPlate_.count(v.plate)) throw AlreadyParked(v.plate + " is already parked");
+            id = "T" + std::to_string(++seq_);
+            byPlate_[v.plate] = id;
+            alloc = alloc_;
+        }
+        ParkingSpot spot{};
+        bool ok = alloc-&gt;allocate(levels_, v, spot);   // step 2 (level locks only)
+        Ticket t{id, v, spot, atMin};
+        std::vector&lt;ParkingEventListener*&gt; listeners;
+        {   // step 3 (lot lock): save the ticket, or undo the plate claim
+            Lock lock(mu_);
+            if (!ok) {
+                byPlate_.erase(v.plate);
+                throw LotFull("no free spot for " + typeName(v.type) + " " + v.plate);
+            }
+            active_[id] = t;
+            listeners = listeners_;
+        }
+        for (auto* l : listeners) l-&gt;onParked(t);   // tell listeners outside the lock
+        return t;
+    }
+
+    Receipt unpark(const std::string&amp; ticketId, int atMin) {
+        Ticket t;
+        std::shared_ptr&lt;FeeStrategy&gt; pricing;
+        std::vector&lt;ParkingEventListener*&gt; listeners;
+        {   // check and erase under one lock: if two exits race with one ticket, only one wins
+            Lock lock(mu_);
+            auto it = active_.find(ticketId);
+            if (it == active_.end()) throw InvalidTicket("unknown or already used ticket " + ticketId);
+            if (atMin &lt; it-&gt;second.entryMin) throw BadInput("exit time is before entry time");
+            t = it-&gt;second;
+            active_.erase(it);
+            byPlate_.erase(t.vehicle.plate);
+            pricing = pricing_;
+            listeners = listeners_;
+        }
+        long fee = pricing-&gt;fee(t.vehicle.type, t.entryMin, atMin);
+        levels_[t.spot.level - 1]-&gt;release(t.spot);
+        Receipt r{t, atMin, (long)(atMin - t.entryMin), fee};
+        for (auto* l : listeners) l-&gt;onLeft(r);
+        return r;
+    }
+
+    std::map&lt;SpotSize, int&gt; freeSpots() {
+        std::map&lt;SpotSize, int&gt; out;
+        for (SpotSize s : ALL_SIZES) {
+            out[s] = 0;
+            for (auto&amp; l : levels_) out[s] += l-&gt;freeCount(s);
+        }
+        return out;
+    }
+};
+
+// prints {SMALL=2, MEDIUM=2, LARGE=1}, the same text as the Java version
+inline std::string formatCounts(const std::map&lt;SpotSize, int&gt;&amp; m) {
+    std::ostringstream os;
+    os &lt;&lt; "{";
+    for (SpotSize s : ALL_SIZES) os &lt;&lt; (s == SpotSize::SMALL ? "" : ", ") &lt;&lt; sizeName(s) &lt;&lt; "=" &lt;&lt; m.at(s);
+    os &lt;&lt; "}";
+    return os.str();
+}
+
+// Observer example: an entrance display that shows free spots per size
+class DisplayBoard : public ParkingEventListener {
+    ParkingLot&amp; lot_;
+    std::string text_;
+    Mutex mu_;
+    void refresh() { std::string t = "FREE " + formatCounts(lot_.freeSpots()); Lock lock(mu_); text_ = t; }
+public:
+    explicit DisplayBoard(ParkingLot&amp; lot) : lot_(lot) {}
+    void onParked(const Ticket&amp;) override { refresh(); }
+    void onLeft(const Receipt&amp;) override { refresh(); }
+    std::string text() { Lock lock(mu_); return text_; }
+};</code></pre>
+      <p><b>main.cpp</b> - the demo driver. The Windows compiler used here (MinGW g++ 6.3) has no <code>std::thread</code>, so there the program uses a do-nothing lock and skips step 6. On Linux, build with <code>-pthread -DHAVE_STD_MUTEX</code> to get real locks and the 8-thread test, as below.</p>
+<pre><code class="language-cpp">// main.cpp: the demo driver with checks and the 200-cars concurrency test. C++14.
+// Windows (MinGW g++ 6.3, no std::thread):  g++ -std=c++14 -Wall -O2 main.cpp -o parking &amp;&amp; ./parking
+// Linux (real locks + the 8-thread test):   g++ -std=c++14 -Wall -O2 -pthread -DHAVE_STD_MUTEX main.cpp -o parking &amp;&amp; ./parking
+#include &lt;cstdlib&gt;
+#include &lt;iostream&gt;
+#ifdef HAVE_STD_MUTEX
+#include &lt;atomic&gt;
+#include &lt;thread&gt;
+#endif
+#include "parking_lot.h"
+
+// ---------- demo driver with checks ----------
+static int checks = 0;
+
+static void check(bool ok, const std::string&amp; what) {
+    if (!ok) { std::cerr &lt;&lt; "FAILED: " &lt;&lt; what &lt;&lt; "\n"; std::exit(1); }
+    checks++;
+}
+
+// runs f and expects it to throw exception type E; prints the message
+template &lt;typename E, typename F&gt;
+static void expectThrows(F f, const std::string&amp; what) {
+    try {
+        f();
+    } catch (const E&amp; e) {
+        check(true, what);
+        std::cout &lt;&lt; "  rejected as expected: " &lt;&lt; e.what() &lt;&lt; "\n";
+        return;
+    }
+    check(false, "expected an exception for " + what);
+}
+
+static int at(int h, int m) { return h * 60 + m; }
+
+static void concurrencyTest();
+
+int main() {
+    std::map&lt;VehicleType, long&gt; rates{{VehicleType::MOTORCYCLE, 10}, {VehicleType::CAR, 20}, {VehicleType::TRUCK, 50}};
+    // L1: spots 1 small, 2-3 medium, 4 large.  L2: 1-2 small, 3-4 medium, 5 large.
+    std::vector&lt;std::unique_ptr&lt;Level&gt;&gt; levels;
+    levels.emplace_back(new Level(1, 1, 2, 1));
+    levels.emplace_back(new Level(2, 2, 2, 1));
+    ParkingLot lot(std::move(levels), std::unique_ptr&lt;SpotAllocationStrategy&gt;(new NearestFirst()),
+                   makeFeeStrategy("hourly", rates));
+    DisplayBoard board(lot);
+    lot.addListener(&amp;board);
+
+    std::cout &lt;&lt; "== 1. park with " &lt;&lt; lot.allocationName() &lt;&lt; " ==\n";
+    Ticket bike = lot.park(makeVehicle("motorcycle", "ka01-b1"), at(9, 0));
+    Ticket c1 = lot.park(makeVehicle("car", "ka01-c1"), at(9, 10));
+    Ticket c2 = lot.park(makeVehicle("car", "ka01-c2"), at(9, 15));
+    Ticket c3 = lot.park(makeVehicle("car", "ka01-c3"), at(9, 20));
+    for (const Ticket&amp; t : {bike, c1, c2, c3})
+        std::cout &lt;&lt; "  " &lt;&lt; t.id &lt;&lt; " " &lt;&lt; t.vehicle.plate &lt;&lt; " -&gt; " &lt;&lt; t.spot.str() &lt;&lt; "\n";
+    check(bike.spot.id() == "L1-1", "bike takes the small spot on L1");
+    check(c3.spot.id() == "L1-4", "nearest-first puts the 3rd car in L1's LARGE spot");
+    std::cout &lt;&lt; "  board: " &lt;&lt; board.text() &lt;&lt; "\n";
+
+    std::cout &lt;&lt; "== 2. switch allocation to best-fit ==\n";
+    lot.setAllocation(std::unique_ptr&lt;SpotAllocationStrategy&gt;(new BestFit()));
+    Ticket c4 = lot.park(makeVehicle("car", "ka01-c4"), at(9, 30));
+    Ticket truck = lot.park(makeVehicle("truck", "ka01-t1"), at(9, 40));
+    std::cout &lt;&lt; "  " &lt;&lt; c4.id &lt;&lt; " " &lt;&lt; c4.vehicle.plate &lt;&lt; " -&gt; " &lt;&lt; c4.spot.str() &lt;&lt; "\n";
+    std::cout &lt;&lt; "  " &lt;&lt; truck.id &lt;&lt; " " &lt;&lt; truck.vehicle.plate &lt;&lt; " -&gt; " &lt;&lt; truck.spot.str() &lt;&lt; "\n";
+    check(c4.spot.id() == "L2-3", "best-fit gives the car a MEDIUM spot on L2");
+    check(truck.spot.id() == "L2-5", "truck gets the only free LARGE spot");
+
+    std::cout &lt;&lt; "== 3. invalid operations ==\n";
+    expectThrows&lt;LotFull&gt;([&amp;] { lot.park(makeVehicle("truck", "ka01-t2"), at(9, 45)); }, "no large spot left");
+    expectThrows&lt;AlreadyParked&gt;([&amp;] { lot.park(makeVehicle("car", "KA01-C1"), at(9, 50)); }, "same plate twice");
+    expectThrows&lt;BadInput&gt;([&amp;] { makeVehicle("rocket", "x1"); }, "unknown vehicle type");
+    expectThrows&lt;BadInput&gt;([&amp;] { lot.unpark(c2.id, at(9, 0)); }, "exit before entry");
+
+    std::cout &lt;&lt; "== 4. exit with " &lt;&lt; lot.pricingName() &lt;&lt; " pricing ==\n";
+    Receipt r1 = lot.unpark(c1.id, at(11, 30));   // 2h20m -&gt; 3 billed hours x 20
+    std::cout &lt;&lt; "  " &lt;&lt; r1.ticket.vehicle.plate &lt;&lt; " stayed " &lt;&lt; r1.minutes &lt;&lt; " min, pays Rs " &lt;&lt; r1.feeRupees &lt;&lt; "\n";
+    check(r1.feeRupees == 60, "2h20m car = 3 hours x Rs 20");
+    expectThrows&lt;InvalidTicket&gt;([&amp;] { lot.unpark(c1.id, at(11, 31)); }, "same ticket used twice");
+    Receipt r2 = lot.unpark(bike.id, at(9, 5));   // 5 minutes -&gt; minimum 1 hour
+    check(r2.feeRupees == 10, "minimum one billed hour");
+
+    std::cout &lt;&lt; "== 5. peak pricing (17:00-21:00 at 150%) ==\n";
+    lot.setPricing(makeFeeStrategy("peak", rates));
+    Ticket c5 = lot.park(makeVehicle("car", "ka01-c5"), at(16, 30));
+    Receipt r3 = lot.unpark(c5.id, at(19, 10));   // hours start 16:30, 17:30, 18:30 -&gt; 20 + 30 + 30
+    std::cout &lt;&lt; "  " &lt;&lt; r3.ticket.vehicle.plate &lt;&lt; " stayed " &lt;&lt; r3.minutes &lt;&lt; " min, pays Rs " &lt;&lt; r3.feeRupees &lt;&lt; "\n";
+    check(r3.feeRupees == 80, "one normal hour + two peak hours = 80");
+    std::cout &lt;&lt; "  board: " &lt;&lt; board.text() &lt;&lt; "\n";
+    check(lot.freeSpots()[SpotSize::MEDIUM] == 2, "two MEDIUM spots free after exits");
+
+    std::cout &lt;&lt; "== 6. concurrency: 200 cars race for 50 spots on 8 threads ==\n";
+    concurrencyTest();
+
+    std::cout &lt;&lt; "All " &lt;&lt; checks &lt;&lt; " checks passed\n";
+    return 0;
+}
+
+#ifdef HAVE_STD_MUTEX
+static void concurrencyTest() {
+    std::vector&lt;std::unique_ptr&lt;Level&gt;&gt; levels;
+    levels.emplace_back(new Level(1, 0, 50, 0));
+    ParkingLot lot(std::move(levels), std::unique_ptr&lt;SpotAllocationStrategy&gt;(new NearestFirst()),
+                   std::unique_ptr&lt;FeeStrategy&gt;(new HourlyFee({{VehicleType::MOTORCYCLE, 10}, {VehicleType::CAR, 20}, {VehicleType::TRUCK, 50}})));
+    std::atomic&lt;int&gt; next(0), full(0);   // counters many threads can change safely
+    std::mutex issuedMu;
+    std::vector&lt;Ticket&gt; issued;
+    std::vector&lt;std::thread&gt; threads;
+    for (int w = 0; w &lt; 8; w++)          // 8 threads take car numbers 0..199 from a shared counter
+        threads.emplace_back([&amp;] {
+            for (int n = next++; n &lt; 200; n = next++) {
+                try {
+                    Ticket t = lot.park({"CAR-" + std::to_string(n), VehicleType::CAR}, at(10, 0));
+                    std::lock_guard&lt;std::mutex&gt; lock(issuedMu);
+                    issued.push_back(t);
+                } catch (const LotFull&amp;) { full++; }
+            }
+        });
+    for (auto&amp; t : threads) t.join();    // wait for all 8 to finish
+    check(true, "threads finished");
+    std::set&lt;std::string&gt; spotIds;
+    for (const Ticket&amp; t : issued) spotIds.insert(t.spot.id());
+    std::cout &lt;&lt; "  parked=" &lt;&lt; issued.size() &lt;&lt; " rejected=" &lt;&lt; full.load() &lt;&lt; " distinct spots=" &lt;&lt; spotIds.size() &lt;&lt; "\n";
+    check(issued.size() == 50 &amp;&amp; full.load() == 150, "exactly 50 cars parked");
+    check(spotIds.size() == 50, "no spot was given to two cars");
+
+    // everyone leaves at once; each ticket is presented twice and must be accepted exactly once
+    std::atomic&lt;int&gt; idx(0), exits(0), rejectedExits(0);
+    threads.clear();
+    for (int w = 0; w &lt; 8; w++)
+        threads.emplace_back([&amp;] {
+            for (int i = idx++; i &lt; 100; i = idx++) {
+                try { lot.unpark(issued[i / 2].id, at(11, 0)); exits++; }
+                catch (const InvalidTicket&amp;) { rejectedExits++; }
+            }
+        });
+    for (auto&amp; t : threads) t.join();
+    check(true, "exit threads finished");
+    std::cout &lt;&lt; "  exits=" &lt;&lt; exits.load() &lt;&lt; " duplicate exits rejected=" &lt;&lt; rejectedExits.load()
+              &lt;&lt; " free=" &lt;&lt; lot.freeSpots()[SpotSize::MEDIUM] &lt;&lt; "\n";
+    check(exits.load() == 50 &amp;&amp; rejectedExits.load() == 50, "each ticket exits once");
+    check(lot.freeSpots()[SpotSize::MEDIUM] == 50, "all 50 spots free again");
+}
+#else
+static void concurrencyTest() {
+    std::cout &lt;&lt; "  skipped: this compiler has no std::thread (build with -pthread -DHAVE_STD_MUTEX on Linux)\n";
+}
+#endif</code></pre>
+<pre class="terminal"><code>$ g++ -std=c++14 -Wall -O2 -pthread -DHAVE_STD_MUTEX main.cpp -o parking &amp;&amp; ./parking    # Linux, g++ 13.3: real locks
+== 1. park with nearest-first ==
+  T1 KA01-B1 -&gt; L1-1(SMALL)
+  T2 KA01-C1 -&gt; L1-2(MEDIUM)
+  T3 KA01-C2 -&gt; L1-3(MEDIUM)
+  T4 KA01-C3 -&gt; L1-4(LARGE)
+  board: FREE {SMALL=2, MEDIUM=2, LARGE=1}
+== 2. switch allocation to best-fit ==
+  T5 KA01-C4 -&gt; L2-3(MEDIUM)
+  T6 KA01-T1 -&gt; L2-5(LARGE)
+== 3. invalid operations ==
+  rejected as expected: no free spot for TRUCK KA01-T2
+  rejected as expected: KA01-C1 is already parked
+  rejected as expected: unknown vehicle type: rocket
+  rejected as expected: exit time is before entry time
+== 4. exit with hourly pricing ==
+  KA01-C1 stayed 140 min, pays Rs 60
+  rejected as expected: unknown or already used ticket T2
+== 5. peak pricing (17:00-21:00 at 150%) ==
+  KA01-C5 stayed 160 min, pays Rs 80
+  board: FREE {SMALL=3, MEDIUM=2, LARGE=0}
+== 6. concurrency: 200 cars race for 50 spots on 8 threads ==
+  parked=50 rejected=150 distinct spots=50
+  exits=50 duplicate exits rejected=50 free=50
+All 19 checks passed</code></pre>
+    </div>
+  </div>
+  <h3>What the demo shows</h3>
+  <p>What this code does (all three languages):</p>
+  <ul>
+    <li><b>Step 1</b> parks a bike and three cars with <b>nearest-first</b>. The third car lands in L1-4, the only large spot on level 1, because level 1 is nearer.</li>
+    <li><b>Step 2</b> switches to <b>best-fit</b>. The fourth car goes up to L2-3 (a medium spot), so the large spot L2-5 is still free for the truck. That is the classic follow-up: "why was the truck turned away while a car sat in the truck spot?"</li>
+    <li><b>Step 3</b> tries four wrong things (lot full, same plate twice, unknown type, exit before entry). Each one is rejected with a clear message.</li>
+    <li><b>Steps 4 and 5</b> check the fees: 2 hours 20 minutes = 3 started hours x Rs 20 = Rs 60; 16:30 to 19:10 with evening prices = 20 + 30 + 30 = Rs 80.</li>
+    <li><b>Step 6</b> sends 200 cars at 50 spots from 8 threads, then presents every ticket twice at the exits. Exactly 50 park and exactly 50 exits succeed.</li>
+  </ul>

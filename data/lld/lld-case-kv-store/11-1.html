@@ -1,0 +1,1389 @@
+<h3 id="persist-full-1">Full code, part 1: the log</h3>
+  <p>Three files in each language: the log, the store, and a demo that crashes and recovers on purpose, with a check after every scene. First the log. It knows only bytes, not keys.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p><code>Wal.java</code></p>
+<pre><code class="language-java">import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Consumer;
+import java.util.zip.CRC32;
+
+/** Write-ahead log: an append-only file of records. Each record is [length 4 bytes][CRC32 4 bytes][payload]. */
+final class Wal implements AutoCloseable {
+    enum SyncPolicy { EVERY_WRITE, EVERY_N }
+
+    static final int HEADER = 8;                        // 4 bytes length + 4 bytes checksum
+    static final int MAX_RECORD = 1 &lt;&lt; 20;              // 1 MB; a bigger length can only be garbage
+
+    /** What replay found: good records, where the good part ends, and how many bytes after it are torn. */
+    record ReplayResult(int records, long validBytes, long tornBytes) {}
+
+    private final FileChannel ch;
+    private final SyncPolicy policy;
+    private final int syncEvery;
+    private final List&lt;byte[]&gt; pending = new ArrayList&lt;&gt;();   // EVERY_N: records still in our memory
+    private int fsyncs = 0;
+
+    /** Opens the log for appending. validBytes comes from replay: anything after it is a torn tail, cut it off. */
+    Wal(Path path, SyncPolicy policy, int syncEvery, long validBytes) throws IOException {
+        this.policy = policy;
+        this.syncEvery = syncEvery;
+        ch = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+        if (ch.size() &gt; validBytes) {
+            ch.truncate(validBytes);                    // else new records would sit behind garbage
+            ch.force(true);
+        }
+        ch.position(validBytes);
+    }
+
+    /** Adds one record. Returns only when the record is as safe as the policy promises. */
+    void append(byte[] payload) throws IOException {
+        CRC32 crc = new CRC32();
+        crc.update(payload);
+        ByteBuffer frame = ByteBuffer.allocate(HEADER + payload.length).order(ByteOrder.LITTLE_ENDIAN);
+        frame.putInt(payload.length).putInt((int) crc.getValue()).put(payload);
+        pending.add(frame.array());
+        if (policy == SyncPolicy.EVERY_WRITE || pending.size() &gt;= syncEvery) sync();
+    }
+
+    /** Writes every pending record, then fsync: after this they survive a power cut. */
+    void sync() throws IOException {
+        if (pending.isEmpty()) return;
+        for (byte[] f : pending) {
+            ByteBuffer b = ByteBuffer.wrap(f);
+            while (b.hasRemaining()) ch.write(b);
+        }
+        pending.clear();
+        ch.force(false);                                // fsync: OS cache -&gt; disk
+        fsyncs++;
+    }
+
+    /** Empties the log (after a snapshot has saved everything in it). */
+    void reset() throws IOException {
+        sync();
+        ch.truncate(0);
+        ch.position(0);
+        ch.force(true);
+    }
+
+    int fsyncCount() { return fsyncs; }
+    long size() throws IOException { return ch.size(); }
+
+    /** Test hook: the process dies. Records still in our memory are lost; nothing is synced. */
+    void simulateCrash() throws IOException {
+        pending.clear();
+        ch.close();
+    }
+
+    @Override public void close() throws IOException {
+        sync();
+        ch.close();
+    }
+
+    /** Calls fn for every good record, in order. Stops at the first short or broken record (a torn tail). */
+    static ReplayResult replay(Path path, Consumer&lt;byte[]&gt; fn) throws IOException {
+        if (!Files.exists(path)) return new ReplayResult(0, 0, 0);
+        byte[] all = Files.readAllBytes(path);
+        ByteBuffer buf = ByteBuffer.wrap(all).order(ByteOrder.LITTLE_ENDIAN);
+        int records = 0;
+        long good = 0;
+        while (all.length - good &gt;= HEADER) {
+            int len = buf.getInt((int) good);
+            int expected = buf.getInt((int) good + 4);
+            if (len &lt; 0 || len &gt; MAX_RECORD || all.length - good - HEADER &lt; len) break;   // garbage or cut short
+            CRC32 crc = new CRC32();
+            crc.update(all, (int) good + HEADER, len);
+            if ((int) crc.getValue() != expected) break;                                  // half-written bytes
+            byte[] payload = new byte[len];
+            System.arraycopy(all, (int) good + HEADER, payload, 0, len);
+            fn.accept(payload);
+            records++;
+            good += HEADER + len;
+        }
+        return new ReplayResult(records, good, all.length - good);
+    }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p><code>wal.go</code></p>
+<pre><code class="language-go">package main
+
+import (
+	"encoding/binary"
+	"hash/crc32"
+	"os"
+)
+
+// SyncPolicy says when the log calls fsync.
+type SyncPolicy int
+
+const (
+	EveryWrite SyncPolicy = iota
+	EveryN
+)
+
+const (
+	walHeader = 8       // 4 bytes length + 4 bytes checksum
+	maxRecord = 1 &lt;&lt; 20 // 1 MB; a bigger length can only be garbage
+)
+
+// ReplayResult is what replay found: good records, where the good part ends, and the torn bytes after it.
+type ReplayResult struct {
+	Records    int
+	ValidBytes int64
+	TornBytes  int64
+}
+
+// Wal is a write-ahead log: an append-only file of records [length 4 bytes][CRC32 4 bytes][payload].
+type Wal struct {
+	f         *os.File
+	policy    SyncPolicy
+	syncEvery int
+	pending   [][]byte // EveryN: records still in our memory
+	fsyncs    int
+}
+
+// OpenWal opens the log for appending. validBytes comes from replay: anything after it is a torn tail, cut it off.
+func OpenWal(path string, policy SyncPolicy, syncEvery int, validBytes int64) (*Wal, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if st.Size() &gt; validBytes {
+		if err := f.Truncate(validBytes); err != nil { // else new records would sit behind garbage
+			return nil, err
+		}
+		if err := f.Sync(); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := f.Seek(validBytes, 0); err != nil {
+		return nil, err
+	}
+	return &amp;Wal{f: f, policy: policy, syncEvery: syncEvery}, nil
+}
+
+// Append adds one record. It returns only when the record is as safe as the policy promises.
+func (w *Wal) Append(payload []byte) error {
+	frame := make([]byte, walHeader+len(payload))
+	binary.LittleEndian.PutUint32(frame[0:4], uint32(len(payload)))
+	binary.LittleEndian.PutUint32(frame[4:8], crc32.ChecksumIEEE(payload))
+	copy(frame[walHeader:], payload)
+	w.pending = append(w.pending, frame)
+	if w.policy == EveryWrite || len(w.pending) &gt;= w.syncEvery {
+		return w.Sync()
+	}
+	return nil
+}
+
+// Sync writes every pending record, then fsync: after this they survive a power cut.
+func (w *Wal) Sync() error {
+	if len(w.pending) == 0 {
+		return nil
+	}
+	for _, fr := range w.pending {
+		if _, err := w.f.Write(fr); err != nil {
+			return err
+		}
+	}
+	w.pending = nil
+	w.fsyncs++
+	return w.f.Sync() // fsync: OS cache -&gt; disk
+}
+
+// Reset empties the log (after a snapshot has saved everything in it).
+func (w *Wal) Reset() error {
+	if err := w.Sync(); err != nil {
+		return err
+	}
+	if err := w.f.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := w.f.Seek(0, 0); err != nil {
+		return err
+	}
+	return w.f.Sync()
+}
+
+func (w *Wal) FsyncCount() int { return w.fsyncs }
+
+func (w *Wal) Size() int64 {
+	st, err := w.f.Stat()
+	if err != nil {
+		return -1
+	}
+	return st.Size()
+}
+
+// SimulateCrash is a test hook: the process dies. Records still in our memory are lost; nothing is synced.
+func (w *Wal) SimulateCrash() {
+	w.pending = nil
+	w.f.Close()
+}
+
+func (w *Wal) Close() error {
+	if err := w.Sync(); err != nil {
+		return err
+	}
+	return w.f.Close()
+}
+
+// Replay calls fn for every good record, in order. It stops at the first short or broken record (a torn tail).
+func Replay(path string, fn func([]byte)) (ReplayResult, error) {
+	all, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return ReplayResult{}, nil
+	}
+	if err != nil {
+		return ReplayResult{}, err
+	}
+	records, good := 0, int64(0)
+	total := int64(len(all))
+	for total-good &gt;= walHeader {
+		n := int64(binary.LittleEndian.Uint32(all[good : good+4]))
+		expected := binary.LittleEndian.Uint32(all[good+4 : good+8])
+		if n &gt; maxRecord || total-good-walHeader &lt; n { // garbage or cut short
+			break
+		}
+		payload := all[good+walHeader : good+walHeader+n]
+		if crc32.ChecksumIEEE(payload) != expected { // half-written bytes
+			break
+		}
+		fn(payload)
+		records++
+		good += walHeader + n
+	}
+	return ReplayResult{Records: records, ValidBytes: good, TornBytes: total - good}, nil
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p><code>wal.h</code></p>
+<pre><code class="language-cpp">// Write-ahead log in C++14: an append-only file of records [length 4 bytes][CRC32 4 bytes][payload].
+#pragma once
+#include &lt;cstdint&gt;
+#include &lt;cstdio&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+#ifdef _WIN32
+#include &lt;io.h&gt;        // _commit, _chsize
+extern "C" int _fileno(FILE*);   // in the C runtime, but hidden by -std=c++14 on MinGW
+#else
+#include &lt;fcntl.h&gt;
+#include &lt;unistd.h&gt;    // fsync, ftruncate
+#endif
+
+typedef std::vector&lt;uint8_t&gt; Bytes;
+
+// CRC32 (the same one Java's CRC32 and Go's crc32.ChecksumIEEE compute).
+inline uint32_t crc32(const uint8_t* p, size_t n) {
+    static uint32_t table[256];
+    static bool ready = false;
+    if (!ready) {
+        for (uint32_t i = 0; i &lt; 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k &lt; 8; k++) c = (c &amp; 1) ? 0xEDB88320u ^ (c &gt;&gt; 1) : c &gt;&gt; 1;
+            table[i] = c;
+        }
+        ready = true;
+    }
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i &lt; n; i++) c = table[(c ^ p[i]) &amp; 0xFF] ^ (c &gt;&gt; 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+inline void putU32(Bytes&amp; b, uint32_t v) { for (int i = 0; i &lt; 4; i++) b.push_back(uint8_t(v &gt;&gt; (8 * i))); }
+inline uint32_t getU32(const uint8_t* p) { return p[0] | (p[1] &lt;&lt; 8) | (p[2] &lt;&lt; 16) | (uint32_t(p[3]) &lt;&lt; 24); }
+
+// fflush moves our buffer to the OS; fsync moves the OS cache to the disk.
+inline void flushAndSync(FILE* f) {
+    if (fflush(f) != 0) throw std::runtime_error("fflush failed");
+#ifdef _WIN32
+    if (_commit(_fileno(f)) != 0) throw std::runtime_error("fsync failed");
+#else
+    if (fsync(fileno(f)) != 0) throw std::runtime_error("fsync failed");
+#endif
+}
+
+inline void truncateFile(const std::string&amp; path, long len) {
+    FILE* f = fopen(path.c_str(), "r+b");
+    if (!f) return;                                    // no file yet: nothing to cut
+#ifdef _WIN32
+    int rc = _chsize(_fileno(f), len);
+#else
+    int rc = ftruncate(fileno(f), len);
+#endif
+    if (rc != 0) { fclose(f); throw std::runtime_error("truncate failed"); }
+    flushAndSync(f);
+    fclose(f);
+}
+
+inline Bytes readAll(const std::string&amp; path) {
+    Bytes all;
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return all;                                // missing file = empty
+    uint8_t buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) &gt; 0) all.insert(all.end(), buf, buf + n);
+    fclose(f);
+    return all;
+}
+
+enum class SyncPolicy { EVERY_WRITE, EVERY_N };
+
+// What replay found: good records, where the good part ends, and the torn bytes after it.
+struct ReplayResult { int records; long validBytes; long tornBytes; };
+
+class Wal {
+public:
+    static const int HEADER = 8;                       // 4 bytes length + 4 bytes checksum
+    static const uint32_t MAX_RECORD = 1 &lt;&lt; 20;        // 1 MB; a bigger length can only be garbage
+
+    // Opens the log for appending. validBytes comes from replay: anything after it is a torn tail, cut it off.
+    Wal(const std::string&amp; path, SyncPolicy policy, int syncEvery, long validBytes)
+        : path_(path), policy_(policy), syncEvery_(syncEvery) {
+        Bytes now = readAll(path);
+        if (long(now.size()) &gt; validBytes) truncateFile(path, validBytes);   // else new records sit behind garbage
+        f_ = fopen(path.c_str(), "ab");
+        if (!f_) throw std::runtime_error("cannot open " + path);
+    }
+
+    // Adds one record. Returns only when the record is as safe as the policy promises.
+    void append(const Bytes&amp; payload) {
+        Bytes frame;
+        putU32(frame, uint32_t(payload.size()));
+        putU32(frame, crc32(payload.data(), payload.size()));
+        frame.insert(frame.end(), payload.begin(), payload.end());
+        pending_.push_back(frame);
+        if (policy_ == SyncPolicy::EVERY_WRITE || int(pending_.size()) &gt;= syncEvery_) sync();
+    }
+
+    // Writes every pending record, then fsync: after this they survive a power cut.
+    void sync() {
+        if (pending_.empty()) return;
+        for (const Bytes&amp; fr : pending_)
+            if (fwrite(fr.data(), 1, fr.size(), f_) != fr.size()) throw std::runtime_error("write failed");
+        pending_.clear();
+        flushAndSync(f_);
+        fsyncs_++;
+    }
+
+    // Empties the log (after a snapshot has saved everything in it).
+    void reset() {
+        sync();
+        fclose(f_);
+        f_ = fopen(path_.c_str(), "wb");                // "wb" cuts the file to 0 bytes
+        if (!f_) throw std::runtime_error("cannot reset " + path_);
+        flushAndSync(f_);
+        fclose(f_);
+        f_ = fopen(path_.c_str(), "ab");
+        if (!f_) throw std::runtime_error("cannot open " + path_);
+    }
+
+    int fsyncCount() const { return fsyncs_; }
+    long size() { fflush(f_); return long(readAll(path_).size()); }
+
+    // Test hook: the process dies. Records still in our memory are lost; nothing is synced.
+    void simulateCrash() { pending_.clear(); fclose(f_); f_ = nullptr; }
+
+    void close() { sync(); fclose(f_); f_ = nullptr; }
+
+    // Calls fn for every good record, in order. Stops at the first short or broken record (a torn tail).
+    template &lt;class Fn&gt;
+    static ReplayResult replay(const std::string&amp; path, Fn fn) {
+        Bytes all = readAll(path);
+        long total = long(all.size()), good = 0;
+        int records = 0;
+        while (total - good &gt;= HEADER) {
+            uint32_t len = getU32(&amp;all[good]);
+            uint32_t expected = getU32(&amp;all[good + 4]);
+            if (len &gt; MAX_RECORD || total - good - HEADER &lt; long(len)) break;   // garbage or cut short
+            const uint8_t* p = all.data() + good + HEADER;
+            if (crc32(p, len) != expected) break;                               // half-written bytes
+            fn(Bytes(p, p + len));
+            records++;
+            good += HEADER + long(len);
+        }
+        return ReplayResult{records, good, total - good};
+    }
+
+private:
+    std::string path_;
+    SyncPolicy policy_;
+    int syncEvery_;
+    FILE* f_ = nullptr;
+    std::vector&lt;Bytes&gt; pending_;                        // EVERY_N: records still in our memory
+    int fsyncs_ = 0;
+};</code></pre>
+    </div>
+  </div>
+  <h3 id="persist-full-2">Full code, part 2: the store</h3>
+  <p>The store turns ops into bytes and back, rebuilds memory on open, takes snapshots and flushes the optional SSTable.</p>
+  <div class="tabs" data-tabs="lang">
+    <div class="tab-panel" data-title="Java">
+      <p><code>DurableKv.java</code></p>
+<pre><code class="language-java">import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.function.LongSupplier;
+import java.util.zip.CRC32;
+
+/**
+ * A small key-value store that survives a restart.
+ * Write path: log the change in the WAL first, then change the map in memory.
+ * Restart: load the latest snapshot, then replay the WAL records that are newer than it.
+ */
+final class DurableKv implements AutoCloseable {
+    static final long NEVER = Long.MAX_VALUE;
+
+    record Entry(String value, long expiresAt) {}
+    /** One change. value == null means delete. */
+    record Op(String key, String value, long expiresAt) {
+        static Op set(String k, String v, long exp) { return new Op(k, v, exp); }
+        static Op del(String k) { return new Op(k, null, NEVER); }
+    }
+    record Recovery(int snapshotKeys, long snapshotSeq, int replayed, int skipped, long tornBytes) {}
+    record IndexEntry(String firstKey, int offset) {}
+    record SstHit(String value, int bytesRead) {}
+
+    private final Path dir;
+    private final LongSupplier clock;
+    private final Map&lt;String, Entry&gt; data = new HashMap&lt;&gt;();
+    private long seq = 0;                               // number of the last logged change
+    private Wal wal;
+    private Recovery recovery;
+
+    private DurableKv(Path dir, LongSupplier clock) { this.dir = dir; this.clock = clock; }
+
+    /** Opens the store and rebuilds memory: snapshot first, then the newer WAL records. */
+    static DurableKv open(Path dir, Wal.SyncPolicy policy, int syncEvery, LongSupplier clock) throws IOException {
+        Files.createDirectories(dir);
+        Files.deleteIfExists(dir.resolve("snapshot.tmp"));       // half-written snapshot from a crash
+        DurableKv kv = new DurableKv(dir, clock);
+        long snapSeq = kv.loadSnapshot();
+        int snapKeys = kv.data.size();
+        int[] counts = new int[2];                               // [0] replayed, [1] skipped
+        Wal.ReplayResult r = Wal.replay(dir.resolve("wal.log"), payload -&gt; {
+            ByteBuffer b = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN);
+            long recSeq = b.getLong();
+            if (recSeq &lt;= kv.seq) { counts[1]++; return; }       // already inside the snapshot
+            int n = b.getShort() &amp; 0xFFFF;
+            for (int i = 0; i &lt; n; i++) kv.apply(readOp(b));
+            kv.seq = recSeq;
+            counts[0]++;
+        });
+        kv.wal = new Wal(dir.resolve("wal.log"), policy, syncEvery, r.validBytes());
+        kv.recovery = new Recovery(snapKeys, snapSeq, counts[0], counts[1], r.tornBytes());
+        return kv;
+    }
+
+    Recovery recovery() { return recovery; }
+
+    synchronized String get(String key) {
+        Entry e = data.get(key);
+        return e != null &amp;&amp; clock.getAsLong() &lt; e.expiresAt() ? e.value() : null;   // lazy expiry
+    }
+
+    void set(String key, String value, long ttlMillis) throws IOException {
+        long exp = ttlMillis &gt; 0 ? clock.getAsLong() + ttlMillis : NEVER;           // store the END time
+        commit(List.of(Op.set(key, value, exp)));
+    }
+
+    synchronized boolean delete(String key) throws IOException {
+        if (get(key) == null) return false;
+        commit(List.of(Op.del(key)));
+        return true;
+    }
+
+    /** All the ops become ONE log record, so after a crash you get all of them or none. */
+    synchronized void commit(List&lt;Op&gt; ops) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        putLong(out, seq + 1);
+        putShort(out, ops.size());
+        for (Op op : ops) writeOp(out, op);
+        wal.append(out.toByteArray());                  // 1. log first (fsync, as the policy says)
+        seq++;
+        for (Op op : ops) apply(op);                    // 2. then change memory
+    }
+
+    /** Snapshot: save the whole map, then empty the log. */
+    synchronized void snapshot() throws IOException {
+        writeSnapshotFile();
+        wal.reset();                                    // a crash before this line is safe: replay skips old seqs
+    }
+
+    /** Steps 1-3 of a snapshot: write a temp file, fsync it, rename it over the old snapshot. */
+    synchronized void writeSnapshotFile() throws IOException {
+        wal.sync();
+        long now = clock.getAsLong();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write("KVS1".getBytes(StandardCharsets.US_ASCII));
+        putLong(out, seq);                              // "everything up to this seq is inside"
+        List&lt;String&gt; keys = new ArrayList&lt;&gt;();
+        for (Map.Entry&lt;String, Entry&gt; me : data.entrySet())
+            if (now &lt; me.getValue().expiresAt()) keys.add(me.getKey());
+        keys.sort(null);                                // sorted: same bytes in every language
+        putInt(out, keys.size());
+        for (String k : keys) writeEntry(out, k, data.get(k));
+        CRC32 crc = new CRC32();
+        crc.update(out.toByteArray());
+        putInt(out, (int) crc.getValue());              // checksum of the whole file at the end
+        Path tmp = dir.resolve("snapshot.tmp");
+        try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+                StandardOpenOption.TRUNCATE_EXISTING)) {
+            ByteBuffer b = ByteBuffer.wrap(out.toByteArray());
+            while (b.hasRemaining()) ch.write(b);
+            ch.force(true);
+        }
+        Files.move(tmp, dir.resolve("snapshot.dat"), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        syncDir(dir);
+    }
+
+    /** Optional: write the live keys as a sorted file (an SSTable) with a sparse index of every n-th key. */
+    synchronized List&lt;IndexEntry&gt; flushSSTable(Path file, int every) throws IOException {
+        long now = clock.getAsLong();
+        TreeMap&lt;String, Entry&gt; sorted = new TreeMap&lt;&gt;();
+        for (Map.Entry&lt;String, Entry&gt; me : data.entrySet())
+            if (now &lt; me.getValue().expiresAt()) sorted.put(me.getKey(), me.getValue());
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        List&lt;IndexEntry&gt; index = new ArrayList&lt;&gt;();
+        int i = 0;
+        for (Map.Entry&lt;String, Entry&gt; me : sorted.entrySet()) {
+            if (i++ % every == 0) index.add(new IndexEntry(me.getKey(), out.size()));
+            writeEntry(out, me.getKey(), me.getValue());
+        }
+        Files.write(file, out.toByteArray());
+        try (FileChannel ch = FileChannel.open(file, StandardOpenOption.WRITE)) { ch.force(true); }
+        return index;
+    }
+
+    /** Looks up one key in an SSTable: binary-search the index, then read only that one block. */
+    static SstHit sstGet(Path file, List&lt;IndexEntry&gt; index, String key) throws IOException {
+        int lo = 0, hi = index.size() - 1, pick = -1;
+        while (lo &lt;= hi) {                              // last block whose first key &lt;= key
+            int mid = (lo + hi) / 2;
+            if (index.get(mid).firstKey().compareTo(key) &lt;= 0) { pick = mid; lo = mid + 1; } else hi = mid - 1;
+        }
+        if (pick &lt; 0) return new SstHit(null, 0);      // smaller than every key in the file
+        byte[] all = Files.readAllBytes(file);         // a real engine reads just [start, end) from disk
+        int start = index.get(pick).offset();
+        int end = pick + 1 &lt; index.size() ? index.get(pick + 1).offset() : all.length;
+        ByteBuffer b = ByteBuffer.wrap(all, start, end - start).order(ByteOrder.LITTLE_ENDIAN);
+        while (b.position() &lt; end) {
+            Op e = readEntry(b);
+            if (e.key().equals(key)) return new SstHit(e.value(), end - start);
+        }
+        return new SstHit(null, end - start);
+    }
+
+    /** Test hook: the process dies without closing anything. */
+    void crash() throws IOException { wal.simulateCrash(); }
+
+    int fsyncCount() { return wal.fsyncCount(); }
+    long walBytes() throws IOException { return wal.size(); }
+    long seq() { return seq; }
+    synchronized int size() { return data.size(); }
+
+    @Override public synchronized void close() throws IOException { wal.close(); }
+
+    // ---------- helpers ----------
+
+    private void apply(Op op) {
+        if (op.value() == null) data.remove(op.key());
+        else data.put(op.key(), new Entry(op.value(), op.expiresAt()));
+    }
+
+    private long loadSnapshot() throws IOException {
+        Path p = dir.resolve("snapshot.dat");
+        if (!Files.exists(p)) return 0;
+        byte[] all = Files.readAllBytes(p);
+        if (all.length &lt; 20) throw new IOException("snapshot.dat is damaged: stop, do not start empty");
+        CRC32 crc = new CRC32();
+        crc.update(all, 0, all.length - 4);
+        ByteBuffer b = ByteBuffer.wrap(all).order(ByteOrder.LITTLE_ENDIAN);
+        if (b.getInt(all.length - 4) != (int) crc.getValue() || !new String(all, 0, 4, StandardCharsets.US_ASCII).equals("KVS1"))
+            throw new IOException("snapshot.dat is damaged: stop, do not start empty");
+        b.position(4);
+        seq = b.getLong();
+        int n = b.getInt();
+        long now = clock.getAsLong();
+        for (int i = 0; i &lt; n; i++) {
+            Op e = readEntry(b);
+            if (now &lt; e.expiresAt()) data.put(e.key(), new Entry(e.value(), e.expiresAt()));   // skip expired
+        }
+        return seq;
+    }
+
+    private static void syncDir(Path dir) {
+        try (FileChannel ch = FileChannel.open(dir, StandardOpenOption.READ)) {
+            ch.force(true);                             // Linux: makes the rename itself durable
+        } catch (IOException e) {
+            // Windows cannot open a folder this way; NTFS logs the rename itself
+        }
+    }
+
+    // Record op:     [type 1=set 2=del][key][value][expiresAt]   (value and expiresAt only for set)
+    // Entry (snapshot / SSTable): [key][value][expiresAt]
+    // A string is [length 2 bytes or 4 bytes][UTF-8 bytes]. All numbers are little-endian.
+    private static void writeOp(ByteArrayOutputStream out, Op op) {
+        out.write(op.value() == null ? 2 : 1);
+        putStr16(out, op.key());
+        if (op.value() != null) { putStr32(out, op.value()); putLong(out, op.expiresAt()); }
+    }
+
+    private static Op readOp(ByteBuffer b) {
+        int type = b.get();
+        String k = getStr(b, b.getShort() &amp; 0xFFFF);
+        if (type == 2) return Op.del(k);
+        String v = getStr(b, b.getInt());
+        return Op.set(k, v, b.getLong());
+    }
+
+    private static void writeEntry(ByteArrayOutputStream out, String k, Entry e) {
+        putStr16(out, k);
+        putStr32(out, e.value());
+        putLong(out, e.expiresAt());
+    }
+
+    private static Op readEntry(ByteBuffer b) {
+        String k = getStr(b, b.getShort() &amp; 0xFFFF);
+        String v = getStr(b, b.getInt());
+        return Op.set(k, v, b.getLong());
+    }
+
+    private static String getStr(ByteBuffer b, int len) {
+        byte[] s = new byte[len];
+        b.get(s);
+        return new String(s, StandardCharsets.UTF_8);
+    }
+
+    private static void putStr16(ByteArrayOutputStream out, String s) {
+        byte[] u = s.getBytes(StandardCharsets.UTF_8);
+        putShort(out, u.length);
+        out.write(u, 0, u.length);
+    }
+
+    private static void putStr32(ByteArrayOutputStream out, String s) {
+        byte[] u = s.getBytes(StandardCharsets.UTF_8);
+        putInt(out, u.length);
+        out.write(u, 0, u.length);
+    }
+
+    private static void putShort(ByteArrayOutputStream out, int v) { out.write(v); out.write(v &gt;&gt;&gt; 8); }
+    private static void putInt(ByteArrayOutputStream out, int v) { for (int i = 0; i &lt; 4; i++) out.write(v &gt;&gt;&gt; (8 * i)); }
+    private static void putLong(ByteArrayOutputStream out, long v) { for (int i = 0; i &lt; 8; i++) out.write((int) (v &gt;&gt;&gt; (8 * i))); }
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="Go">
+      <p><code>store.go</code></p>
+<pre><code class="language-go">package main
+
+import (
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+)
+
+const Never = int64(math.MaxInt64)
+
+type Entry struct {
+	Value     string
+	ExpiresAt int64
+}
+
+// Op is one change. Del == true means delete.
+type Op struct {
+	Key       string
+	Value     string
+	ExpiresAt int64
+	Del       bool
+}
+
+func SetOp(k, v string, exp int64) Op { return Op{Key: k, Value: v, ExpiresAt: exp} }
+func DelOp(k string) Op              { return Op{Key: k, ExpiresAt: Never, Del: true} }
+
+type Recovery struct {
+	SnapshotKeys int
+	SnapshotSeq  int64
+	Replayed     int
+	Skipped      int
+	TornBytes    int64
+}
+
+type IndexEntry struct {
+	FirstKey string
+	Offset   int
+}
+
+// DurableKv is a small key-value store that survives a restart.
+// Write path: log the change in the WAL first, then change the map in memory.
+// Restart: load the latest snapshot, then replay the WAL records that are newer than it.
+type DurableKv struct {
+	mu       sync.Mutex
+	dir      string
+	clock    func() int64
+	data     map[string]Entry
+	seq      int64 // number of the last logged change
+	wal      *Wal
+	recovery Recovery
+}
+
+// Open opens the store and rebuilds memory: snapshot first, then the newer WAL records.
+func Open(dir string, policy SyncPolicy, syncEvery int, clock func() int64) (*DurableKv, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	os.Remove(filepath.Join(dir, "snapshot.tmp")) // half-written snapshot from a crash
+	kv := &amp;DurableKv{dir: dir, clock: clock, data: map[string]Entry{}}
+	snapSeq, err := kv.loadSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	snapKeys := len(kv.data)
+	replayed, skipped := 0, 0
+	r, err := Replay(filepath.Join(dir, "wal.log"), func(payload []byte) {
+		rd := &amp;reader{b: payload}
+		recSeq := int64(rd.u64())
+		if recSeq &lt;= kv.seq { // already inside the snapshot
+			skipped++
+			return
+		}
+		n := int(rd.u16())
+		for i := 0; i &lt; n; i++ {
+			kv.apply(readOp(rd))
+		}
+		kv.seq = recSeq
+		replayed++
+	})
+	if err != nil {
+		return nil, err
+	}
+	if kv.wal, err = OpenWal(filepath.Join(dir, "wal.log"), policy, syncEvery, r.ValidBytes); err != nil {
+		return nil, err
+	}
+	kv.recovery = Recovery{snapKeys, snapSeq, replayed, skipped, r.TornBytes}
+	return kv, nil
+}
+
+func (kv *DurableKv) Recovery() Recovery { return kv.recovery }
+
+// Get returns the value and true, or "" and false if the key is missing or expired (lazy expiry).
+func (kv *DurableKv) Get(key string) (string, bool) {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	return kv.getLocked(key)
+}
+
+func (kv *DurableKv) getLocked(key string) (string, bool) {
+	e, ok := kv.data[key]
+	if !ok || kv.clock() &gt;= e.ExpiresAt {
+		return "", false
+	}
+	return e.Value, true
+}
+
+func (kv *DurableKv) Set(key, value string, ttlMillis int64) error {
+	exp := Never
+	if ttlMillis &gt; 0 {
+		exp = kv.clock() + ttlMillis // store the END time
+	}
+	return kv.Commit([]Op{SetOp(key, value, exp)})
+}
+
+func (kv *DurableKv) Delete(key string) (bool, error) {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	if _, ok := kv.getLocked(key); !ok {
+		return false, nil
+	}
+	return true, kv.commitLocked([]Op{DelOp(key)})
+}
+
+// Commit turns all the ops into ONE log record, so after a crash you get all of them or none.
+func (kv *DurableKv) Commit(ops []Op) error {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	return kv.commitLocked(ops)
+}
+
+func (kv *DurableKv) commitLocked(ops []Op) error {
+	var out []byte
+	out = binary.LittleEndian.AppendUint64(out, uint64(kv.seq+1))
+	out = binary.LittleEndian.AppendUint16(out, uint16(len(ops)))
+	for _, op := range ops {
+		out = writeOp(out, op)
+	}
+	if err := kv.wal.Append(out); err != nil { // 1. log first (fsync, as the policy says)
+		return err
+	}
+	kv.seq++
+	for _, op := range ops { // 2. then change memory
+		kv.apply(op)
+	}
+	return nil
+}
+
+// Snapshot saves the whole map, then empties the log.
+// It holds the lock the whole time, so no write can slip in between the two steps.
+func (kv *DurableKv) Snapshot() error {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	if err := kv.writeSnapshotLocked(); err != nil {
+		return err
+	}
+	return kv.wal.Reset() // a crash before this line is safe: replay skips old seqs
+}
+
+// WriteSnapshotFile does steps 1-3 of a snapshot: write a temp file, fsync it, rename it over the old snapshot.
+func (kv *DurableKv) WriteSnapshotFile() error {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	return kv.writeSnapshotLocked()
+}
+
+func (kv *DurableKv) writeSnapshotLocked() error {
+	if err := kv.wal.Sync(); err != nil {
+		return err
+	}
+	keys := kv.liveKeysSorted() // sorted: same bytes in every language
+	out := []byte("KVS1")
+	out = binary.LittleEndian.AppendUint64(out, uint64(kv.seq)) // "everything up to this seq is inside"
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(keys)))
+	for _, k := range keys {
+		out = writeEntry(out, k, kv.data[k])
+	}
+	out = binary.LittleEndian.AppendUint32(out, crc32.ChecksumIEEE(out)) // checksum of the whole file at the end
+	tmp := filepath.Join(kv.dir, "snapshot.tmp")
+	if err := writeFileSync(tmp, out); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(kv.dir, "snapshot.dat")); err != nil { // atomic replace
+		return err
+	}
+	syncDir(kv.dir)
+	return nil
+}
+
+// FlushSSTable (optional) writes the live keys as a sorted file with a sparse index of every n-th key.
+func (kv *DurableKv) FlushSSTable(file string, every int) ([]IndexEntry, error) {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	var out []byte
+	var index []IndexEntry
+	for i, k := range kv.liveKeysSorted() {
+		if i%every == 0 {
+			index = append(index, IndexEntry{k, len(out)})
+		}
+		out = writeEntry(out, k, kv.data[k])
+	}
+	return index, writeFileSync(file, out)
+}
+
+// SstGet looks up one key in an SSTable: binary-search the index, then read only that one block.
+func SstGet(file string, index []IndexEntry, key string) (string, bool, int, error) {
+	lo, hi, pick := 0, len(index)-1, -1
+	for lo &lt;= hi { // last block whose first key &lt;= key
+		mid := (lo + hi) / 2
+		if index[mid].FirstKey &lt;= key {
+			pick, lo = mid, mid+1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if pick &lt; 0 {
+		return "", false, 0, nil // smaller than every key in the file
+	}
+	all, err := os.ReadFile(file) // a real engine reads just [start, end) from disk
+	if err != nil {
+		return "", false, 0, err
+	}
+	start, end := index[pick].Offset, len(all)
+	if pick+1 &lt; len(index) {
+		end = index[pick+1].Offset
+	}
+	rd := &amp;reader{b: all[start:end]}
+	for rd.pos &lt; len(rd.b) {
+		e := readEntry(rd)
+		if e.Key == key {
+			return e.Value, true, end - start, nil
+		}
+	}
+	return "", false, end - start, nil
+}
+
+// Crash is a test hook: the process dies without closing anything.
+func (kv *DurableKv) Crash() { kv.wal.SimulateCrash() }
+
+func (kv *DurableKv) FsyncCount() int { return kv.wal.FsyncCount() }
+func (kv *DurableKv) WalBytes() int64 { return kv.wal.Size() }
+func (kv *DurableKv) Seq() int64      { return kv.seq }
+func (kv *DurableKv) Size() int {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	return len(kv.data)
+}
+
+func (kv *DurableKv) Close() error {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	return kv.wal.Close()
+}
+
+// ---------- helpers ----------
+
+func (kv *DurableKv) apply(op Op) {
+	if op.Del {
+		delete(kv.data, op.Key)
+	} else {
+		kv.data[op.Key] = Entry{op.Value, op.ExpiresAt}
+	}
+}
+
+func (kv *DurableKv) liveKeysSorted() []string {
+	now := kv.clock()
+	keys := []string{}
+	for k, e := range kv.data {
+		if now &lt; e.ExpiresAt {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func (kv *DurableKv) loadSnapshot() (int64, error) {
+	all, err := os.ReadFile(filepath.Join(kv.dir, "snapshot.dat"))
+	if os.IsNotExist(err) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	damaged := errors.New("snapshot.dat is damaged: stop, do not start empty")
+	if len(all) &lt; 20 {
+		return 0, damaged
+	}
+	body := all[:len(all)-4]
+	if crc32.ChecksumIEEE(body) != binary.LittleEndian.Uint32(all[len(all)-4:]) || string(all[:4]) != "KVS1" {
+		return 0, damaged
+	}
+	rd := &amp;reader{b: body, pos: 4}
+	kv.seq = int64(rd.u64())
+	n := int(rd.u32())
+	now := kv.clock()
+	for i := 0; i &lt; n; i++ {
+		e := readEntry(rd)
+		if now &lt; e.ExpiresAt { // skip expired
+			kv.data[e.Key] = Entry{e.Value, e.ExpiresAt}
+		}
+	}
+	return kv.seq, nil
+}
+
+func writeFileSync(path string, b []byte) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func syncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	d.Sync() // Linux: makes the rename itself durable; Windows returns an error we ignore
+	d.Close()
+}
+
+// Record op:     [type 1=set 2=del][key][value][expiresAt]   (value and expiresAt only for set)
+// Entry (snapshot / SSTable): [key][value][expiresAt]
+// A string is [length 2 bytes or 4 bytes][UTF-8 bytes]. All numbers are little-endian.
+func writeOp(out []byte, op Op) []byte {
+	if op.Del {
+		out = append(out, 2)
+		return putStr16(out, op.Key)
+	}
+	out = append(out, 1)
+	return writeEntry(out, op.Key, Entry{op.Value, op.ExpiresAt})
+}
+
+func readOp(rd *reader) Op {
+	t := rd.u8()
+	if t == 2 {
+		return DelOp(rd.str(int(rd.u16())))
+	}
+	return readEntry(rd)
+}
+
+func writeEntry(out []byte, k string, e Entry) []byte {
+	out = putStr16(out, k)
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(e.Value)))
+	out = append(out, e.Value...)
+	return binary.LittleEndian.AppendUint64(out, uint64(e.ExpiresAt))
+}
+
+func readEntry(rd *reader) Op {
+	k := rd.str(int(rd.u16()))
+	v := rd.str(int(rd.u32()))
+	return SetOp(k, v, int64(rd.u64()))
+}
+
+func putStr16(out []byte, s string) []byte {
+	out = binary.LittleEndian.AppendUint16(out, uint16(len(s)))
+	return append(out, s...)
+}
+
+// reader walks through a byte slice.
+type reader struct {
+	b   []byte
+	pos int
+}
+
+func (r *reader) u8() byte    { r.pos++; return r.b[r.pos-1] }
+func (r *reader) u16() uint16 { r.pos += 2; return binary.LittleEndian.Uint16(r.b[r.pos-2:]) }
+func (r *reader) u32() uint32 { r.pos += 4; return binary.LittleEndian.Uint32(r.b[r.pos-4:]) }
+func (r *reader) u64() uint64 { r.pos += 8; return binary.LittleEndian.Uint64(r.b[r.pos-8:]) }
+func (r *reader) str(n int) string {
+	r.pos += n
+	return string(r.b[r.pos-n : r.pos])
+}</code></pre>
+    </div>
+    <div class="tab-panel" data-title="C++">
+      <p><code>durable_kv.h</code></p>
+<pre><code class="language-cpp">// A small key-value store that survives a restart (C++14).
+// Write path: log the change in the WAL first, then change the map in memory.
+// Restart: load the latest snapshot, then replay the WAL records that are newer than it.
+#pragma once
+#include &lt;algorithm&gt;
+#include &lt;cstdint&gt;
+#include &lt;cstdio&gt;
+#include &lt;functional&gt;
+#include &lt;limits&gt;
+#include &lt;map&gt;
+#include &lt;stdexcept&gt;
+#include &lt;string&gt;
+#include &lt;unordered_map&gt;
+#include &lt;vector&gt;
+#include "wal.h"
+#ifdef HAVE_STD_MUTEX
+#include &lt;mutex&gt;
+typedef std::mutex Mutex;
+typedef std::lock_guard&lt;std::mutex&gt; Guard;
+#else
+struct Mutex {};                                       // g++ 6.3 on MinGW has no std::mutex: single-threaded build
+struct Guard { explicit Guard(Mutex&amp;) {} };
+#endif
+#ifdef _WIN32
+#include &lt;direct.h&gt;                                    // _mkdir
+#include &lt;windows.h&gt;                                   // MoveFileExA
+#else
+#include &lt;sys/stat.h&gt;                                  // mkdir
+#endif
+
+const int64_t NEVER = std::numeric_limits&lt;int64_t&gt;::max();
+
+struct Entry { std::string value; int64_t expiresAt; };
+
+// One change. del == true means delete.
+struct Op {
+    std::string key, value;
+    int64_t expiresAt;
+    bool del;
+    static Op set(const std::string&amp; k, const std::string&amp; v, int64_t exp) { return Op{k, v, exp, false}; }
+    static Op remove(const std::string&amp; k) { return Op{k, "", NEVER, true}; }
+};
+
+struct Recovery { int snapshotKeys; int64_t snapshotSeq; int replayed; int skipped; long tornBytes; };
+struct IndexEntry { std::string firstKey; int offset; };
+struct SstHit { bool found; std::string value; int bytesRead; };
+
+// Record op:     [type 1=set 2=del][key][value][expiresAt]   (value and expiresAt only for set)
+// Entry (snapshot / SSTable): [key][value][expiresAt]
+// A string is [length 2 bytes or 4 bytes][UTF-8 bytes]. All numbers are little-endian.
+inline void putU16(Bytes&amp; b, uint32_t v) { b.push_back(uint8_t(v)); b.push_back(uint8_t(v &gt;&gt; 8)); }
+inline void putU64(Bytes&amp; b, uint64_t v) { for (int i = 0; i &lt; 8; i++) b.push_back(uint8_t(v &gt;&gt; (8 * i))); }
+inline void putStr16(Bytes&amp; b, const std::string&amp; s) { putU16(b, uint32_t(s.size())); b.insert(b.end(), s.begin(), s.end()); }
+inline void writeEntry(Bytes&amp; b, const std::string&amp; k, const Entry&amp; e) {
+    putStr16(b, k);
+    putU32(b, uint32_t(e.value.size()));
+    b.insert(b.end(), e.value.begin(), e.value.end());
+    putU64(b, uint64_t(e.expiresAt));
+}
+inline void writeOp(Bytes&amp; b, const Op&amp; op) {
+    b.push_back(op.del ? 2 : 1);
+    if (op.del) putStr16(b, op.key);
+    else writeEntry(b, op.key, Entry{op.value, op.expiresAt});
+}
+
+// Reader walks through a byte buffer.
+struct Reader {
+    const uint8_t* p; size_t pos;
+    uint8_t u8() { return p[pos++]; }
+    uint32_t u16() { pos += 2; return p[pos - 2] | (p[pos - 1] &lt;&lt; 8); }
+    uint32_t u32() { pos += 4; return getU32(p + pos - 4); }
+    uint64_t u64() { uint64_t lo = u32(); uint64_t hi = u32(); return lo | (hi &lt;&lt; 32); }
+    std::string str(size_t n) { pos += n; return std::string(reinterpret_cast&lt;const char*&gt;(p + pos - n), n); }
+};
+inline Op readEntry(Reader&amp; r) {
+    std::string k = r.str(r.u16());
+    std::string v = r.str(r.u32());
+    return Op::set(k, v, int64_t(r.u64()));
+}
+inline Op readOp(Reader&amp; r) {
+    if (r.u8() == 2) return Op::remove(r.str(r.u16()));
+    return readEntry(r);
+}
+
+inline void writeFileSync(const std::string&amp; path, const Bytes&amp; b) {
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) throw std::runtime_error("cannot write " + path);
+    if (!b.empty() &amp;&amp; fwrite(b.data(), 1, b.size(), f) != b.size()) { fclose(f); throw std::runtime_error("write failed"); }
+    flushAndSync(f);
+    fclose(f);
+}
+
+// Atomic replace. std::rename on Windows fails if the target exists, so use MoveFileEx there.
+inline void renameOver(const std::string&amp; from, const std::string&amp; to) {
+#ifdef _WIN32
+    if (!MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        throw std::runtime_error("rename failed");
+#else
+    if (std::rename(from.c_str(), to.c_str()) != 0) throw std::runtime_error("rename failed");
+#endif
+}
+
+inline void makeDir(const std::string&amp; dir) {          // C++14 has no std::filesystem; "already there" is fine
+#ifdef _WIN32
+    _mkdir(dir.c_str());
+#else
+    mkdir(dir.c_str(), 0755);
+#endif
+}
+
+inline void syncDir(const std::string&amp; dir) {
+#ifndef _WIN32
+    int fd = open(dir.c_str(), O_RDONLY);              // Linux: makes the rename itself durable
+    if (fd &gt;= 0) { fsync(fd); ::close(fd); }
+#else
+    (void)dir;                                         // Windows: NTFS logs the rename itself
+#endif
+}
+
+class DurableKv {
+public:
+    // Opens the store and rebuilds memory: snapshot first, then the newer WAL records.
+    DurableKv(const std::string&amp; dir, SyncPolicy policy, int syncEvery,
+              std::function&lt;int64_t()&gt; clock)
+        : dir_(dir), clock_(clock) {
+        makeDir(dir);
+        std::remove((dir + "/snapshot.tmp").c_str());  // half-written snapshot from a crash
+        int64_t snapSeq = loadSnapshot();
+        int snapKeys = int(data_.size());
+        int replayed = 0, skipped = 0;
+        ReplayResult r = Wal::replay(dir + "/wal.log", [&amp;](const Bytes&amp; payload) {
+            Reader rd{payload.data(), 0};
+            int64_t recSeq = int64_t(rd.u64());
+            if (recSeq &lt;= seq_) { skipped++; return; } // already inside the snapshot
+            uint32_t n = rd.u16();
+            for (uint32_t i = 0; i &lt; n; i++) apply(readOp(rd));
+            seq_ = recSeq;
+            replayed++;
+        });
+        wal_ = new Wal(dir + "/wal.log", policy, syncEvery, r.validBytes);
+        recovery_ = Recovery{snapKeys, snapSeq, replayed, skipped, r.tornBytes};
+    }
+    ~DurableKv() { delete wal_; }
+    DurableKv(const DurableKv&amp;) = delete;
+    DurableKv&amp; operator=(const DurableKv&amp;) = delete;
+
+    const Recovery&amp; recovery() const { return recovery_; }
+
+    // Returns true and fills out, or false if the key is missing or expired (lazy expiry).
+    bool get(const std::string&amp; key, std::string&amp; out) {
+        Guard g(mu_);
+        return getLocked(key, out);
+    }
+
+    void set(const std::string&amp; key, const std::string&amp; value, int64_t ttlMillis) {
+        int64_t exp = ttlMillis &gt; 0 ? clock_() + ttlMillis : NEVER;   // store the END time
+        commit({Op::set(key, value, exp)});
+    }
+
+    bool remove(const std::string&amp; key) {
+        Guard g(mu_);
+        std::string v;
+        if (!getLocked(key, v)) return false;
+        commitLocked({Op::remove(key)});
+        return true;
+    }
+
+    // All the ops become ONE log record, so after a crash you get all of them or none.
+    void commit(const std::vector&lt;Op&gt;&amp; ops) {
+        Guard g(mu_);
+        commitLocked(ops);
+    }
+
+    // Snapshot: save the whole map, then empty the log. One lock for both steps.
+    void snapshot() {
+        Guard g(mu_);
+        writeSnapshotLocked();
+        wal_-&gt;reset();                                 // a crash before this line is safe: replay skips old seqs
+    }
+
+    // Steps 1-3 of a snapshot: write a temp file, fsync it, rename it over the old snapshot.
+    void writeSnapshotFile() {
+        Guard g(mu_);
+        writeSnapshotLocked();
+    }
+
+    // Optional: write the live keys as a sorted file (an SSTable) with a sparse index of every n-th key.
+    std::vector&lt;IndexEntry&gt; flushSSTable(const std::string&amp; file, int every) {
+        Guard g(mu_);
+        Bytes out;
+        std::vector&lt;IndexEntry&gt; index;
+        std::vector&lt;std::string&gt; keys = liveKeysSorted();
+        for (size_t i = 0; i &lt; keys.size(); i++) {
+            if (i % every == 0) index.push_back(IndexEntry{keys[i], int(out.size())});
+            writeEntry(out, keys[i], data_[keys[i]]);
+        }
+        writeFileSync(file, out);
+        return index;
+    }
+
+    // Looks up one key in an SSTable: binary-search the index, then read only that one block.
+    static SstHit sstGet(const std::string&amp; file, const std::vector&lt;IndexEntry&gt;&amp; index, const std::string&amp; key) {
+        int lo = 0, hi = int(index.size()) - 1, pick = -1;
+        while (lo &lt;= hi) {                             // last block whose first key &lt;= key
+            int mid = (lo + hi) / 2;
+            if (index[mid].firstKey &lt;= key) { pick = mid; lo = mid + 1; } else hi = mid - 1;
+        }
+        if (pick &lt; 0) return SstHit{false, "", 0};     // smaller than every key in the file
+        Bytes all = readAll(file);                     // a real engine reads just [start, end) from disk
+        int start = index[pick].offset;
+        int end = pick + 1 &lt; int(index.size()) ? index[pick + 1].offset : int(all.size());
+        Reader rd{all.data(), size_t(start)};
+        while (rd.pos &lt; size_t(end)) {
+            Op e = readEntry(rd);
+            if (e.key == key) return SstHit{true, e.value, end - start};
+        }
+        return SstHit{false, "", end - start};
+    }
+
+    void crash() { wal_-&gt;simulateCrash(); }            // test hook: the process dies without closing anything
+    int fsyncCount() const { return wal_-&gt;fsyncCount(); }
+    long walBytes() { return wal_-&gt;size(); }
+    int64_t seq() const { return seq_; }
+    int size() { Guard g(mu_); return int(data_.size()); }
+    void close() { Guard g(mu_); wal_-&gt;close(); }
+
+private:
+    bool getLocked(const std::string&amp; key, std::string&amp; out) {
+        auto it = data_.find(key);
+        if (it == data_.end() || clock_() &gt;= it-&gt;second.expiresAt) return false;
+        out = it-&gt;second.value;
+        return true;
+    }
+
+    void commitLocked(const std::vector&lt;Op&gt;&amp; ops) {
+        Bytes out;
+        putU64(out, uint64_t(seq_ + 1));
+        putU16(out, uint32_t(ops.size()));
+        for (const Op&amp; op : ops) writeOp(out, op);
+        wal_-&gt;append(out);                             // 1. log first (fsync, as the policy says)
+        seq_++;
+        for (const Op&amp; op : ops) apply(op);            // 2. then change memory
+    }
+
+    void apply(const Op&amp; op) {
+        if (op.del) data_.erase(op.key);
+        else data_[op.key] = Entry{op.value, op.expiresAt};
+    }
+
+    std::vector&lt;std::string&gt; liveKeysSorted() {
+        int64_t now = clock_();
+        std::vector&lt;std::string&gt; keys;
+        for (const auto&amp; kv : data_)
+            if (now &lt; kv.second.expiresAt) keys.push_back(kv.first);
+        std::sort(keys.begin(), keys.end());           // sorted: same bytes in every language
+        return keys;
+    }
+
+    void writeSnapshotLocked() {
+        wal_-&gt;sync();
+        std::vector&lt;std::string&gt; keys = liveKeysSorted();
+        Bytes out = {'K', 'V', 'S', '1'};
+        putU64(out, uint64_t(seq_));                   // "everything up to this seq is inside"
+        putU32(out, uint32_t(keys.size()));
+        for (const std::string&amp; k : keys) writeEntry(out, k, data_[k]);
+        putU32(out, crc32(out.data(), out.size()));    // checksum of the whole file at the end
+        writeFileSync(dir_ + "/snapshot.tmp", out);
+        renameOver(dir_ + "/snapshot.tmp", dir_ + "/snapshot.dat");
+        syncDir(dir_);
+    }
+
+    int64_t loadSnapshot() {
+        Bytes all = readAll(dir_ + "/snapshot.dat");
+        if (all.empty()) return 0;
+        size_t body = all.size() - 4;
+        if (all.size() &lt; 20 || crc32(all.data(), body) != getU32(&amp;all[body]) || std::string(all.begin(), all.begin() + 4) != "KVS1")
+            throw std::runtime_error("snapshot.dat is damaged: stop, do not start empty");
+        Reader rd{all.data(), 4};
+        seq_ = int64_t(rd.u64());
+        uint32_t n = rd.u32();
+        int64_t now = clock_();
+        for (uint32_t i = 0; i &lt; n; i++) {
+            Op e = readEntry(rd);
+            if (now &lt; e.expiresAt) data_[e.key] = Entry{e.value, e.expiresAt};   // skip expired
+        }
+        return seq_;
+    }
+
+    std::string dir_;
+    std::function&lt;int64_t()&gt; clock_;
+    std::unordered_map&lt;std::string, Entry&gt; data_;
+    int64_t seq_ = 0;                                  // number of the last logged change
+    Wal* wal_ = nullptr;
+    Recovery recovery_{};
+    Mutex mu_;
+};</code></pre>
+    </div>
+  </div>
+  
